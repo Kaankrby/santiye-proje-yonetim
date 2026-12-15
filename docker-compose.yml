@@ -1,0 +1,23 @@
+services:
+  santiye-portal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VITE_SUPABASE_URL: ${VITE_SUPABASE_URL:-}
+        VITE_SUPABASE_ANON_KEY: ${VITE_SUPABASE_ANON_KEY:-}
+        VITE_PROJECT_CODE: ${VITE_PROJECT_CODE:-PROJE-001}
+        VITE_APP_NAME: ${VITE_APP_NAME:-Şantiye Proje Yönetim Merkezi}
+        VITE_APP_SHORT_NAME: ${VITE_APP_SHORT_NAME:-Şantiye Proje}
+        VITE_APP_URL: ${VITE_APP_URL:-}
+        VITE_DRIVE_BRIDGE_URL: ${VITE_DRIVE_BRIDGE_URL:-}
+        VITE_DRIVE_BRIDGE_SECRET: ${VITE_DRIVE_BRIDGE_SECRET:-}
+        VITE_DRIVE_ROOT_URL: ${VITE_DRIVE_ROOT_URL:-}
+        VITE_DRIVE_ROOMS_URL: ${VITE_DRIVE_ROOMS_URL:-}
+        VITE_DRIVE_KANBAN_URL: ${VITE_DRIVE_KANBAN_URL:-}
+        VITE_DRIVE_REPORTS_URL: ${VITE_DRIVE_REPORTS_URL:-}
+        VITE_DRIVE_DOCUMENTS_URL: ${VITE_DRIVE_DOCUMENTS_URL:-}
+    container_name: santiye-proje-portal
+    restart: unless-stopped
+    ports:
+      - '${APP_PORT:-8080}:80'

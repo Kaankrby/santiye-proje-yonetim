@@ -1,0 +1,3182 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+import {
+  buildBoqWorkbookSheets,
+  computeBoqProgress,
+  formatBoqWhatsAppSummary,
+} from '../lib/boq-progress.ts';
+import {
+  buildDailyDigest,
+  buildDailyWebhookPayload,
+  normalizeWebhookConfig,
+} from '../lib/daily-digest.ts';
+import {
+  buildDocumentsRegisterBundle,
+  buildExecutiveArchiveBundle,
+  buildKanbanArchiveBundle,
+  buildManpowerReportMarkdown,
+  buildSiteReportMarkdown,
+} from '../lib/drive-archive.ts';
+import {
+  buildArchiveMonthFolder,
+  buildRoomDriveFloorFolder,
+  buildRoomDriveFolderName,
+  collectRoomPhotoStats,
+  formatArchiveDateStamp,
+  sanitizeDriveSegment,
+} from '../lib/drive-folders.ts';
+import {
+  PREDEFINED_EDITOR_ROLES,
+  canMutateEditorEntry,
+  inferRoleKeyFromTitle,
+  isValidEditorEmail,
+  normalizeEditorEmail,
+  resolveEditorRole,
+} from '../lib/editor-access.ts';
+import {
+  ISSUE_DISCIPLINES,
+  SAMPLE_FIELD_ISSUES_CATALOG,
+  appendIssueNote,
+  parseIssueMeta,
+  serializeIssueSource,
+  transitionIssueStage,
+} from '../lib/field-issues.ts';
+import { buildDocuments, getReportSummary } from '../lib/format.ts';
+import { buildXlsxBytes } from '../lib/mini-xlsx.ts';
+import {
+  buildMyFieldDeskSummary,
+  resolveApprovalRoleForProfile,
+} from '../lib/my-field-desk.ts';
+import { CONFIRMATION_STATUSES, parsePlanFile } from '../lib/plan-import.ts';
+import {
+  DEFAULT_PROCUREMENT_PACKAGES,
+  procurementProgressPercent,
+} from '../lib/procurement.ts';
+import {
+  DRAWING_FLOORS,
+  REVIT_MAIN_CATEGORIES,
+  clampHotspotPercent,
+  compareDrawingSheetCodes,
+  extractMetadataAndHotspotsFromPdfTextItems,
+  findNearestRoomHotspot,
+  inferRevitSheetGrouping,
+  isLegacyDriveSeedSheet,
+  mergeProjectDrawings,
+} from '../lib/project-drawings.ts';
+import { buildQrMatrix, buildQrSvgDataUri } from '../lib/qr-svg.ts';
+import {
+  canActorSignDiscipline,
+  getActorAssignedRole,
+} from '../lib/role-access.ts';
+import {
+  APPROVAL_ROLES,
+  analyzeRoomApprovals,
+  analyzeStageApprovals,
+  buildRoomCatalogFromSeeds,
+  canActorFastTrackHandover,
+  canApproveHandover,
+  computeRoomProgress,
+  createDefaultRoomHandover,
+  nextRoomCode,
+  normalizeRoomChecklistWithTemplate,
+} from '../lib/room-handover.ts';
+import {
+  addBusinessDays,
+  buildScheduleForecast,
+  businessDayDifference,
+  businessDaysInclusive,
+  filterScheduleByTasks,
+} from '../lib/schedule.ts';
+import {
+  mergeDocumentDriveLinks,
+  mergeManpowerLogs,
+  mergeProcurementPackages,
+  mergeProjectDrawings as mergeProjectDrawingsFromStateMerge,
+  mergeRoomHandoverConflict,
+} from '../lib/state-merge.ts';
+import { DEFAULT_MANPOWER_LOG, totalHeadcount } from '../lib/site-ops.ts';
+import { DEFAULT_DRAWING_SHEETS } from '../lib/sample-drawings-catalog.ts';
+import { SAMPLE_ROOM_SEEDS } from '../lib/sample-rooms-catalog.ts';
+import {
+  buildAutoWeeklyReport,
+  generateUniqueWeeklyReportCode,
+} from '../lib/weekly-report.ts';
+import {
+  AI_MASTER_SCHEMA_VERSION,
+  buildAiMasterPrompt,
+  buildAiMasterTemplate,
+  extractJsonFromAiText,
+  planAiMasterMerge,
+} from '../lib/ai-master-sync.ts';
+
+const root = path.resolve(import.meta.dirname, '..');
+const hasErrors = (result) =>
+  result.issues.some((issue) => issue.severity === 'error');
+
+// 1. Real template files (JSON & CSV)
+const jsonText = await fs.readFile(
+  path.join(root, 'templates', 'IS_PLANI_SABLONU_V1.json'),
+  'utf8',
+);
+const jsonResult = await parsePlanFile(
+  new File([jsonText], 'IS_PLANI_SABLONU_V1.json', {
+    type: 'application/json',
+  }),
+);
+assert.equal(hasErrors(jsonResult), false);
+assert.ok(jsonResult.data);
+assert.equal(jsonResult.data.project.code, 'DEMO-KARMA-001');
+assert.equal(jsonResult.data.tasks.length, 3);
+assert.equal(jsonResult.data.documents.length, 1);
+assert.equal(jsonResult.data.confirmations.length, 1);
+assert.equal(jsonResult.data.reports.length, 1);
+
+const csvText = await fs.readFile(
+  path.join(root, 'templates', 'IS_PLANI_SABLONU_V1.csv'),
+  'utf8',
+);
+const csvResult = await parsePlanFile(
+  new File([csvText], 'IS_PLANI_SABLONU_V1.csv', { type: 'text/csv' }),
+);
+assert.equal(hasErrors(csvResult), false);
+assert.ok(csvResult.data);
+assert.equal(csvResult.data.project.code, 'DEMO-CSV-001');
+assert.equal(csvResult.data.tasks.length, 2);
+
+// Optional XLSX smoke check if read-excel-file/browser supports Node ArrayBuffer
+try {
+  const xlsxBytes = await fs.readFile(
+    path.join(root, 'public', 'IS_PLANI_SABLONU_V1.xlsx'),
+  );
+  const xlsxResult = await parsePlanFile(
+    new File([xlsxBytes], 'IS_PLANI_SABLONU_V1.xlsx'),
+  );
+  assert.equal(hasErrors(xlsxResult), false);
+  assert.ok(xlsxResult.data);
+  assert.ok(xlsxResult.data.tasks.length > 0);
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  console.log(`Skipping Node XLSX check (${message})`);
+}
+
+// 2. Turkish DD.MM.YYYY date normalization & validation rules in parsePlanFile
+const turkishJson = JSON.stringify({
+  PROJE: [
+    {
+      ProjeKodu: 'TR-001',
+      ProjeAdi: 'Türkçe Tarih Testi',
+      BaslangicTarihi: '03.08.2026',
+      HedefTarihi: '15.09.2026',
+    },
+  ],
+  PLAN: [
+    {
+      Faz: 'Faz 1',
+      FazSira: 1,
+      GorevKodu: 'T-01',
+      IsKalemi: 'Hazırlık',
+      Baslangic: '03.08.2026',
+      Bitis: '07.08.2026',
+      GercekBaslangic: '04.08.2026',
+      Durum: 'Devam Ediyor',
+      Ilerleme: 50,
+      GecikmeGun: 1,
+    },
+  ],
+  BELGELER: [
+    {
+      BelgeKodu: 'B-01',
+      BelgeAdi: 'Plan Paftası',
+      BelgeTarihi: '01.08.2026',
+    },
+  ],
+  TEYITLER: [
+    {
+      TeyitKodu: 'TYT-01',
+      Konu: 'Bağlantı onayı',
+      SonTarih: '10.08.2026',
+      Durum: 'Açık',
+    },
+  ],
+});
+const turkishResult = await parsePlanFile(new File([turkishJson], 'tr.json'));
+assert.equal(hasErrors(turkishResult), false);
+assert.equal(turkishResult.data?.project.startDate, '2026-08-03');
+assert.equal(turkishResult.data?.project.targetDate, '2026-09-15');
+assert.equal(turkishResult.data?.tasks[0]?.startDate, '2026-08-03');
+assert.equal(turkishResult.data?.tasks[0]?.actualStartDate, '2026-08-04');
+assert.equal(turkishResult.data?.documents[0]?.date, '2026-08-01');
+assert.equal(turkishResult.data?.confirmations[0]?.dueDate, '2026-08-10');
+
+const makeJsonFile = (payload, name = 'test.json') =>
+  new File([JSON.stringify(payload)], name, { type: 'application/json' });
+
+const invalidCases = [
+  // Invalid calendar dates (31.02.2026, 2026-99-01)
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      {
+        Faz: 'F',
+        GorevKodu: 'G1',
+        IsKalemi: 'A',
+        Baslangic: '31.02.2026',
+        Bitis: '05.03.2026',
+        Durum: 'Planlandı',
+      },
+    ],
+  }),
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      {
+        Faz: 'F',
+        GorevKodu: 'G1',
+        IsKalemi: 'A',
+        Baslangic: '2026-99-01',
+        Durum: 'Planlandı',
+      },
+    ],
+  }),
+  // Reversed dates
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      {
+        Faz: 'F',
+        GorevKodu: 'G1',
+        IsKalemi: 'A',
+        Baslangic: '2026-08-10',
+        Bitis: '2026-08-05',
+        Durum: 'Planlandı',
+      },
+    ],
+  }),
+  // Duplicate GorevKodu
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      { Faz: 'F', GorevKodu: 'G1', IsKalemi: 'A', Durum: 'Planlandı' },
+      { Faz: 'F', GorevKodu: 'G1', IsKalemi: 'B', Durum: 'Planlandı' },
+    ],
+  }),
+  // Missing dependency target
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      {
+        Faz: 'F',
+        GorevKodu: 'G1',
+        IsKalemi: 'A',
+        Bagimliliklar: 'MISSING-1',
+        Durum: 'Planlandı',
+      },
+    ],
+  }),
+  // Invalid Durum
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [{ Faz: 'F', GorevKodu: 'G1', IsKalemi: 'A', Durum: 'Bilinmeyen' }],
+  }),
+  // Out-of-range Ilerleme
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      {
+        Faz: 'F',
+        GorevKodu: 'G1',
+        IsKalemi: 'A',
+        Ilerleme: 101,
+        Durum: 'Planlandı',
+      },
+    ],
+  }),
+  // Out-of-range GecikmeGun
+  makeJsonFile({
+    PROJE: [{ ProjeKodu: 'P1', ProjeAdi: 'P' }],
+    PLAN: [
+      {
+        Faz: 'F',
+        GorevKodu: 'G1',
+        IsKalemi: 'A',
+        GecikmeGun: 400,
+        Durum: 'Planlandı',
+      },
+    ],
+  }),
+  // Over 5 MB file limit
+  new File([new Uint8Array(5 * 1024 * 1024 + 1)], 'huge.json'),
+];
+
+for (const badFile of invalidCases) {
+  const result = await parsePlanFile(badFile);
+  assert.equal(hasErrors(result), true, `Expected errors for ${badFile.name}`);
+  assert.equal(result.data, null);
+}
+
+// 3. Business day math
+// 2026-08-07 is Friday; +1 business day skips weekend -> Monday 2026-08-10
+assert.equal(addBusinessDays('2026-08-07', 1), '2026-08-10');
+// 2026-08-10 is Monday; -1 business day -> Friday 2026-08-07
+assert.equal(addBusinessDays('2026-08-10', -1), '2026-08-07');
+assert.equal(businessDaysInclusive('2026-08-03', '2026-08-09'), 5);
+assert.equal(businessDayDifference('2026-08-07', '2026-08-11'), 2);
+assert.equal(businessDayDifference('2026-08-11', '2026-08-07'), -2);
+
+// 4. Schedule forecast, dependency propagation, cycles, and filtering
+const baseTask = (overrides) => ({
+  phase: 'Faz 1',
+  phaseOrder: 1,
+  code: 'T-1',
+  name: 'Görev',
+  description: '',
+  owner: '',
+  contractor: '',
+  startDate: '2026-08-03',
+  endDate: '2026-08-07',
+  actualStartDate: null,
+  actualEndDate: null,
+  progress: 0,
+  status: 'Planlandı',
+  priority: 'Normal',
+  delayDays: 0,
+  dependencies: [],
+  sourceDocument: '',
+  revision: '',
+  note: '',
+  ...overrides,
+});
+
+const schedule = buildScheduleForecast(
+  [
+    // Predecessor delayed by 2 business days: Fri Aug 7 -> Tue Aug 11
+    baseTask({
+      code: 'T1',
+      startDate: '2026-08-03',
+      endDate: '2026-08-07',
+      delayDays: 2,
+      status: 'Devam Ediyor',
+      progress: 40,
+    }),
+    // Unstarted Finish-to-Start successor planned Mon Aug 10 .. Fri Aug 14 (5 business days)
+    // Should shift to start Wed Aug 12 (next business day after Aug 11) and finish Tue Aug 18 (+2 variance)
+    baseTask({
+      code: 'T2',
+      startDate: '2026-08-10',
+      endDate: '2026-08-14',
+      dependencies: ['T1'],
+    }),
+    // Already started task (actualStartDate set) should NOT be shifted by predecessor
+    baseTask({
+      code: 'T3',
+      startDate: '2026-08-10',
+      endDate: '2026-08-14',
+      actualStartDate: '2026-08-10',
+      dependencies: ['T1'],
+      status: 'Devam Ediyor',
+      progress: 20,
+    }),
+    // Overlapping task (plannedStart <= pred.plannedEnd) should NOT be shifted as FS
+    baseTask({
+      code: 'T4',
+      startDate: '2026-08-05',
+      endDate: '2026-08-14',
+      dependencies: ['T1'],
+    }),
+    // Completed task past plannedEnd is never marked late
+    baseTask({
+      code: 'T5',
+      startDate: '2026-07-01',
+      endDate: '2026-07-03',
+      actualStartDate: '2026-07-01',
+      actualEndDate: '2026-07-03',
+      progress: 100,
+      status: 'Tamamlandı',
+    }),
+  ],
+  { today: '2026-08-04' },
+);
+
+const byCode = new Map(schedule.tasks.map((item) => [item.task.code, item]));
+assert.equal(byCode.get('T1')?.forecastEnd, '2026-08-11');
+assert.equal(byCode.get('T1')?.varianceDays, 2);
+assert.equal(byCode.get('T1')?.isLate, true);
+
+assert.equal(byCode.get('T2')?.forecastStart, '2026-08-12');
+assert.equal(byCode.get('T2')?.forecastEnd, '2026-08-18');
+assert.equal(byCode.get('T2')?.varianceDays, 2);
+assert.equal(byCode.get('T2')?.isLate, true);
+
+assert.equal(byCode.get('T3')?.forecastStart, '2026-08-10');
+assert.equal(byCode.get('T3')?.forecastEnd, '2026-08-14');
+assert.equal(byCode.get('T4')?.forecastStart, '2026-08-05');
+assert.equal(byCode.get('T4')?.forecastEnd, '2026-08-14');
+assert.equal(byCode.get('T5')?.isLate, false);
+
+// Late task projection from today
+const overrunSchedule = buildScheduleForecast(
+  [
+    baseTask({
+      code: 'LATE-1',
+      startDate: '2026-08-03',
+      endDate: '2026-08-07',
+      progress: 0,
+      status: 'Devam Ediyor',
+    }),
+  ],
+  { today: '2026-08-12' },
+);
+assert.equal(overrunSchedule.tasks[0]?.isLate, true);
+assert.equal(overrunSchedule.tasks[0]?.forecastEnd, '2026-08-18');
+
+// Cyclic dependency guard (A -> B -> A) must terminate cleanly
+const cyclicSchedule = buildScheduleForecast(
+  [
+    baseTask({
+      code: 'CYC-A',
+      startDate: '2026-08-03',
+      endDate: '2026-08-07',
+      dependencies: ['CYC-B'],
+    }),
+    baseTask({
+      code: 'CYC-B',
+      startDate: '2026-08-10',
+      endDate: '2026-08-14',
+      dependencies: ['CYC-A'],
+    }),
+  ],
+  { today: '2026-08-03' },
+);
+assert.equal(cyclicSchedule.tasks.length, 2);
+
+// filterScheduleByTasks keeps dependency-propagated forecast dates when predecessor is filtered out
+const filtered = filterScheduleByTasks(schedule, new Set(['T2']));
+assert.equal(filtered.tasks.length, 1);
+assert.equal(filtered.tasks[0]?.task.code, 'T2');
+assert.equal(filtered.tasks[0]?.forecastStart, '2026-08-12');
+assert.equal(filtered.tasks[0]?.forecastEnd, '2026-08-18');
+assert.equal(filtered.forecastFinish, '2026-08-18');
+
+// 5. getReportSummary selects latest report regardless of input order
+const rOlder = {
+  code: 'RAP-01',
+  periodStart: '2026-08-01',
+  periodEnd: '2026-08-07',
+  reportDate: null,
+  recordType: 'Haftalık',
+  generalNote: '',
+  progressNote: '',
+  teamNote: '',
+  safetyQualityNote: '',
+  sourceDocument: '',
+};
+const rNewer = {
+  ...rOlder,
+  code: 'RAP-02',
+  periodStart: '2026-08-08',
+  periodEnd: '2026-08-14',
+};
+assert.equal(getReportSummary([rOlder, rNewer])?.code, 'RAP-02');
+assert.equal(getReportSummary([rNewer, rOlder])?.code, 'RAP-02');
+assert.equal(getReportSummary([]), null);
+
+// 6. 5-Phase Room QA/QC & Hold-Point tests
+const freshRoom = createDefaultRoomHandover({
+  code: 'M-201',
+  name: 'Börek Üretim Holü',
+  floor: '2. Normal Kat / +9.00',
+  areaSqm: 210,
+  regime: 'Islak Üretim',
+});
+assert.equal(freshRoom.checklist.length, 20);
+assert.equal(freshRoom.handovers.length, 4);
+assert.equal(computeRoomProgress(freshRoom).status, 'Planlandı');
+
+// Phase 1->2 transition blocked until Phase 1 items are all complete and punch-free
+const stage12 = freshRoom.handovers[0];
+assert.ok(stage12);
+assert.equal(canApproveHandover(freshRoom, stage12).allowed, false);
+
+// Mark all Phase 1 items Uygun -> Phase 1->2 becomes allowed
+freshRoom.checklist = freshRoom.checklist.map((item) =>
+  item.phase === 1 ? { ...item, status: 'Uygun' } : item,
+);
+assert.equal(canApproveHandover(freshRoom, stage12).allowed, true);
+assert.equal(computeRoomProgress(freshRoom).status, 'Devam Ediyor');
+
+// Adding an open Phase 1 punch item re-locks Phase 1->2 and marks room Eksikli
+freshRoom.punchList = [
+  {
+    id: 'p-1',
+    phase: 1,
+    description: 'Gider kotu ayarı',
+    owner: 'Mekanik',
+    dueDate: '2026-09-01',
+    status: 'Açık',
+    closingNote: '',
+    createdAt: '2026-08-29',
+  },
+];
+assert.equal(canApproveHandover(freshRoom, stage12).allowed, false);
+assert.equal(computeRoomProgress(freshRoom).status, 'Eksikli');
+
+// Closing punch item and completing all 5 phases unlocks Final Handover (4-5)
+freshRoom.punchList[0].status = 'Kapatıldı';
+freshRoom.checklist = freshRoom.checklist.map((item) => ({
+  ...item,
+  status: item.code === '4.2' ? 'Uygulanmaz' : 'Uygun',
+}));
+const finalStage = freshRoom.handovers[3];
+assert.ok(finalStage);
+assert.equal(canApproveHandover(freshRoom, finalStage).allowed, true);
+freshRoom.handovers[3].decision = 'Kesin Teslim';
+const finalProgress = computeRoomProgress(freshRoom);
+assert.equal(finalProgress.percent, 100);
+assert.equal(finalProgress.applicable, 19);
+assert.equal(finalProgress.status, 'Teslim Edildi');
+
+// 7. Sample 8-room catalog integrity & finish matrix
+const TEST_TARGET_FINISH_DATE = '2026-12-15';
+const sampleCatalog = buildRoomCatalogFromSeeds(SAMPLE_ROOM_SEEDS);
+assert.equal(SAMPLE_ROOM_SEEDS.length, 8);
+assert.equal(sampleCatalog.length, 8);
+assert.equal(new Set(sampleCatalog.map((room) => room.code)).size, 8);
+assert.equal(nextRoomCode([freshRoom]), 'M-202');
+
+// Zero PU concrete floor finishes anywhere in the sample catalog
+for (const seed of SAMPLE_ROOM_SEEDS) {
+  assert.equal(
+    /\bPU\b|poliüretan beton/i.test(seed.floorFinish),
+    false,
+    `Unexpected PU floor finish on ${seed.code}: ${seed.floorFinish}`,
+  );
+}
+
+// Verify specific floor finishes by profile/room
+const anaDepo = sampleCatalog.find((room) => room.code === 'PRJ/001/001');
+assert.ok(anaDepo?.specs);
+assert.equal(anaDepo.specs.profile, 'basement-storage');
+assert.match(anaDepo.specs.floorFinish, /Sertleştiricili/i);
+
+const coldStorage = sampleCatalog.find((room) => room.code === 'PRJ/103/001');
+assert.ok(coldStorage?.specs);
+assert.equal(coldStorage.specs.profile, 'cold-room');
+assert.match(coldStorage.specs.floorFinish, /Seramik/i);
+assert.match(coldStorage.specs.floorFinish, /XPS/i);
+
+const managementOffice = sampleCatalog.find(
+  (room) => room.code === 'PRJ/301/001',
+);
+assert.ok(managementOffice?.specs);
+assert.equal(managementOffice.specs.profile, 'roof-office');
+assert.match(
+  managementOffice.specs.floorFinish,
+  /Yükseltilmiş Döşeme \+ Karo Halı/i,
+);
+
+const cookingLine = sampleCatalog.find((room) => room.code === 'PRJ/102/001');
+assert.ok(cookingLine?.specs);
+assert.equal(cookingLine.specs.profile, 'cooking-bakery');
+assert.match(cookingLine.specs.mepSummary, /UL300|DKP|davlumbaz/i);
+
+// Bodrum non-cold rooms exclude liquid waterproofing
+for (const room of sampleCatalog) {
+  if (
+    room.specs?.floorKey === '-01 FFL' &&
+    room.specs.profile !== 'cold-room'
+  ) {
+    assert.equal(
+      /Sürme Su Yalıtımı/i.test(room.specs.floorFinish),
+      false,
+      `Bodrum room ${room.code} still mentions Sürme Su Yalıtımı`,
+    );
+    const waterproofingItem = room.checklist.find((item) =>
+      /su yalıtımı/i.test(item.title),
+    );
+    if (waterproofingItem) {
+      assert.equal(waterproofingItem.status, 'Uygulanmaz');
+    }
+  }
+}
+
+// 8. Unified Field Issues & Kanban Model (6 sample items: 2 ACL + 4 SH)
+assert.equal(SAMPLE_FIELD_ISSUES_CATALOG.length, 6);
+assert.equal(
+  new Set(SAMPLE_FIELD_ISSUES_CATALOG.map((item) => item.code)).size,
+  6,
+);
+for (const issue of SAMPLE_FIELD_ISSUES_CATALOG) {
+  assert.ok(
+    CONFIRMATION_STATUSES.includes(issue.status),
+    `Invalid confirmation status on ${issue.code}: ${issue.status}`,
+  );
+  const meta = parseIssueMeta(issue);
+  assert.ok(
+    ISSUE_DISCIPLINES.includes(meta.disciplineKey),
+    `Unexpected discipline on ${issue.code}: ${meta.disciplineKey}`,
+  );
+  assert.equal(
+    meta.disciplineKey,
+    issue.discipline,
+    `Discipline mismatch on ${issue.code}: expected ${issue.discipline}, got ${meta.disciplineKey}`,
+  );
+}
+assert.equal(
+  parseIssueMeta(
+    SAMPLE_FIELD_ISSUES_CATALOG.find((item) => item.code === 'ACL-001'),
+  ).disciplineKey,
+  'İnce İşler',
+);
+assert.equal(
+  parseIssueMeta(
+    SAMPLE_FIELD_ISSUES_CATALOG.find((item) => item.code === 'SH-003'),
+  ).disciplineKey,
+  'Kaba İnşaat',
+);
+
+// Stage round-trip: todo -> in_progress (keeps DB 'Açık') -> review -> done
+let sampleIssue = SAMPLE_FIELD_ISSUES_CATALOG.find(
+  (item) => item.code === 'ACL-002',
+);
+assert.ok(sampleIssue);
+sampleIssue = transitionIssueStage(sampleIssue, 'in_progress');
+assert.equal(sampleIssue.status, 'Açık');
+assert.equal(parseIssueMeta(sampleIssue).stage, 'in_progress');
+sampleIssue = transitionIssueStage(sampleIssue, 'review');
+assert.equal(sampleIssue.status, 'Teyit Bekliyor');
+sampleIssue = transitionIssueStage(sampleIssue, 'done');
+assert.equal(sampleIssue.status, 'Kapatıldı');
+const notedDecision = appendIssueNote(
+  sampleIssue.decision,
+  'Koridor açıldı',
+  'saha-ekibi',
+);
+assert.match(
+  notedDecision,
+  /\[\d{2}\.\d{2}\.\d{4} · saha-ekibi\]: Koridor açıldı/,
+);
+
+// 9. Generic Schedule Delay & Dependency Cascade Forecast
+const scheduleDelayInput = [
+  baseTask({
+    phase: '01 · Kaba Yapı',
+    code: 'TASK-A',
+    name: 'Alt kat kaba imalatlar',
+    startDate: '2026-09-01',
+    endDate: '2026-09-07',
+    status: 'Devam Ediyor',
+    progress: 60,
+    delayDays: 3,
+  }),
+  baseTask({
+    phase: '02 · İnce İşler',
+    code: 'TASK-B',
+    name: 'Zemin şap ve seramik kaplama',
+    startDate: '2026-09-08',
+    endDate: '2026-09-15',
+    dependencies: ['TASK-A'],
+    status: 'Planlandı',
+    progress: 0,
+    delayDays: 0,
+  }),
+];
+
+const delayedSchedule = buildScheduleForecast(scheduleDelayInput);
+const delayedTaskB = delayedSchedule.tasks.find(
+  (item) => item.task.code === 'TASK-B',
+);
+assert.ok(delayedTaskB);
+assert.ok(
+  delayedTaskB.forecastStart &&
+    delayedTaskB.forecastStart >= '2026-09-10',
+  `Expected TASK-B forecastStart to shift after delayed TASK-A, got ${delayedTaskB.forecastStart}`,
+);
+assert.ok(
+  delayedTaskB.forecastEnd &&
+    delayedTaskB.forecastEnd >= delayedTaskB.forecastStart,
+);
+
+// 10. 4-Discipline Room Approvals, 3 Distinct Users Quorum, Conflicts & Photos
+assert.equal(APPROVAL_ROLES.length, 4);
+const multiRoom = createDefaultRoomHandover({
+  code: 'M-APPROVAL-TEST',
+  name: 'Örnek Islak Hacim Test',
+  floor: 'Zemin Kat',
+  areaSqm: 120,
+  regime: 'Islak Üretim',
+});
+multiRoom.checklist = multiRoom.checklist.map((item) =>
+  item.phase === 1 ? { ...item, status: 'Uygun' } : item,
+);
+const stageForTest = multiRoom.handovers[0];
+assert.ok(stageForTest);
+
+// Require 3 distinct logged-in users when requireQuorum is enabled
+assert.equal(
+  canApproveHandover(multiRoom, stageForTest, { requireQuorum: true }).allowed,
+  false,
+);
+
+// Same logged-in user signing 2 roles counts as 1 distinct user & warns
+stageForTest.disciplineApprovals = [
+  {
+    role: 'site_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Denetçi 1',
+    approverEmail: 'denetci1@example.com',
+    updatedAt: '2026-12-09T10:00:00Z',
+    note: 'Saha kontrolü tamam',
+    photos: [
+      {
+        id: 'ph-1',
+        dataUrl: 'data:image/jpeg;base64,AAA',
+        caption: 'Saha foto',
+        addedBy: 'Denetçi 1',
+        addedAt: '2026-12-09T10:00:00Z',
+      },
+    ],
+  },
+  {
+    role: 'mechanical_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Denetçi 1',
+    approverEmail: 'denetci1@example.com',
+    updatedAt: '2026-12-09T10:05:00Z',
+    note: 'Mekanik kontrolü tamam',
+    photos: [],
+  },
+];
+const dupAnalysis = analyzeStageApprovals(stageForTest);
+assert.equal(dupAnalysis.distinctApproverCount, 1);
+assert.equal(dupAnalysis.hasDuplicateActor, true);
+assert.equal(dupAnalysis.quorumMet, false);
+assert.equal(dupAnalysis.hasConflict, true);
+assert.equal(
+  canApproveHandover(multiRoom, stageForTest, { requireQuorum: true }).allowed,
+  false,
+);
+
+// Approve vs Reject conflict immediately blocks stage even with 3 other approvers
+stageForTest.disciplineApprovals = [
+  {
+    role: 'site_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Saha Koordinatörü',
+    approverEmail: 'saha-koord@example.com',
+    updatedAt: '2026-12-09T10:00:00Z',
+    note: 'Uygun',
+    photos: [],
+  },
+  {
+    role: 'mechanical_coordinator',
+    decision: 'Red / Çakışma',
+    approverName: 'Mekanik Sorumlu',
+    approverEmail: 'mekanik@example.com',
+    updatedAt: '2026-12-09T10:10:00Z',
+    note: 'Gider kotu 2 cm yüksek',
+    photos: [
+      {
+        id: 'ph-2',
+        dataUrl: 'data:image/jpeg;base64,BBB',
+        caption: 'Gider kotu',
+        addedBy: 'Mekanik Sorumlu',
+        addedAt: '2026-12-09T10:10:00Z',
+      },
+    ],
+  },
+  {
+    role: 'project_manager',
+    decision: 'Onaylandı',
+    approverName: 'Proje Yöneticisi',
+    approverEmail: 'pm@example.com',
+    updatedAt: '2026-12-09T10:15:00Z',
+    note: 'Uygun',
+    photos: [],
+  },
+  {
+    role: 'client',
+    decision: 'Onaylandı',
+    approverName: 'İşveren Temsilcisi',
+    approverEmail: 'isveren@example.com',
+    updatedAt: '2026-12-09T10:20:00Z',
+    note: 'Uygun',
+    photos: [],
+  },
+];
+const conflictAnalysis = analyzeStageApprovals(stageForTest);
+assert.equal(conflictAnalysis.hasCriticalConflict, true);
+assert.equal(conflictAnalysis.quorumMet, false);
+assert.equal(canApproveHandover(multiRoom, stageForTest).allowed, false);
+assert.equal(analyzeRoomApprovals(multiRoom).hasConflict, true);
+assert.equal(analyzeRoomApprovals(multiRoom).totalPhotos, 1);
+
+// Resolving conflict -> 3 distinct logged-in approvers + 0 rejections unlocks quorum
+stageForTest.disciplineApprovals[1].decision = 'Onaylandı';
+stageForTest.approvalNotes = [
+  {
+    id: 'dn-1',
+    role: 'mechanical_coordinator',
+    authorName: 'Mekanik Sorumlu',
+    authorEmail: 'mekanik@example.com',
+    text: 'Gider kotu düzeltildi',
+    createdAt: '2026-12-09T11:00:00Z',
+    photos: [
+      {
+        id: 'ph-3',
+        dataUrl: 'data:image/jpeg;base64,CCC',
+        caption: 'Düzeltme kanıtı',
+        addedBy: 'Mekanik Sorumlu',
+        addedAt: '2026-12-09T11:00:00Z',
+      },
+    ],
+  },
+];
+const cleanAnalysis = analyzeStageApprovals(stageForTest);
+assert.equal(cleanAnalysis.distinctApproverCount, 4);
+assert.equal(cleanAnalysis.quorumMet, true);
+assert.equal(cleanAnalysis.hasConflict, false);
+assert.equal(
+  canApproveHandover(multiRoom, stageForTest, { requireQuorum: true }).allowed,
+  true,
+);
+assert.equal(analyzeRoomApprovals(multiRoom).totalPhotos, 2);
+
+// Documents preserve discipline, fileName, note & relatedTasks for clickable detail view
+const builtDocs = buildDocuments([
+  {
+    code: 'DOC-001',
+    name: 'Mekanik Rev.04',
+    discipline: 'Mekanik',
+    revision: 'Rev.04',
+    date: '2026-12-09',
+    status: 'Onaylı',
+    relatedTasks: ['MEK-001', 'MEK-009'],
+    fileName: 'mekanik_rev04.pdf',
+    note: 'Yağ tutucu ve DKP kotları güncellendi',
+  },
+]);
+assert.equal(builtDocs[0]?.discipline, 'Mekanik');
+assert.equal(builtDocs[0]?.fileName, 'mekanik_rev04.pdf');
+assert.equal(builtDocs[0]?.note, 'Yağ tutucu ve DKP kotları güncellendi');
+assert.deepEqual(builtDocs[0]?.relatedTasks, ['MEK-001', 'MEK-009']);
+
+// 11. QR SVG generator, discipline role lock, procurement tracker & manpower log
+const qrUrl = 'https://proje.example.com/?room=PRJ%2F101%2F001';
+const qrMatrix = buildQrMatrix(qrUrl);
+assert.ok(qrMatrix.length >= 21);
+assert.equal(qrMatrix.length, qrMatrix[0].length);
+// Top-left finder pattern center (3,3) must always be dark
+assert.equal(qrMatrix[3][3], true);
+const qrUri = buildQrSvgDataUri(qrUrl);
+assert.ok(qrUri.startsWith('data:image/svg+xml;charset=utf-8,'));
+assert.ok(decodeURIComponent(qrUri).includes('<svg'));
+
+const roleConfig = {
+  enforced: true,
+  assignments: [
+    { email: 'saha@example.com', role: 'site_coordinator' },
+    { email: 'mekanik@example.com', role: 'mechanical_coordinator' },
+    { email: 'pm@example.com', role: 'admin' },
+  ],
+};
+assert.equal(
+  getActorAssignedRole('saha@example.com', roleConfig),
+  'site_coordinator',
+);
+assert.equal(
+  canActorSignDiscipline('saha@example.com', 'site_coordinator', roleConfig)
+    .allowed,
+  true,
+);
+assert.equal(
+  canActorSignDiscipline('saha@example.com', 'mechanical_coordinator', roleConfig)
+    .allowed,
+  false,
+);
+assert.equal(
+  canActorSignDiscipline('pm@example.com', 'client', roleConfig).allowed,
+  true,
+);
+assert.equal(
+  canActorSignDiscipline('unknown@example.com', 'client', roleConfig).allowed,
+  false,
+);
+assert.equal(
+  canActorSignDiscipline('unknown@example.com', 'client', {
+    ...roleConfig,
+    enforced: false,
+  }).allowed,
+  true,
+);
+
+assert.equal(DEFAULT_PROCUREMENT_PACKAGES.length, 5);
+assert.equal(procurementProgressPercent('tender'), 20);
+assert.equal(procurementProgressPercent('installed'), 100);
+
+assert.ok(DEFAULT_MANPOWER_LOG.length >= 4);
+assert.ok(totalHeadcount(DEFAULT_MANPOWER_LOG[0]) > 20);
+
+const xlsxOut = buildXlsxBytes([
+  {
+    name: 'Yonetici_Ozeti',
+    headers: ['Gösterge', 'Değer'],
+    rows: [
+      ['Proje', 'Örnek Şantiye'],
+      ['İlerleme', 64],
+    ],
+    colWidths: [20, 30],
+  },
+  {
+    name: 'Mahaller_4_Disiplin',
+    headers: ['Kod', 'Mahal Adı'],
+    rows: [['PRJ/101/001', 'Islak Üretim Bölümü']],
+  },
+]);
+// ZIP local file header signature PK\x03\x04
+assert.equal(xlsxOut[0], 0x50);
+assert.equal(xlsxOut[1], 0x4b);
+assert.equal(xlsxOut[2], 0x03);
+assert.equal(xlsxOut[3], 0x04);
+const xlsxAscii = Buffer.from(xlsxOut).toString('utf8');
+assert.ok(xlsxAscii.includes('Yonetici_Ozeti'));
+assert.ok(xlsxAscii.includes('Mahaller_4_Disiplin'));
+assert.ok(xlsxAscii.includes('Islak Üretim Bölümü'));
+
+// 12. Overhead natural gas & fire/sprinkler piping must NEVER lock Phase 1 (must be post-ceramic Phase 4)
+const allSampleRooms = buildRoomCatalogFromSeeds(SAMPLE_ROOM_SEEDS);
+for (const room of allSampleRooms) {
+  const phase1Items = room.checklist.filter((item) => item.phase === 1);
+  for (const item of phase1Items) {
+    assert.equal(
+      /doğalgaz borulama/i.test(item.title),
+      false,
+      `Phase 1 item ${room.code}/${item.code} must not require natural gas piping`,
+    );
+    assert.equal(
+      /sprinkler/i.test(item.title),
+      false,
+      `Phase 1 item ${room.code}/${item.code} must not require sprinkler piping`,
+    );
+  }
+}
+
+const cookingRooms = allSampleRooms.filter(
+  (room) => room.specs?.profile === 'cooking-bakery',
+);
+assert.ok(cookingRooms.length > 0);
+for (const room of cookingRooms) {
+  const item44 = room.checklist.find((i) => i.code === '4.4');
+  const item45 = room.checklist.find((i) => i.code === '4.5');
+  assert.equal(item44?.phase, 4);
+  assert.match(item44?.title ?? '', /Doğalgaz borulaması/i);
+  assert.equal(item45?.phase, 4);
+  assert.match(item45?.title ?? '', /Yangın\/sprinkler borulaması/i);
+}
+
+// Legacy cooking-bakery migration preserves saved statuses & moves UL300 4.4 -> 4.5 while inserting post-ceramic gas 4.4
+const legacyCooking = structuredClone(cookingRooms[0]);
+legacyCooking.checklist = legacyCooking.checklist
+  .filter((i) => i.code !== '4.5')
+  .map((i) => {
+    if (i.code === '1.5') {
+      return {
+        ...i,
+        title:
+          'Doğalgaz borulaması, selenoid vana interlock altyapısı ve kaba/ince sıva tamamlandı',
+        status: 'Uygun',
+      };
+    }
+    if (i.code === '4.4') {
+      return {
+        ...i,
+        title:
+          'Davlumbaz UL300 ıslak kimyasal yangın söndürme ve gaz/elektrik kesme interlock’u bağlandı',
+        status: 'Uygun',
+        note: 'UL300 teyitli',
+      };
+    }
+    return i;
+  });
+const migratedCooking = normalizeRoomChecklistWithTemplate(legacyCooking);
+assert.equal(
+  /Doğalgaz borulaması/i.test(
+    migratedCooking.checklist.find((i) => i.code === '1.5')?.title ?? '',
+  ),
+  false,
+);
+assert.equal(
+  migratedCooking.checklist.find((i) => i.code === '1.5')?.status,
+  'Uygun',
+);
+assert.match(
+  migratedCooking.checklist.find((i) => i.code === '4.4')?.title ?? '',
+  /Doğalgaz borulaması/i,
+);
+assert.equal(
+  migratedCooking.checklist.find((i) => i.code === '4.4')?.status,
+  'Bekliyor',
+);
+assert.equal(
+  migratedCooking.checklist.find((i) => i.code === '4.5')?.status,
+  'Uygun',
+);
+assert.equal(
+  migratedCooking.checklist.find((i) => i.code === '4.5')?.note,
+  'UL300 teyitli',
+);
+
+// 13. Editor & admin access normalization, email validation & mutation guards
+assert.equal(
+  normalizeEditorEmail('  Yonetici@EXAMPLE.com '),
+  'yonetici@example.com',
+);
+for (const validEmail of [
+  'yonetici@example.com',
+  'mekanik@example.com',
+  'saha@example.com',
+  'elektrik@example.com',
+  'ince@example.com',
+]) {
+  assert.equal(isValidEditorEmail(validEmail), true);
+}
+for (const badEmail of ['', 'abc', 'a@b', 'a b@example.com']) {
+  assert.equal(isValidEditorEmail(badEmail), false);
+}
+
+const singleAdminEditors = [
+  {
+    email: 'yonetici@example.com',
+    label: 'Proje Yöneticisi',
+    isAdmin: true,
+    createdAt: '2026-08-30T19:26:26Z',
+  },
+  {
+    email: 'mekanik@example.com',
+    label: 'Mekanik Koordinatör',
+    isAdmin: false,
+    createdAt: '2026-12-14T09:00:00Z',
+  },
+];
+assert.equal(
+  canMutateEditorEntry(
+    singleAdminEditors,
+    'yonetici@example.com',
+    'yonetici@example.com',
+    'delete',
+  ).allowed,
+  false,
+);
+assert.equal(
+  canMutateEditorEntry(
+    singleAdminEditors,
+    'yonetici@example.com',
+    'yonetici@example.com',
+    'demote',
+  ).allowed,
+  false,
+);
+assert.equal(
+  canMutateEditorEntry(
+    singleAdminEditors,
+    'yonetici@example.com',
+    'other-admin@example.com',
+    'delete',
+  ).allowed,
+  false,
+);
+assert.equal(
+  canMutateEditorEntry(
+    singleAdminEditors,
+    'yonetici@example.com',
+    'other-admin@example.com',
+    'demote',
+  ).allowed,
+  false,
+);
+assert.equal(
+  canMutateEditorEntry(
+    singleAdminEditors,
+    'mekanik@example.com',
+    'yonetici@example.com',
+    'delete',
+  ).allowed,
+  true,
+);
+
+const twoAdminsEditors = [
+  ...singleAdminEditors,
+  {
+    email: 'saha@example.com',
+    label: 'Saha Koordinatörü',
+    isAdmin: true,
+    createdAt: '2026-12-14T09:00:00Z',
+  },
+];
+assert.equal(
+  canMutateEditorEntry(
+    twoAdminsEditors,
+    'saha@example.com',
+    'yonetici@example.com',
+    'demote',
+  ).allowed,
+  true,
+);
+
+// 13. Google Drive room folder naming, Turkish transliteration, and photo stats
+assert.equal(
+  sanitizeDriveSegment('YÖNETİM KURULU / (ÖZEL)', 'Mahal'),
+  'YONETIM_KURULU_OZEL',
+);
+assert.equal(
+  buildRoomDriveFloorFolder('-01 FFL', 'Bodrum (-01 FFL)'),
+  '-01_Bodrum_Kat',
+);
+assert.equal(
+  buildRoomDriveFloorFolder('00 FFL', 'Zemin (00 FFL)'),
+  '00_Zemin_Kat',
+);
+assert.equal(
+  buildRoomDriveFloorFolder('01 FFL', '1. Kat (01 FFL)'),
+  '01_1_Kat',
+);
+assert.equal(
+  buildRoomDriveFloorFolder('02 FFL', '2. Kat (02 FFL)'),
+  '02_2_Kat',
+);
+assert.equal(
+  buildRoomDriveFloorFolder('03 FFL', '3. Kat / Çatı (03 FFL)'),
+  '03_Cati_Ofis_Kati',
+);
+assert.equal(buildRoomDriveFloorFolder('', ''), 'Genel_Kat');
+
+assert.equal(
+  buildRoomDriveFolderName('PRJ/102/001', 'PİŞİRME'),
+  'PRJ_102_001_PISIRME',
+);
+assert.equal(
+  buildRoomDriveFolderName('PRJ/201/001', 'PAKETLEME PLANLAMA ODASI'),
+  'PRJ_201_001_PAKETLEME_PLANLAMA_ODASI',
+);
+assert.equal(
+  buildRoomDriveFolderName('PRJ/301/001', 'YÖNETİM KURULU ODASI'),
+  'PRJ_301_001_YONETIM_KURULU_ODASI',
+);
+
+const statsRoom = createDefaultRoomHandover({
+  code: 'PRJ/101/001',
+  name: 'ISLAK ÜRETİM',
+  floor: 'Zemin Kat (00 FFL)',
+  areaSqm: 96,
+  regime: 'Islak Üretim',
+  profile: 'wet-production',
+});
+statsRoom.checklist[0].photos = [
+  {
+    id: 'p1',
+    dataUrl: 'data:image/jpeg;base64,AA==',
+    caption: 'synced photo',
+    addedBy: 'Denetçi',
+    addedAt: '2026-12-14T09:00:00Z',
+    driveStatus: 'synced',
+    driveUrl: 'https://drive.google.com/file/d/abc/view',
+    driveFolderUrl: 'https://drive.google.com/drive/folders/fold1',
+  },
+  {
+    id: 'p2',
+    dataUrl: 'data:image/jpeg;base64,BB==',
+    caption: 'failed photo',
+    addedBy: 'Denetçi',
+    addedAt: '2026-12-14T09:05:00Z',
+    driveStatus: 'failed',
+    driveError: 'abv is not defined',
+  },
+];
+statsRoom.punchList.push({
+  id: 'punch-stat',
+  phase: 2,
+  description: 'Test eksik',
+  owner: 'Ekip',
+  dueDate: null,
+  status: 'Açık',
+  closingNote: '',
+  createdAt: '2026-12-14',
+  photos: [
+    {
+      id: 'p3',
+      dataUrl: 'data:image/jpeg;base64,CC==',
+      caption: 'local photo',
+      addedBy: 'Denetçi',
+      addedAt: '2026-12-14T09:10:00Z',
+      driveStatus: 'local',
+    },
+  ],
+});
+const drivePhotoStats = collectRoomPhotoStats(statsRoom);
+assert.equal(drivePhotoStats.total, 3);
+assert.equal(drivePhotoStats.synced, 1);
+assert.equal(drivePhotoStats.unsynced, 2);
+assert.equal(drivePhotoStats.failed, 1);
+assert.equal(
+  drivePhotoStats.firstDriveFolderUrl,
+  'https://drive.google.com/drive/folders/fold1',
+);
+
+// 14. Dated Google Drive archive bundles (Reports, Manpower, Kanban, Documents, Executive)
+assert.equal(formatArchiveDateStamp('2026-12-09T14:30:00Z'), '2026-12-09');
+assert.equal(buildArchiveMonthFolder('2026-12-09'), '2026-12');
+
+const siteMd = buildSiteReportMarkdown(
+  {
+    code: 'RAP-20261209-SAHA',
+    periodStart: '2026-12-01',
+    periodEnd: '2026-12-09',
+    reportDate: '2026-12-09',
+    recordType: 'Durum Revizyonu',
+    generalNote: 'Genel özet notu.',
+    progressNote: 'İlerleme notu.',
+    teamNote: 'Ekip notu.',
+    safetyQualityNote: 'İSG notu.',
+    sourceDocument: 'Saha tespiti',
+  },
+  'Örnek Şantiye',
+);
+assert.equal(siteMd.dateStamp, '2026-12-09');
+assert.equal(siteMd.monthFolder, '2026-12');
+assert.equal(siteMd.fileName, '2026-12-09_RAP-20261209-SAHA.md');
+assert.ok(siteMd.content.includes('Örnek Şantiye — Saha Raporu'));
+
+const manpowerMd = buildManpowerReportMarkdown(
+  DEFAULT_MANPOWER_LOG[0],
+  DEFAULT_MANPOWER_LOG,
+  'Örnek Şantiye',
+);
+assert.equal(manpowerMd.dateStamp, DEFAULT_MANPOWER_LOG[0].date);
+assert.ok(manpowerMd.fileName.endsWith('_Gunluk_Puantaj_ISG.md'));
+assert.ok(manpowerMd.content.includes('**TOPLAM**'));
+
+const kanbanBundle = buildKanbanArchiveBundle({
+  projectCode: 'PROJE-001',
+  projectName: 'Örnek Şantiye',
+  confirmations: SAMPLE_FIELD_ISSUES_CATALOG,
+  dateStamp: '2026-12-14',
+});
+assert.equal(kanbanBundle.monthFolder, '2026-12');
+assert.equal(kanbanBundle.mdFileName, '2026-12-14_Saha_Kanban_Ozeti.md');
+assert.equal(
+  kanbanBundle.xlsxFileName,
+  '2026-12-14_Saha_Kanban_Raporu.xlsx',
+);
+assert.equal(kanbanBundle.xlsxSheets.length, 3);
+const kanbanXlsx = buildXlsxBytes(kanbanBundle.xlsxSheets);
+assert.equal(kanbanXlsx[0], 0x50);
+assert.equal(kanbanXlsx[1], 0x4b);
+
+const docsBundle = buildDocumentsRegisterBundle({
+  projectCode: 'PROJE-001',
+  projectName: 'Örnek Şantiye',
+  documents: buildDocuments([
+    {
+      code: 'DOC-001',
+      name: 'Örnek Pafta',
+      discipline: 'Mimari',
+      revision: 'Rev.02',
+      date: '2026-12-01',
+      status: 'Güncel',
+      relatedTasks: ['T-01'],
+      fileName: 'pafta.dwg',
+      note: 'Revize edildi',
+    },
+  ]),
+  dateStamp: '2026-12-14',
+});
+assert.equal(
+  docsBundle.mdFileName,
+  '2026-12-14_Belge_ve_Revizyon_Listesi.md',
+);
+assert.equal(
+  docsBundle.xlsxFileName,
+  '2026-12-14_Belge_ve_Revizyon_Listesi.xlsx',
+);
+assert.equal(docsBundle.xlsxSheets.length, 2);
+const docsXlsx = buildXlsxBytes(docsBundle.xlsxSheets);
+assert.equal(docsXlsx[0], 0x50);
+assert.equal(docsXlsx[1], 0x4b);
+
+const execBundle = buildExecutiveArchiveBundle({
+  projectCode: 'PROJE-001',
+  projectName: 'Örnek Şantiye',
+  targetDate: TEST_TARGET_FINISH_DATE,
+  schedule,
+  tasks: [],
+  rooms: [statsRoom],
+  confirmations: SAMPLE_FIELD_ISSUES_CATALOG,
+  procurement: DEFAULT_PROCUREMENT_PACKAGES,
+  dateStamp: '2026-12-14',
+});
+assert.equal(execBundle.monthFolder, '2026-12');
+assert.equal(
+  execBundle.xlsxFileName,
+  '2026-12-14_PROJE-001_Yonetici_Raporu.xlsx',
+);
+assert.equal(execBundle.xlsxSheets.length, 4);
+const execXlsx = buildXlsxBytes(execBundle.xlsxSheets);
+assert.equal(execXlsx[0], 0x50);
+assert.equal(execXlsx[1], 0x4b);
+
+// 15. Zero-deletion hardening (Drive v2.2 no-delete, Supabase schema & lossless state merge)
+const bridgeGs = await fs.readFile(
+  path.join(root, 'deploy/google-drive-photo-bridge.gs'),
+  'utf8',
+);
+assert.equal(/\.setTrashed\s*\(/.test(bridgeGs), false);
+assert.equal(bridgeGs.includes('setTrashed'), false);
+assert.equal(bridgeGs.includes('trashMatchingFiles_'), false);
+assert.ok(bridgeGs.includes("version: '2.2'"));
+assert.ok(bridgeGs.includes('setupFolders'));
+assert.ok(bridgeGs.includes("service: 'santiye-drive-bridge'"));
+assert.ok(bridgeGs.includes('noDeleteMode: true'));
+assert.ok(bridgeGs.includes('resolveUniqueFileName_'));
+
+const [pageTsx, driveUploadTs, schemaSql] = await Promise.all([
+  fs.readFile(path.join(root, 'app/page.tsx'), 'utf8'),
+  fs.readFile(path.join(root, 'lib/drive-upload.ts'), 'utf8'),
+  fs.readFile(path.join(root, 'supabase/schema.sql'), 'utf8'),
+]);
+assert.equal(pageTsx.includes('replaceExisting'), false);
+assert.equal(driveUploadTs.includes('replaceExisting'), false);
+assert.ok(
+  schemaSql.includes('create table if not exists public.project_app_state'),
+);
+assert.ok(schemaSql.includes('revoke delete on'));
+
+// Lossless manpower merge keeps unique dates from both sides
+const mergedManpower = mergeManpowerLogs(
+  [DEFAULT_MANPOWER_LOG[0]],
+  [
+    {
+      ...DEFAULT_MANPOWER_LOG[1],
+      date: '2026-12-15',
+      note: 'Yeni saha günü',
+    },
+  ],
+);
+assert.equal(mergedManpower.length, 2);
+assert.equal(mergedManpower[0].date, '2026-12-15');
+
+// Lossless procurement merge preserves packages added on secondary side
+const mergedProc = mergeProcurementPackages(
+  [DEFAULT_PROCUREMENT_PACKAGES[0]],
+  [
+    {
+      ...DEFAULT_PROCUREMENT_PACKAGES[1],
+      code: 'TED-099',
+      title: 'Ek saha paketi',
+    },
+  ],
+);
+assert.equal(mergedProc.length, 2);
+assert.ok(mergedProc.some((item) => item.code === 'TED-099'));
+
+// Lossless document Drive links merge preserves every link
+const mergedLinks = mergeDocumentDriveLinks(
+  { 'DOC-01': 'https://drive.google.com/file/d/server111111/view' },
+  {
+    'DOC-01': 'https://drive.google.com/file/d/local000000/view',
+    'DOC-02': 'https://drive.google.com/file/d/local222222/view',
+  },
+);
+assert.equal(
+  mergedLinks['DOC-01'],
+  'https://drive.google.com/file/d/server111111/view',
+);
+assert.equal(
+  mergedLinks['DOC-02'],
+  'https://drive.google.com/file/d/local222222/view',
+);
+
+// Lossless room conflict merge combines photos, notes, discipline approvals & punch items
+const conflictServerRoom = structuredClone(statsRoom);
+conflictServerRoom.version = 12;
+conflictServerRoom.handovers[0].disciplineApprovals = [
+  {
+    role: 'mechanical_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Mekanik Koordinatör',
+    approverEmail: 'mekanik@example.com',
+    updatedAt: '2026-12-14T10:00:00Z',
+    note: 'Mekanik uygun',
+    photos: [],
+  },
+];
+conflictServerRoom.handovers[0].approvalNotes = [
+  {
+    id: 'note-server-1',
+    role: 'mechanical_coordinator',
+    authorName: 'Mekanik Koordinatör',
+    authorEmail: 'mekanik@example.com',
+    text: 'Test basıncı doğrulandı',
+    createdAt: '2026-12-14T10:01:00Z',
+    photos: [],
+  },
+];
+
+const conflictLocalRoom = structuredClone(statsRoom);
+conflictLocalRoom.version = 11;
+conflictLocalRoom.checklist[0].status = 'Uygun';
+conflictLocalRoom.checklist[0].note = 'Sahada seramik kontrol edildi';
+conflictLocalRoom.checklist[0].photos = [
+  ...(conflictServerRoom.checklist[0].photos ?? []),
+  {
+    id: 'p-local-new',
+    dataUrl: 'data:image/jpeg;base64,DD==',
+    caption: 'Yeni eklenen saha fotoğrafı',
+    addedBy: 'Saha Koordinatörü',
+    addedAt: '2026-12-14T10:05:00Z',
+    driveStatus: 'synced',
+    driveUrl: 'https://drive.google.com/file/d/newphoto123/view',
+  },
+];
+conflictLocalRoom.handovers[0].disciplineApprovals = [
+  {
+    role: 'site_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Saha Koordinatörü',
+    approverEmail: 'saha@example.com',
+    updatedAt: '2026-12-14T10:06:00Z',
+    note: 'Saha uygun',
+    photos: [],
+  },
+];
+conflictLocalRoom.handovers[0].approvalNotes = [
+  {
+    id: 'note-local-2',
+    role: 'site_coordinator',
+    authorName: 'Saha Koordinatörü',
+    authorEmail: 'saha@example.com',
+    text: 'Saha fotoğrafı eklendi',
+    createdAt: '2026-12-14T10:06:30Z',
+    photos: [],
+  },
+];
+conflictLocalRoom.punchList.push({
+  id: 'punch-local-2',
+  phase: 2,
+  description: 'Local eklenen eksik',
+  owner: 'Saha Ekibi',
+  dueDate: null,
+  status: 'Açık',
+  closingNote: '',
+  createdAt: '2026-12-14',
+});
+
+const mergedConflictRoom = mergeRoomHandoverConflict(
+  conflictServerRoom,
+  conflictLocalRoom,
+);
+assert.equal(mergedConflictRoom.version, 12);
+assert.equal(mergedConflictRoom.checklist[0].status, 'Uygun');
+assert.equal(
+  mergedConflictRoom.checklist[0].note,
+  'Sahada seramik kontrol edildi',
+);
+assert.equal(mergedConflictRoom.checklist[0].photos?.length, 3);
+assert.equal(mergedConflictRoom.handovers[0].disciplineApprovals?.length, 2);
+assert.equal(mergedConflictRoom.handovers[0].approvalNotes?.length, 2);
+assert.equal(mergedConflictRoom.punchList.length, 2);
+
+// =========================================================================
+// 11. Auto Weekly Report Generator + AI Master Sync (Zero-Deletion Tests)
+// =========================================================================
+
+// 11a. Unique report code generation avoids collisions & preserves existing reports
+assert.equal(
+  generateUniqueWeeklyReportCode('2026-12-14', []),
+  'RAP-20261214-HAFTALIK',
+);
+assert.equal(
+  generateUniqueWeeklyReportCode('2026-12-14', [
+    {
+      code: 'RAP-20261214-HAFTALIK',
+      periodStart: '2026-12-08',
+      periodEnd: '2026-12-14',
+      reportDate: '2026-12-14',
+      recordType: 'Haftalık İlerleme Raporu',
+      generalNote: 'Önceki rapor',
+      progressNote: '',
+      teamNote: '',
+      safetyQualityNote: '',
+      sourceDocument: '',
+    },
+  ]),
+  'RAP-20261214-HAFTALIK-2',
+);
+
+const sampleTaskSet = [
+  {
+    phase: 'Kaba & Altyapı',
+    phaseOrder: 1,
+    code: 'PRJ-T01',
+    name: 'Bodrum şap imalatı',
+    description: '',
+    owner: 'Saha Şefi',
+    contractor: 'Taşeron A',
+    startDate: '2026-12-01',
+    endDate: '2026-12-10',
+    actualStartDate: null,
+    actualEndDate: null,
+    progress: 50,
+    status: 'Devam Ediyor',
+    priority: 'Yüksek',
+    delayDays: 0,
+    dependencies: [],
+    sourceDocument: 'BLG-001',
+    revision: 'R01',
+    note: 'İlk saha notu',
+  },
+  {
+    phase: 'Kaba & Altyapı',
+    phaseOrder: 1,
+    code: 'PRJ-T02',
+    name: 'Zemin kuru duvar örümü',
+    description: '',
+    owner: 'Mimari Ekip',
+    contractor: 'Taşeron B',
+    startDate: '2026-12-02',
+    endDate: '2026-12-15',
+    actualStartDate: null,
+    actualEndDate: null,
+    progress: 20,
+    status: 'Planlandı',
+    priority: 'Normal',
+    delayDays: 0,
+    dependencies: [],
+    sourceDocument: 'BLG-001',
+    revision: 'R01',
+    note: 'Dokunulmayan görev notu',
+  },
+];
+
+const sampleDocs = [
+  {
+    code: 'BLG-001',
+    name: 'Zemin Kat Mimari Revizyon',
+    discipline: 'Mimari',
+    revision: 'R01',
+    date: '2026-12-01',
+    status: 'Onaylandı',
+    relatedTasks: ['PRJ-T01'],
+    fileName: 'PRJ_Zemin_R01.pdf',
+    note: 'İlk revizyon notu',
+  },
+  {
+    code: 'BLG-002',
+    name: 'Mekanik P&ID',
+    discipline: 'Mekanik',
+    revision: 'R00',
+    date: '2026-11-20',
+    status: 'Taslak',
+    relatedTasks: [],
+    fileName: 'PRJ_Mek.pdf',
+    note: '',
+  },
+];
+
+const sampleSchedule = buildScheduleForecast(sampleTaskSet);
+const roomsWithRichState = allSampleRooms.map((room, index) => {
+  if (index === 0) {
+    return structuredClone({
+      ...mergedConflictRoom,
+      code: room.code,
+      name: room.name,
+      floor: room.floor,
+    });
+  }
+  return room;
+});
+
+const weeklyAuto = buildAutoWeeklyReport({
+  projectCode: 'PROJE-001',
+  projectName: 'Örnek Şantiye Projesi',
+  targetDate: TEST_TARGET_FINISH_DATE,
+  periodStart: '2026-12-05',
+  periodEnd: '2026-12-12',
+  schedule: sampleSchedule,
+  tasks: sampleTaskSet,
+  rooms: roomsWithRichState,
+  confirmations: [...SAMPLE_FIELD_ISSUES_CATALOG],
+  procurement: [...DEFAULT_PROCUREMENT_PACKAGES],
+  manpower: [...DEFAULT_MANPOWER_LOG],
+  documents: sampleDocs,
+  existingReports: [],
+});
+
+assert.equal(weeklyAuto.report.code, 'RAP-20261212-HAFTALIK');
+assert.equal(weeklyAuto.metrics.totalRooms, allSampleRooms.length);
+assert.equal(weeklyAuto.metrics.totalRoomPhotos, 4);
+assert.ok(weeklyAuto.metrics.manpowerDaysCount >= 4);
+assert.ok(weeklyAuto.report.generalNote.includes('Örnek Şantiye Projesi'));
+assert.ok(weeklyAuto.report.progressNote.includes('Faz Bazlı İlerleme'));
+assert.ok(weeklyAuto.report.teamNote.includes('Toplam adam-gün'));
+assert.ok(weeklyAuto.report.safetyQualityNote.includes('İSG Puanı'));
+assert.ok(weeklyAuto.whatsAppText.includes('*Örnek Şantiye Projesi'));
+
+// 11b. Master Template strips ALL base64 photo dataUrl strings while keeping sample rooms & catalogs
+const masterPkg = buildAiMasterTemplate({
+  project: {
+    code: 'PROJE-001',
+    name: 'Örnek Şantiye Projesi',
+    location: 'İstanbul',
+    targetDate: TEST_TARGET_FINISH_DATE,
+  },
+  tasks: sampleTaskSet,
+  rooms: roomsWithRichState,
+  confirmations: [...SAMPLE_FIELD_ISSUES_CATALOG],
+  procurement: [...DEFAULT_PROCUREMENT_PACKAGES],
+  manpower: [...DEFAULT_MANPOWER_LOG],
+  documents: sampleDocs,
+  docDriveLinks: { 'BLG-001': 'https://drive.google.com/file/d/doc1/view' },
+  reports: [weeklyAuto.report],
+});
+assert.equal(masterPkg.schemaVersion, AI_MASTER_SCHEMA_VERSION);
+assert.equal(masterPkg.referenceCatalog.rooms.length, allSampleRooms.length);
+assert.equal(masterPkg.referenceCatalog.tasks.length, 2);
+assert.equal(
+  JSON.stringify(masterPkg).includes('data:image/'),
+  false,
+  'Master JSON must strip heavy base64 image blobs',
+);
+
+const aiPrompt = buildAiMasterPrompt({
+  projectCode: 'PROJE-001',
+  projectName: 'Örnek Şantiye Projesi',
+  targetDate: TEST_TARGET_FINISH_DATE,
+  todayIso: '2026-12-14',
+});
+assert.ok(aiPrompt.includes(AI_MASTER_SCHEMA_VERSION));
+assert.ok(aiPrompt.includes('PROJE-001'));
+
+// 11c. extractJsonFromAiText supports fenced markdown blocks & prose wrappers
+const rawJsonParse = extractJsonFromAiText(
+  '{"schemaVersion":"santiye-ai-master-v1","updates":{}}',
+);
+assert.equal(rawJsonParse.ok, true);
+
+const fencedAiOutput = [
+  'Merhaba, bu haftaki saha notlarına göre güncelleme paketi aşağıdadır:',
+  '```json',
+  JSON.stringify(
+    {
+      schemaVersion: AI_MASTER_SCHEMA_VERSION,
+      updates: {
+        weeklyReport: {
+          periodStart: '2026-12-08',
+          periodEnd: '2026-12-14',
+          generalNote: 'AI tarafından özetlenen haftalık dönem raporu.',
+          progressNote: 'Bodrum şap imalatı ilerledi.',
+          teamNote: 'Toplam 38 kişilik ekip sahada çalıştı.',
+          safetyQualityNote: 'İSG denetiminde açık risk bulunmadı.',
+        },
+        taskUpdates: [
+          {
+            code: 'PRJ-T01',
+            status: 'Tamamlandı',
+            progress: 100,
+            note: 'Şap kürlenme tamamlandı.',
+          },
+          {
+            code: 'PRJ-T02',
+            startDate: '2026-12-20',
+            endDate: '2026-12-10',
+          },
+          {
+            code: 'NON-EXISTENT-TASK',
+            progress: 50,
+          },
+        ],
+        roomUpdates: [
+          {
+            code: roomsWithRichState[0].code,
+            checklistUpdates: [
+              {
+                code: roomsWithRichState[0].checklist[1].code,
+                status: 'Uygun',
+                note: 'Lazer kot kontrolü olumlu.',
+              },
+            ],
+            handoverUpdates: [
+              {
+                code: '1-2',
+                decision: 'Uygun',
+                note: 'WhatsApp teyidi sonrası Faz 1-2 onaylandı.',
+              },
+            ],
+            newPunchItems: [
+              {
+                phase: 2,
+                description: 'Kapı eşik mastic derzi çekilecek',
+                owner: 'İnce İşler Ekibi',
+              },
+            ],
+            punchClosures: [
+              {
+                idOrDescription: 'Local eklenen eksik',
+                closingNote: 'Saha ekibi tarafından giderildi.',
+              },
+            ],
+            fieldNote:
+              '14.12 WhatsApp toplantısında fotoğraf ve kotlar teyit edildi.',
+          },
+          {
+            code: 'NON-EXISTENT-ROOM',
+            fieldNote: 'Atlanmalı',
+          },
+        ],
+        kanbanUpdates: [
+          {
+            code: 'ACL-001',
+            stage: 'review',
+            priority: 'Kritik',
+            note: 'Numune epoksi test sonucu paylaşıldı.',
+          },
+          {
+            code: 'UNKNOWN-SH',
+            note: 'Bilinmeyen kod',
+          },
+        ],
+        newKanbanItems: [
+          {
+            subject: 'Bodrum pompa odası vantilasyon menfezi teyidi',
+            discipline: 'Mekanik & HVAC',
+            floor: 'Bodrum Kat',
+            priority: 'Yüksek',
+            stage: 'todo',
+            owner: 'Mekanik Ekip',
+            note: 'WhatsApp grubundan eklendi.',
+          },
+          {
+            code: 'ACL-001',
+            subject: 'Mevcut kodla çakışan sahte ekleme atlanmalı',
+          },
+        ],
+        manpowerEntries: [
+          {
+            date: '2026-12-14',
+            weather: '14°C · Açık',
+            hseScore: 92,
+            trades: {
+              kabaInce: 10,
+              seramikSap: 12,
+              mekanikHvac: 6,
+              elektrik: 5,
+              sogukOda: 4,
+              isgYonetim: 3,
+            },
+            note: 'Zemin yalıtım + 1. kat panel montajı paralel devam ediyor.',
+          },
+        ],
+        procurementUpdates: [
+          {
+            code: 'TED-001',
+            stage: 'ordered',
+            supplier: 'Asansör Firması A.Ş.',
+            orderDate: '2026-12-14',
+            fieldNote: 'Sözleşme imzalandı, avans onaylandı.',
+          },
+        ],
+        newProcurementPackages: [
+          {
+            title: 'Gıda Hijyenik LED Armatür Paketi',
+            discipline: 'Elektrik',
+            risk: 'Normal',
+            stage: 'tender',
+          },
+        ],
+        documentUpdates: [
+          {
+            code: 'BLG-002',
+            revision: 'R01',
+            status: 'Onaylandı',
+            note: 'P&ID vana listesi güncellendi.',
+            driveUrl: 'https://drive.google.com/file/d/pidr01/view',
+          },
+        ],
+      },
+    },
+    null,
+    2,
+  ),
+  '```',
+  'Ek sorularınız olursa haber verin.',
+].join('\n');
+
+const extractedFenced = extractJsonFromAiText(fencedAiOutput);
+assert.equal(extractedFenced.ok, true);
+assert.equal(extractJsonFromAiText('geçersiz metin yok json').ok, false);
+
+const targetRoomBefore = roomsWithRichState[0];
+const acl001Before = SAMPLE_FIELD_ISSUES_CATALOG.find((c) => c.code === 'ACL-001');
+assert.ok(acl001Before);
+
+const mergePlan = planAiMasterMerge(extractedFenced.data, {
+  projectCode: 'PROJE-001',
+  tasks: sampleTaskSet,
+  rooms: roomsWithRichState,
+  confirmations: [...SAMPLE_FIELD_ISSUES_CATALOG],
+  procurement: [...DEFAULT_PROCUREMENT_PACKAGES],
+  manpower: [...DEFAULT_MANPOWER_LOG],
+  documents: sampleDocs,
+  docDriveLinks: { 'BLG-001': 'https://drive.google.com/file/d/doc1/view' },
+  reports: [weeklyAuto.report],
+  todayIso: '2026-12-14',
+});
+
+// Warnings caught non-destructively without crashing valid updates
+assert.ok(mergePlan.warnings.some((w) => w.includes('NON-EXISTENT-TASK')));
+assert.ok(mergePlan.warnings.some((w) => w.includes('PRJ-T02'))); // inverted date rejected
+assert.ok(mergePlan.warnings.some((w) => w.includes('NON-EXISTENT-ROOM')));
+assert.ok(mergePlan.warnings.some((w) => w.includes('UNKNOWN-SH')));
+assert.ok(mergePlan.warnings.some((w) => w.includes('ACL-001'))); // duplicate explicit code skipped
+
+// Task update: PRJ-T01 updated & appended note; PRJ-T02 invalid date skipped
+assert.equal(mergePlan.taskUpdates.length, 1);
+assert.equal(mergePlan.taskUpdates[0].code, 'PRJ-T01');
+assert.equal(mergePlan.taskUpdates[0].patch.status, 'Tamamlandı');
+assert.equal(mergePlan.taskUpdates[0].patch.progress, 100);
+assert.ok(
+  mergePlan.taskUpdates[0].patch.note?.includes('İlk saha notu') &&
+    mergePlan.taskUpdates[0].patch.note?.includes('Şap kürlenme tamamlandı.'),
+  'Existing task note must be preserved when AI adds new note',
+);
+
+// Room update: ALL photos, disciplineApprovals, prior notes & untouched checklist/punch preserved!
+assert.equal(mergePlan.roomUpdates.length, 1);
+const updatedRoom = mergePlan.roomUpdates[0].nextRoom;
+assert.equal(
+  updatedRoom.checklist[0].photos?.length,
+  targetRoomBefore.checklist[0].photos?.length,
+  'Existing checklist photos MUST stay intact',
+);
+assert.equal(updatedRoom.checklist[1].status, 'Uygun');
+assert.equal(
+  updatedRoom.handovers[0].disciplineApprovals?.length,
+  targetRoomBefore.handovers[0].disciplineApprovals?.length,
+  'Existing 4-discipline approvals MUST stay intact',
+);
+assert.equal(
+  updatedRoom.handovers[0].approvalNotes?.length,
+  (targetRoomBefore.handovers[0].approvalNotes?.length ?? 0) + 1,
+  'AI fieldNote must append without deleting existing approvalNotes',
+);
+assert.ok(
+  updatedRoom.punchList.some(
+    (p) => p.description === 'Local eklenen eksik' && p.status === 'Kapatıldı',
+  ),
+);
+assert.ok(
+  updatedRoom.punchList.some(
+    (p) =>
+      p.description === 'Kapı eşik mastic derzi çekilecek' &&
+      p.status === 'Açık',
+  ),
+);
+assert.ok(updatedRoom.punchList.length >= 3);
+
+// Kanban updates & new Kanban items
+assert.equal(mergePlan.kanbanUpdates.length, 1);
+assert.equal(mergePlan.kanbanUpdates[0].nextItem.status, 'Teyit Bekliyor');
+assert.ok(
+  mergePlan.kanbanUpdates[0].nextItem.decision.includes(
+    acl001Before.decision.split('\n')[0] ?? '',
+  ) &&
+    mergePlan.kanbanUpdates[0].nextItem.decision.includes(
+      'Numune epoksi test sonucu paylaşıldı.',
+    ),
+  'Existing Kanban notes must be preserved when AI appends a note',
+);
+assert.equal(mergePlan.newKanbanItems.length, 1);
+assert.equal(mergePlan.newKanbanItems[0].code, 'SH-005');
+
+// Manpower & Procurement & Documents & Weekly Report (zero-deletion merge checks)
+assert.equal(
+  mergePlan.mergedManpower.length,
+  DEFAULT_MANPOWER_LOG.length + 1,
+  'Adding a manpower day must preserve all prior dates',
+);
+assert.equal(
+  mergePlan.mergedProcurement.length,
+  DEFAULT_PROCUREMENT_PACKAGES.length + 1,
+  'Adding/updating procurement packages must preserve all prior packages',
+);
+assert.equal(mergePlan.procurementUpdates[0].nextPackage.stage, 'ordered');
+assert.equal(mergePlan.documentUpdates.length, 1);
+assert.equal(
+  mergePlan.mergedDocDriveLinks['BLG-001'],
+  'https://drive.google.com/file/d/doc1/view',
+  'Existing document Drive links must remain preserved',
+);
+assert.equal(
+  mergePlan.mergedDocDriveLinks['BLG-002'],
+  'https://drive.google.com/file/d/pidr01/view',
+);
+assert.ok(mergePlan.weeklyReport);
+assert.equal(mergePlan.weeklyReport.code, 'RAP-20261214-HAFTALIK');
+
+// 12. Editor Role Catalog & Resolution (presets + custom 'diger')
+assert.ok(PREDEFINED_EDITOR_ROLES.length >= 10);
+assert.ok(PREDEFINED_EDITOR_ROLES.some((role) => role.key === 'diger'));
+
+const pmRole = resolveEditorRole('proje_muduru');
+assert.equal(pmRole.roleKey, 'proje_muduru');
+assert.equal(pmRole.roleTitle, 'Proje Müdürü');
+assert.equal(pmRole.defaultDisciplineRole, 'project_manager');
+
+const mechRole = resolveEditorRole('mekanik_koordinator');
+assert.equal(mechRole.roleKey, 'mekanik_koordinator');
+assert.equal(mechRole.defaultDisciplineRole, 'mechanical_coordinator');
+
+const customDuty = resolveEditorRole('diger', '  Soğutma Süpervizörü  ');
+assert.equal(customDuty.roleKey, 'diger');
+assert.equal(customDuty.roleTitle, 'Soğutma Süpervizörü');
+assert.equal(customDuty.defaultDisciplineRole, null);
+
+const emptyCustomDuty = resolveEditorRole('diger', '   ');
+assert.equal(emptyCustomDuty.roleKey, 'diger');
+assert.equal(emptyCustomDuty.roleTitle, 'Proje Ekibi Üyesi');
+assert.equal(emptyCustomDuty.defaultDisciplineRole, null);
+
+assert.equal(inferRoleKeyFromTitle('isveren'), 'isveren');
+assert.equal(
+  inferRoleKeyFromTitle(undefined, 'Mimari & İnce İşler Koordinatörü'),
+  'mimari_koordinator',
+);
+assert.equal(inferRoleKeyFromTitle('unknown_key', 'Harita Mühendisi'), 'diger');
+
+// 13. Starter Drawings Catalog (empty by default for clean self-hosted setup)
+assert.equal(Array.isArray(DEFAULT_DRAWING_SHEETS), true);
+assert.equal(DEFAULT_DRAWING_SHEETS.length, 0);
+assert.equal(DRAWING_FLOORS.length, 6);
+
+// 14. Drawing Hotspot Clamping & Zero-Deletion mergeProjectDrawings
+assert.equal(clampHotspotPercent(-12), 0.5);
+assert.equal(clampHotspotPercent(108), 99.5);
+assert.equal(clampHotspotPercent(Number.NaN), 50);
+assert.equal(clampHotspotPercent(42.3456), 42.35);
+assert.equal(mergeProjectDrawings, mergeProjectDrawingsFromStateMerge);
+
+const existingSheetA = {
+  id: 'sheet-mim-101-01',
+  code: 'MIM-101-01',
+  title: 'Bodrum Mimari Plan',
+  floor: '-01 FFL',
+  discipline: 'Mimari',
+  revision: 'C01',
+  updatedAt: '2026-12-10T10:00:00Z',
+  storagePath: 'proje-001/v1/MIM-101-01.webp',
+  thumbStoragePath: 'proje-001/v1/MIM-101-01_thumb.webp',
+  width: 3200,
+  height: 2261,
+  fileSizeKb: 431,
+  sourcePdfName: 'S407-C01.pdf',
+  sourcePageNumber: 1,
+  driveUrl: 'https://drive.google.com/file/d/older-c01/view',
+  roomHotspots: [
+    {
+      roomCode: 'prj/101/001',
+      xPercent: 73.8,
+      yPercent: 84.67,
+      roomName: 'ISLAK ÜRETİM',
+    },
+  ],
+  pins: [
+    {
+      id: 'pin-existing-1',
+      xPercent: 45,
+      yPercent: 52,
+      title: 'Gider kotu kontrolü',
+      note: 'İlk saha tespiti',
+      category: 'Saha Notu',
+      roomCode: 'PRJ/101/001',
+      author: 'saha',
+      createdAt: '2026-12-10T11:00:00Z',
+      updatedAt: '2026-12-10T11:00:00Z',
+      resolved: false,
+      resolvedAt: null,
+    },
+  ],
+  revisions: [
+    {
+      revision: 'C01',
+      storagePath: 'proje-001/v1/MIM-101-01.webp',
+      thumbStoragePath: 'proje-001/v1/MIM-101-01_thumb.webp',
+      width: 3200,
+      height: 2261,
+      fileSizeKb: 431,
+      sourcePdfName: 'S407-C01.pdf',
+      sourcePageNumber: 1,
+      driveUrl: 'https://drive.google.com/file/d/older-c01/view',
+      uploadedBy: 'Sistem',
+      uploadedAt: '2026-12-10T10:00:00Z',
+    },
+  ],
+};
+
+const existingSheetB = {
+  ...existingSheetA,
+  id: 'sheet-mim-101-02',
+  code: 'MIM-101-02',
+  title: 'Zemin Mimari Plan',
+  floor: '00 FFL',
+  storagePath: 'proje-001/v1/MIM-101-02.webp',
+  thumbStoragePath: 'proje-001/v1/MIM-101-02_thumb.webp',
+  roomHotspots: [{ roomCode: 'PRJ/102/001', xPercent: 47.87, yPercent: 47.24 }],
+  pins: [],
+  revisions: [
+    {
+      revision: 'C01',
+      storagePath: 'proje-001/v1/MIM-101-02.webp',
+      uploadedBy: 'Sistem',
+      uploadedAt: '2026-12-10T10:00:00Z',
+    },
+  ],
+};
+
+const uploadedRevisionC02 = {
+  id: 'sheet-mim-101-01',
+  code: 'mim-101-01',
+  title: 'Bodrum Mimari Plan (Rev C02)',
+  floor: '-01 FFL',
+  discipline: 'Mimari',
+  revision: 'C02',
+  updatedAt: '2026-12-14T15:00:00Z',
+  storagePath: 'uploads/MIM-101-01/C02_20261214_p1.webp',
+  thumbStoragePath: 'uploads/MIM-101-01/C02_20261214_p1_thumb.webp',
+  width: 3200,
+  height: 2261,
+  fileSizeKb: 410,
+  sourcePdfName: 'S407-C02.pdf',
+  sourcePageNumber: 1,
+  roomHotspots: [
+    {
+      roomCode: 'PRJ/201/001',
+      xPercent: 65.26,
+      yPercent: 72.53,
+      roomName: 'AMBALAJ HOLÜ',
+    },
+  ],
+  pins: [
+    {
+      id: 'pin-existing-1',
+      xPercent: 45,
+      yPercent: 52,
+      title: 'Gider kotu kontrolü',
+      category: 'Saha Notu',
+      author: 'saha',
+      createdAt: '2026-12-10T11:00:00Z',
+      updatedAt: '2026-12-14T14:30:00Z',
+      resolved: true,
+      resolvedBy: 'saha',
+      resolvedAt: '2026-12-14T14:30:00Z',
+    },
+    {
+      id: 'pin-new-2',
+      xPercent: 180,
+      yPercent: -5,
+      title: 'Yeni şaft geçişi notu',
+      category: 'Çakışma',
+      author: 'mekanik',
+      createdAt: '2026-12-14T15:05:00Z',
+      resolved: false,
+      resolvedAt: null,
+    },
+  ],
+  revisions: [
+    {
+      revision: 'C02',
+      storagePath: 'uploads/MIM-101-01/C02_20261214_p1.webp',
+      thumbStoragePath: 'uploads/MIM-101-01/C02_20261214_p1_thumb.webp',
+      width: 3200,
+      height: 2261,
+      fileSizeKb: 410,
+      sourcePdfName: 'S407-C02.pdf',
+      sourcePageNumber: 1,
+      uploadedBy: 'saha',
+      uploadedAt: '2026-12-14T15:00:00Z',
+    },
+  ],
+};
+
+const mergedDrawings = mergeProjectDrawings(
+  [uploadedRevisionC02],
+  [existingSheetA, existingSheetB],
+);
+assert.equal(
+  mergedDrawings.length,
+  2,
+  'Untouched existing sheets must be preserved',
+);
+const mergedMim101 = mergedDrawings.find(
+  (s) => s.code.toUpperCase() === 'MIM-101-01',
+);
+assert.ok(mergedMim101);
+assert.equal(mergedMim101.revision, 'C02');
+assert.equal(
+  mergedMim101.revisions.length,
+  2,
+  'Older revisions must remain preserved',
+);
+assert.equal(mergedMim101.revisions[0].revision, 'C02');
+assert.equal(mergedMim101.revisions[1].revision, 'C01');
+assert.equal(
+  mergedMim101.roomHotspots.length,
+  2,
+  'Existing & new hotspots must union cleanly',
+);
+assert.equal(mergedMim101.pins.length, 2, 'All field pins must be preserved');
+const resolvedPin1 = mergedMim101.pins.find((p) => p.id === 'pin-existing-1');
+assert.equal(resolvedPin1?.resolved, true);
+assert.equal(resolvedPin1?.note, 'İlk saha tespiti');
+const clampedNewPin = mergedMim101.pins.find((p) => p.id === 'pin-new-2');
+assert.equal(clampedNewPin?.xPercent, 99.5);
+assert.equal(clampedNewPin?.yPercent, 0.5);
+
+// 15. BOQ Progress across 8-room sample catalog & XLSX export
+const expectedTotalCatalogArea =
+  Math.round(
+    SAMPLE_ROOM_SEEDS.reduce((sum, seed) => sum + (seed.areaSqm ?? 0), 0) * 10,
+  ) / 10;
+const boqCatalogSummary = computeBoqProgress(allSampleRooms);
+assert.equal(boqCatalogSummary.totalRooms, 8);
+assert.equal(boqCatalogSummary.totalAreaSqm, expectedTotalCatalogArea);
+assert.equal(boqCatalogSummary.trades.length, 9);
+assert.deepEqual(
+  boqCatalogSummary.trades.map((trade) => trade.id),
+  [
+    'wall_plaster',
+    'screed_concrete',
+    'waterproofing_insulation',
+    'ceramic_floor',
+    'hardened_concrete',
+    'raised_floor_carpet',
+    'cold_room_panel',
+    'mep_overhead',
+    'final_handover',
+  ],
+);
+assert.equal(boqCatalogSummary.floors.length, 5);
+
+const basementStorageRooms = allSampleRooms.filter(
+  (room) => room.specs?.profile === 'basement-storage',
+);
+assert.ok(basementStorageRooms.length > 0);
+const expectedBasementStorageArea =
+  Math.round(
+    basementStorageRooms.reduce((sum, room) => sum + (room.areaSqm ?? 0), 0) *
+      10,
+  ) / 10;
+const basementStorageCompleted = structuredClone(basementStorageRooms);
+basementStorageCompleted[0].checklist =
+  basementStorageCompleted[0].checklist.map((item) =>
+    item.code === '2.2' || item.code === '2.4' || item.code === '3.1'
+      ? { ...item, status: 'Uygun' }
+      : item,
+  );
+const basementStorageBoq = computeBoqProgress(basementStorageCompleted);
+const basementHardenedTrade = basementStorageBoq.trades.find(
+  (trade) => trade.id === 'hardened_concrete',
+);
+const basementCeramicTrade = basementStorageBoq.trades.find(
+  (trade) => trade.id === 'ceramic_floor',
+);
+assert.ok(basementHardenedTrade);
+assert.equal(basementHardenedTrade.roomCount, basementStorageRooms.length);
+assert.equal(basementHardenedTrade.scopeAreaSqm, expectedBasementStorageArea);
+assert.equal(
+  basementHardenedTrade.completedSqm,
+  Math.round((basementStorageCompleted[0].areaSqm ?? 0) * 10) / 10,
+);
+assert.equal(basementCeramicTrade?.roomCount, 0);
+assert.equal(basementCeramicTrade?.scopeAreaSqm, 0);
+
+const catalogHardenedTrade = boqCatalogSummary.trades.find(
+  (trade) => trade.id === 'hardened_concrete',
+);
+assert.ok(
+  (catalogHardenedTrade?.scopeAreaSqm ?? 0) >= expectedBasementStorageArea,
+);
+const bodrumBoqFloor = boqCatalogSummary.floors.find(
+  (floor) => floor.floorKey === '-01 FFL',
+);
+assert.ok(
+  (bodrumBoqFloor?.altFloorTotalSqm ?? 0) >= expectedBasementStorageArea,
+);
+
+const roofOfficeRooms = allSampleRooms.filter(
+  (room) =>
+    room.specs?.floorKey === '03 FFL' && room.specs?.profile === 'roof-office',
+);
+assert.ok(roofOfficeRooms.length > 0);
+const expectedRoofOfficeArea =
+  Math.round(
+    roofOfficeRooms.reduce((sum, room) => sum + (room.areaSqm ?? 0), 0) * 10,
+  ) / 10;
+const roofOfficeCompleted = structuredClone(roofOfficeRooms);
+roofOfficeCompleted[0].checklist = roofOfficeCompleted[0].checklist.map(
+  (item) =>
+    item.code === '2.3' || item.code === '2.4' || item.code === '3.1'
+      ? { ...item, status: 'Uygun' }
+      : item,
+);
+const roofOfficeBoq = computeBoqProgress(roofOfficeCompleted);
+const raisedFloorTrade = roofOfficeBoq.trades.find(
+  (trade) => trade.id === 'raised_floor_carpet',
+);
+assert.ok(raisedFloorTrade);
+assert.equal(raisedFloorTrade.roomCount, roofOfficeRooms.length);
+assert.equal(raisedFloorTrade.scopeAreaSqm, expectedRoofOfficeArea);
+assert.equal(
+  raisedFloorTrade.completedSqm,
+  Math.round((roofOfficeCompleted[0].areaSqm ?? 0) * 10) / 10,
+);
+const roofBoqFloor = boqCatalogSummary.floors.find(
+  (floor) => floor.floorKey === '03 FFL',
+);
+assert.ok((roofBoqFloor?.altFloorTotalSqm ?? 0) >= expectedRoofOfficeArea);
+
+const ceramicCatalogRooms = allSampleRooms.filter((room) => {
+  const profile = room.specs?.profile ?? '';
+  const floorFinish = room.specs?.floorFinish ?? '';
+  return (
+    profile === 'wet-production' ||
+    profile === 'cooking-bakery' ||
+    profile === 'cold-room' ||
+    profile === 'dry-production' ||
+    profile === 'social-wet' ||
+    /seramik/i.test(floorFinish)
+  );
+});
+assert.ok(ceramicCatalogRooms.length > 0);
+const expectedCeramicArea =
+  Math.round(
+    ceramicCatalogRooms.reduce((sum, room) => sum + (room.areaSqm ?? 0), 0) *
+      10,
+  ) / 10;
+const catalogCeramicTrade = boqCatalogSummary.trades.find(
+  (trade) => trade.id === 'ceramic_floor',
+);
+assert.equal(catalogCeramicTrade?.roomCount, ceramicCatalogRooms.length);
+assert.equal(catalogCeramicTrade?.scopeAreaSqm, expectedCeramicArea);
+assert.equal(boqCatalogSummary.ceramicTotalSqm, expectedCeramicArea);
+
+const ceramicSample = structuredClone(ceramicCatalogRooms[0]);
+ceramicSample.checklist = ceramicSample.checklist.map((item) =>
+  item.code === '3.1' ? { ...item, status: 'Uygun' } : item,
+);
+const ceramicSampleBoq = computeBoqProgress([ceramicSample]);
+assert.equal(
+  ceramicSampleBoq.ceramicCompletedSqm,
+  Math.round((ceramicSample.areaSqm ?? 0) * 10) / 10,
+);
+
+const boqWorkbookSheets = buildBoqWorkbookSheets(
+  boqCatalogSummary,
+  'Örnek Şantiye',
+);
+assert.equal(boqWorkbookSheets.length, 3);
+assert.deepEqual(
+  boqWorkbookSheets.map((sheet) => sheet.name),
+  ['Hakedis_Ozeti', 'Taseron_Is_Paketleri', 'Kat_Bazli_Metraj'],
+);
+const boqXlsxBytes = buildXlsxBytes(boqWorkbookSheets);
+assert.equal(boqXlsxBytes[0], 0x50);
+assert.equal(boqXlsxBytes[1], 0x4b);
+assert.equal(boqXlsxBytes[2], 0x03);
+assert.equal(boqXlsxBytes[3], 0x04);
+const boqXlsxAscii = Buffer.from(boqXlsxBytes).toString('utf8');
+assert.ok(boqXlsxAscii.includes('Hakedis_Ozeti'));
+assert.ok(boqXlsxAscii.includes('Taseron_Is_Paketleri'));
+assert.ok(boqXlsxAscii.includes('Kat_Bazli_Metraj'));
+const boqWhatsApp = formatBoqWhatsAppSummary(boqCatalogSummary, 'Örnek Şantiye');
+assert.ok(boqWhatsApp.includes('Örnek Şantiye'));
+assert.ok(boqWhatsApp.includes('9 İş Paketi Hakediş Durumu'));
+
+// 16. My Field Desk Summary (mekanik_koordinator vs isveren)
+const roomConflict = structuredClone(allSampleRooms[0]);
+roomConflict.checklist = roomConflict.checklist.map((item) =>
+  item.phase === 1 ? { ...item, status: 'Uygun' } : item,
+);
+roomConflict.handovers[0].disciplineApprovals = [
+  {
+    role: 'site_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Saha Koordinatörü',
+    approverEmail: 'saha@example.com',
+    updatedAt: '2026-12-13T10:00:00Z',
+    note: 'Saha uygun',
+    photos: [],
+  },
+  {
+    role: 'mechanical_coordinator',
+    decision: 'Red / Çakışma',
+    approverName: 'Mekanik Koordinatör',
+    approverEmail: 'mekanik@example.com',
+    updatedAt: '2026-12-13T11:00:00Z',
+    note: 'Süzgeç kotu çakışması',
+    photos: [],
+  },
+];
+
+const roomReadyForMech = structuredClone(allSampleRooms[1]);
+roomReadyForMech.checklist = roomReadyForMech.checklist.map((item) =>
+  item.phase === 1 ? { ...item, status: 'Uygun' } : item,
+);
+roomReadyForMech.handovers[0].disciplineApprovals = [
+  {
+    role: 'site_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Saha Koordinatörü',
+    approverEmail: 'saha@example.com',
+    updatedAt: '2026-12-13T12:00:00Z',
+    note: 'Saha uygun',
+    photos: [],
+  },
+];
+
+const roomSignedByMech = structuredClone(allSampleRooms[2]);
+roomSignedByMech.checklist = roomSignedByMech.checklist.map((item) =>
+  item.phase === 1 ? { ...item, status: 'Uygun' } : item,
+);
+roomSignedByMech.handovers[0].disciplineApprovals = [
+  {
+    role: 'mechanical_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Mekanik Koordinatör',
+    approverEmail: 'mekanik@example.com',
+    updatedAt: '2026-12-13T13:00:00Z',
+    note: 'Mekanik tamam',
+    photos: [],
+  },
+];
+
+const roomDelivered = structuredClone(allSampleRooms[3]);
+roomDelivered.checklist = roomDelivered.checklist.map((item) => ({
+  ...item,
+  status: 'Uygun',
+}));
+roomDelivered.handovers[3].decision = 'Kesin Teslim';
+roomDelivered.handovers[3].disciplineApprovals = [
+  {
+    role: 'site_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Saha Koordinatörü',
+    approverEmail: 'saha@example.com',
+    updatedAt: '2026-12-12T09:00:00Z',
+    note: 'Uygun',
+    photos: [],
+  },
+  {
+    role: 'mechanical_coordinator',
+    decision: 'Onaylandı',
+    approverName: 'Mekanik Koordinatör',
+    approverEmail: 'mekanik@example.com',
+    updatedAt: '2026-12-12T09:10:00Z',
+    note: 'Uygun',
+    photos: [],
+  },
+  {
+    role: 'project_manager',
+    decision: 'Onaylandı',
+    approverName: 'Proje Yöneticisi',
+    approverEmail: 'pm@example.com',
+    updatedAt: '2026-12-12T09:20:00Z',
+    note: 'Kesin teslim uygun',
+    photos: [],
+  },
+];
+
+const deskRooms = [
+  roomReadyForMech,
+  roomSignedByMech,
+  roomDelivered,
+  roomConflict,
+];
+
+const deskActiveMechSheet = {
+  ...existingSheetA,
+  id: 'sheet-hvac-201',
+  code: 'HVAC-201-01',
+  title: 'Zemin Kat Havalandırma Planı',
+  floor: '00 FFL',
+  discipline: 'Mekanik & HVAC',
+  isArchived: false,
+};
+const deskArchivedMechSheet = {
+  ...existingSheetA,
+  id: 'sheet-hvac-archived',
+  code: 'HVAC-OLD-01',
+  title: 'Eski Havalandırma Arşivi',
+  floor: '00 FFL',
+  discipline: 'Mekanik & HVAC',
+  isArchived: true,
+};
+const deskActiveArchSheet = {
+  ...existingSheetB,
+  id: 'sheet-mim-active',
+  code: 'MIM-101-02',
+  discipline: 'Mimari',
+  isArchived: false,
+};
+
+const mekanikProfile = {
+  authorized: true,
+  isAdmin: false,
+  email: 'mekanik@example.com',
+  label: 'Mert Kaya',
+  roleKey: 'mekanik_koordinator',
+  roleTitle: 'Mekanik Koordinatör',
+  disciplineRole: 'mechanical_coordinator',
+};
+const isverenProfile = {
+  authorized: true,
+  isAdmin: false,
+  email: 'isveren@example.com',
+  label: 'İşveren Temsilcisi',
+  roleKey: 'isveren',
+  roleTitle: 'İşveren / İşveren Temsilcisi',
+  disciplineRole: 'client',
+};
+
+assert.equal(
+  resolveApprovalRoleForProfile(mekanikProfile),
+  'mechanical_coordinator',
+);
+assert.equal(resolveApprovalRoleForProfile(isverenProfile), 'client');
+
+const mechDesk = buildMyFieldDeskSummary({
+  profile: mekanikProfile,
+  actorName: 'Mert Kaya',
+  actorEmail: 'mekanik@example.com',
+  rooms: deskRooms,
+  confirmations: [...SAMPLE_FIELD_ISSUES_CATALOG],
+  sheets: [deskActiveArchSheet, deskArchivedMechSheet, deskActiveMechSheet],
+  procurement: [...DEFAULT_PROCUREMENT_PACKAGES],
+});
+
+assert.equal(mechDesk.approvalRole, 'mechanical_coordinator');
+assert.equal(mechDesk.isAdminOrGeneral, false);
+assert.equal(
+  mechDesk.pendingRoomApprovals[0]?.roomCode,
+  roomConflict.code,
+  'Conflict rooms must prioritize to the top of pending approvals',
+);
+assert.equal(mechDesk.pendingRoomApprovals[0]?.hasConflict, true);
+assert.ok(
+  mechDesk.pendingRoomApprovals.some(
+    (item) => item.roomCode === roomReadyForMech.code,
+  ),
+);
+assert.equal(
+  mechDesk.pendingRoomApprovals.some(
+    (item) => item.roomCode === roomSignedByMech.code,
+  ),
+  false,
+);
+assert.equal(
+  mechDesk.pendingRoomApprovals.some(
+    (item) => item.roomCode === roomDelivered.code,
+  ),
+  false,
+);
+assert.ok(
+  mechDesk.myOpenKanbanIssues.some(
+    (entry) => entry.disciplineKey === 'Mekanik & HVAC',
+  ),
+);
+assert.ok(
+  mechDesk.myOpenKanbanIssues.some(
+    (entry) => entry.disciplineKey === 'Sıhhi Tesisat & Altyapı',
+  ),
+);
+assert.equal(
+  mechDesk.myOpenKanbanIssues.some((entry) => entry.item.code === 'ACL-001'),
+  false,
+  'Unrelated İnce İşler issue ACL-001 must be filtered out for mekanik_koordinator',
+);
+assert.equal(
+  mechDesk.myOpenKanbanIssues.some((entry) => entry.item.code === 'SH-004'),
+  false,
+  'Unrelated IT & Satın Alma issue SH-004 must be filtered out for mekanik_koordinator',
+);
+assert.equal(
+  mechDesk.recommendedSheets.some(
+    (sheet) => sheet.id === deskArchivedMechSheet.id,
+  ),
+  false,
+  'Archived sheets must be excluded from recommendedSheets',
+);
+assert.equal(mechDesk.recommendedSheets[0]?.code, 'HVAC-201-01');
+assert.equal(mechDesk.recommendedSheets[0]?.isDisciplineMatch, true);
+assert.equal(
+  mechDesk.recommendedSheets.find((s) => s.code === 'MIM-101-02')
+    ?.isDisciplineMatch,
+  false,
+);
+
+const isverenDesk = buildMyFieldDeskSummary({
+  profile: isverenProfile,
+  actorName: 'İşveren Temsilcisi',
+  actorEmail: 'isveren@example.com',
+  rooms: deskRooms,
+  confirmations: [...SAMPLE_FIELD_ISSUES_CATALOG],
+  sheets: [deskActiveArchSheet, deskArchivedMechSheet, deskActiveMechSheet],
+  procurement: [...DEFAULT_PROCUREMENT_PACKAGES],
+});
+
+assert.equal(isverenDesk.approvalRole, 'client');
+assert.ok(
+  isverenDesk.myOpenKanbanIssues.some((entry) => entry.item.code === 'SH-004'),
+);
+assert.equal(
+  isverenDesk.myOpenKanbanIssues.some((entry) => entry.item.code === 'ACL-001'),
+  false,
+);
+assert.equal(isverenDesk.clientExecutive.totalRooms, 4);
+assert.equal(isverenDesk.clientExecutive.deliveredRooms, 1);
+assert.equal(
+  isverenDesk.clientExecutive.deliveredAreaSqm,
+  Math.round((roomDelivered.areaSqm ?? 0) * 10) / 10,
+);
+assert.equal(isverenDesk.clientExecutive.conflictRoomsCount, 1);
+assert.equal(isverenDesk.clientExecutive.pendingClientApprovalCount, 3);
+assert.equal(isverenDesk.clientExecutive.floorSummaries.length, 5);
+assert.ok(
+  isverenDesk.clientExecutive.criticalProcurementPackages.some(
+    (pkg) => pkg.code === 'TED-001',
+  ),
+);
+assert.equal(
+  isverenDesk.clientExecutive.criticalProcurementPackages.some(
+    (pkg) => pkg.code === 'TED-005',
+  ),
+  false,
+);
+
+// 17. Daily Digest Engine (deterministic referenceDate '2026-12-14') & Webhook Payload
+const overdueKanbanItem = {
+  code: 'SH-901',
+  subject: 'Gecikmiş saha şaft kapatma teyidi',
+  discipline: 'Kaba İnşaat',
+  owner: 'Şantiye Şefi',
+  dueDate: '2026-12-12',
+  status: 'Açık',
+  source: serializeIssueSource({
+    floor: '1. Kat',
+    priority: 'Normal',
+    stage: 'todo',
+    origin: 'Test',
+  }),
+  decision: '',
+  closingDocument: '',
+};
+const within48hNormalKanbanItem = {
+  code: 'SH-902',
+  subject: '48 saat içinde teslim edilecek kapı rölevesi',
+  discipline: 'İnce İşler',
+  owner: 'Mimari Ekip',
+  dueDate: '2026-12-16',
+  status: 'Açık',
+  source: serializeIssueSource({
+    floor: 'Zemin Kat',
+    priority: 'Normal',
+    stage: 'in_progress',
+    origin: 'Test',
+  }),
+  decision: '',
+  closingDocument: '',
+};
+
+const digestResult = buildDailyDigest({
+  referenceDate: '2026-12-14',
+  rooms: [roomConflict, roomReadyForMech, roomDelivered],
+  confirmations: [
+    ...SAMPLE_FIELD_ISSUES_CATALOG,
+    overdueKanbanItem,
+    within48hNormalKanbanItem,
+  ],
+  procurement: [...DEFAULT_PROCUREMENT_PACKAGES],
+  tasks: [
+    baseTask({
+      code: 'DLY-001',
+      name: 'Gecikmiş çelik montaj işi',
+      status: 'Devam Ediyor',
+      priority: 'Kritik',
+      delayDays: 7,
+      endDate: '2026-12-12',
+    }),
+  ],
+  editors: [
+    {
+      email: 'pm@example.com',
+      label: 'Proje Yöneticisi',
+      isAdmin: true,
+      createdAt: '2026-12-01T00:00:00Z',
+      roleKey: 'proje_muduru',
+      roleTitle: 'Proje Müdürü',
+      disciplineRole: 'project_manager',
+    },
+    {
+      email: 'isveren@example.com',
+      label: 'İşveren',
+      isAdmin: false,
+      createdAt: '2026-12-01T00:00:00Z',
+      roleKey: 'isveren',
+      roleTitle: 'İşveren',
+      disciplineRole: 'client',
+    },
+    {
+      email: 'mekanik@example.com',
+      label: 'Mekanik Koordinatör',
+      isAdmin: false,
+      createdAt: '2026-12-01T00:00:00Z',
+      roleKey: 'mekanik_koordinator',
+      roleTitle: 'Mekanik Koordinatör',
+      disciplineRole: 'mechanical_coordinator',
+    },
+  ],
+});
+
+assert.equal(digestResult.generatedDate, '2026-12-14');
+const overdueDigestItem = digestResult.items.find(
+  (item) => item.id === 'kanban-SH-901',
+);
+assert.equal(overdueDigestItem?.severity, 'critical');
+assert.equal(overdueDigestItem?.daysRemaining, -2);
+const due48hDigestItem = digestResult.items.find(
+  (item) => item.id === 'kanban-SH-902',
+);
+assert.equal(due48hDigestItem?.severity, 'critical');
+assert.equal(due48hDigestItem?.daysRemaining, 2);
+const acl002DigestItem = digestResult.items.find(
+  (item) => item.id === 'kanban-ACL-002',
+);
+assert.ok(acl002DigestItem && acl002DigestItem.daysRemaining < 0);
+
+for (const tedCode of ['TED-001', 'TED-002']) {
+  const procItem = digestResult.items.find(
+    (item) => item.id === `proc-${tedCode}`,
+  );
+  assert.ok(procItem, `Expected procurement alert for ${tedCode}`);
+  assert.equal(procItem.category, 'procurement_risk');
+  assert.equal(procItem.severity, 'critical');
+  assert.ok(procItem.targetRoleKeys.includes('tedarik_ihale'));
+  assert.ok(procItem.targetRoleKeys.includes('proje_muduru'));
+  if (tedCode === 'TED-001') {
+    assert.ok(procItem.targetRoleKeys.includes('isveren'));
+  }
+}
+const ted003Item = digestResult.items.find((item) => item.id === 'proc-TED-003');
+assert.ok(ted003Item);
+assert.equal(ted003Item.category, 'procurement_risk');
+assert.equal(ted003Item.severity, 'warning');
+assert.ok(ted003Item.targetRoleKeys.includes('tedarik_ihale'));
+
+const roomConflictDigestItem = digestResult.items.find(
+  (item) => item.id === `room-conflict-${roomConflict.code}`,
+);
+assert.equal(roomConflictDigestItem?.severity, 'critical');
+assert.equal(roomConflictDigestItem?.roomCode, roomConflict.code);
+
+const roomQuorumDigestItem = digestResult.items.find(
+  (item) => item.id === `room-quorum-${roomReadyForMech.code}`,
+);
+assert.equal(roomQuorumDigestItem?.severity, 'warning');
+assert.equal(roomQuorumDigestItem?.roomCode, roomReadyForMech.code);
+
+assert.equal(digestResult.stats.roomConflictCount, 1);
+assert.equal(digestResult.stats.roomQuorumCount, 1);
+assert.ok(digestResult.stats.delayedTasksTotalCount >= 1);
+
+const isverenDigestGroup = digestResult.roleGroups.find(
+  (group) => group.roleKey === 'isveren',
+);
+assert.equal(isverenDigestGroup?.emails.length, 1);
+assert.ok((isverenDigestGroup?.criticalCount ?? 0) >= 1);
+
+const normalizedCfg = normalizeWebhookConfig({
+  enabled: true,
+  webhookUrl: '  https://hooks.slack.com/services/T000/B000/XXX  ',
+  autoDailySend: true,
+  lastSentDate: '2026-12-14',
+});
+assert.equal(normalizedCfg.enabled, true);
+assert.equal(
+  normalizedCfg.webhookUrl,
+  'https://hooks.slack.com/services/T000/B000/XXX',
+);
+assert.equal(normalizedCfg.lastSentDate, '2026-12-14');
+assert.equal(
+  normalizeWebhookConfig({ lastSentDate: 'invalid' }).lastSentDate,
+  null,
+);
+
+const webhookPayload = buildDailyWebhookPayload(digestResult, 'Örnek Şantiye');
+assert.equal(webhookPayload.projectName, 'Örnek Şantiye');
+assert.equal(webhookPayload.generatedDate, '2026-12-14');
+assert.equal(webhookPayload.summary.criticalCount, digestResult.criticalCount);
+assert.equal(webhookPayload.summary.warningCount, digestResult.warningCount);
+assert.ok(
+  webhookPayload.topAlerts.length > 0 && webhookPayload.topAlerts.length <= 15,
+);
+assert.equal(webhookPayload.roleSummaries.length, 5);
+assert.ok(webhookPayload.text.includes('Örnek Şantiye'));
+
+// 18. Drawing Helpers: findNearestRoomHotspot, PDF text extraction, legacy detection & lossless photo/link merge
+const sampleHotspots = [
+  {
+    roomCode: 'PRJ/101/001',
+    xPercent: 20,
+    yPercent: 30,
+    roomName: 'ISLAK ÜRETİM',
+  },
+  {
+    roomCode: 'PRJ/102/001',
+    xPercent: 75,
+    yPercent: 80,
+    roomName: 'PİŞİRME HATTI',
+  },
+];
+assert.equal(
+  findNearestRoomHotspot(sampleHotspots, 23, 34)?.roomCode,
+  'PRJ/101/001',
+);
+assert.equal(findNearestRoomHotspot(sampleHotspots, 50, 50), null);
+assert.equal(findNearestRoomHotspot([], 20, 30), null);
+assert.equal(findNearestRoomHotspot(sampleHotspots, Number.NaN, 30), null);
+
+const pdfExtraction = extractMetadataAndHotspotsFromPdfTextItems(
+  [
+    { str: 'PRJ/101/001', transform: [1, 0, 0, 1, 350, 400] },
+    { str: 'PRJ/201/', transform: [1, 0, 0, 1, 500, 300] },
+    { str: '001', transform: [1, 0, 0, 1, 520, 300] },
+    { str: 'M-101', transform: [1, 0, 0, 1, 250, 450] },
+    { str: 'HVAC-201-02', transform: [1, 0, 0, 1, 820, 90] },
+    {
+      str: '2. KAT (02 FFL) HAVALANDIRMA PLANI',
+      transform: [1, 0, 0, 1, 820, 60],
+    },
+    { str: 'REV.03', transform: [1, 0, 0, 1, 820, 30] },
+  ],
+  1000,
+  800,
+);
+assert.ok(
+  pdfExtraction.extractedHotspots.some((h) => h.roomCode === 'PRJ/101/001'),
+);
+assert.ok(
+  pdfExtraction.extractedHotspots.some((h) => h.roomCode === 'PRJ/201/001'),
+);
+assert.ok(
+  pdfExtraction.extractedHotspots.some((h) => h.roomCode === 'M-101'),
+);
+assert.equal(pdfExtraction.detectedSheetCode, 'HVAC-201-02');
+assert.equal(pdfExtraction.detectedRevision, 'Rev.03');
+assert.equal(pdfExtraction.detectedFloor, '02 FFL');
+assert.equal(pdfExtraction.detectedDiscipline, 'Mekanik & HVAC');
+assert.equal(pdfExtraction.detectedTitle, '2. KAT (02 FFL) HAVALANDIRMA PLANI');
+
+const syntheticLegacySheet = {
+  ...existingSheetA,
+  isArchived: true,
+  sourceTag: 'Drive Arşiv Seti',
+};
+assert.equal(isLegacyDriveSeedSheet(syntheticLegacySheet), true);
+assert.equal(
+  isLegacyDriveSeedSheet({
+    ...syntheticLegacySheet,
+    isArchived: true,
+    sourceTag: 'Drive Arşiv Seti',
+    storagePath: 'uploads/custom.webp',
+    updatedAt: '2026-12-15T10:00:00Z',
+  }),
+  true,
+);
+assert.equal(
+  isLegacyDriveSeedSheet({
+    ...existingSheetA,
+    isArchived: false,
+    sourceTag: 'Revit Güncel Set',
+    storagePath: 'uploads/MIM-101-01/Rev02.webp',
+    updatedAt: '2026-12-15T10:00:00Z',
+  }),
+  false,
+);
+
+const richPinSheetPrimary = {
+  ...existingSheetA,
+  isArchived: true,
+  sourceTag: 'Drive Arşiv Seti',
+  updatedAt: '2026-12-15T10:00:00Z',
+  pins: [
+    {
+      id: 'pin-rich-1',
+      xPercent: 32,
+      yPercent: 48,
+      title: 'DKP kanal kotu',
+      note: 'Fotoğraflı tespit',
+      category: 'Çakışma',
+      roomCode: 'PRJ/101/001',
+      author: 'saha',
+      createdAt: '2026-12-14T10:00:00Z',
+      updatedAt: '2026-12-14T10:00:00Z',
+      resolved: false,
+      resolvedAt: null,
+      linkedKanbanCode: 'SH-001',
+      photos: [
+        {
+          id: 'pin-ph-1',
+          dataUrl: 'data:image/jpeg;base64,AAA',
+          caption: 'Saha fotoğrafı',
+          addedBy: 'saha',
+          addedAt: '2026-12-14T10:00:00Z',
+          driveStatus: 'local',
+        },
+      ],
+    },
+  ],
+};
+const richPinSheetSecondary = {
+  ...existingSheetA,
+  updatedAt: '2026-12-14T09:00:00Z',
+  pins: [
+    {
+      id: 'pin-rich-1',
+      xPercent: 32,
+      yPercent: 48,
+      title: 'DKP kanal kotu',
+      category: 'Çakışma',
+      roomCode: 'PRJ/101/001',
+      author: 'saha',
+      createdAt: '2026-12-14T10:00:00Z',
+      updatedAt: '2026-12-14T10:00:00Z',
+      resolved: false,
+      resolvedAt: null,
+      linkedPunchId: 'punch-pin-99',
+      photos: [
+        {
+          id: 'pin-ph-1',
+          dataUrl: 'data:image/jpeg;base64,AAA',
+          caption: 'Saha fotoğrafı',
+          addedBy: 'saha',
+          addedAt: '2026-12-14T10:00:00Z',
+          driveStatus: 'synced',
+          driveUrl: 'https://drive.google.com/file/d/pinphoto1/view',
+        },
+      ],
+    },
+  ],
+};
+const mergedRichSheets = mergeProjectDrawings(
+  [richPinSheetPrimary],
+  [richPinSheetSecondary],
+);
+const mergedRichSheet = mergedRichSheets.find(
+  (sheet) => sheet.code === 'MIM-101-01',
+);
+assert.ok(mergedRichSheet);
+assert.equal(mergedRichSheet.isArchived, true);
+assert.equal(mergedRichSheet.sourceTag, 'Drive Arşiv Seti');
+const mergedRichPin = mergedRichSheet.pins.find((p) => p.id === 'pin-rich-1');
+assert.ok(mergedRichPin);
+assert.equal(mergedRichPin.linkedKanbanCode, 'SH-001');
+assert.equal(mergedRichPin.linkedPunchId, 'punch-pin-99');
+assert.equal(mergedRichPin.photos?.length, 1);
+assert.equal(mergedRichPin.photos?.[0]?.driveStatus, 'synced');
+assert.equal(
+  mergedRichPin.photos?.[0]?.driveUrl,
+  'https://drive.google.com/file/d/pinphoto1/view',
+);
+
+// 19. Revit Category Inference, Code Ordering & PM Fast-Track Handover
+assert.equal(REVIT_MAIN_CATEGORIES.length, 3);
+assert.ok(compareDrawingSheetCodes('101-01', '101-02') < 0);
+
+assert.deepEqual(inferRevitSheetGrouping('000-01'), {
+  mainCategory: '0_KEY PLANS',
+  subCategory: '000_CIRCULATION DIAGRAM',
+});
+assert.deepEqual(inferRevitSheetGrouping('008-01'), {
+  mainCategory: '0_KEY PLANS',
+  subCategory: '008_KITCHEN DIAGRAM',
+});
+assert.deepEqual(inferRevitSheetGrouping('101-01'), {
+  mainCategory: '1_UP',
+  subCategory: '101_FLOOR PLANS',
+});
+assert.deepEqual(inferRevitSheetGrouping('303-01'), {
+  mainCategory: '3_DETAILS',
+  subCategory: '303_STAIR PLANS',
+});
+assert.deepEqual(inferRevitSheetGrouping('MIM-101-01'), {
+  mainCategory: '1_UP',
+  subCategory: '101_FLOOR PLANS',
+});
+assert.deepEqual(inferRevitSheetGrouping('RCP-104-02'), {
+  mainCategory: '1_UP',
+  subCategory: '104_CEILING PLANS',
+});
+assert.deepEqual(inferRevitSheetGrouping('MUT-008-05'), {
+  mainCategory: '0_KEY PLANS',
+  subCategory: '008_KITCHEN DIAGRAM',
+});
+
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: true,
+    canEdit: true,
+    isAdmin: false,
+    roleKey: 'proje_muduru',
+    disciplineRole: 'project_manager',
+    actorEmail: 'pm@example.com',
+  }),
+  true,
+);
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: true,
+    canEdit: true,
+    isAdmin: false,
+    roleKey: 'diger',
+    disciplineRole: 'project_manager',
+    actorEmail: 'pm2@example.com',
+  }),
+  true,
+);
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: true,
+    canEdit: true,
+    isAdmin: true,
+    roleKey: 'diger',
+    disciplineRole: null,
+    actorEmail: 'admin@example.com',
+  }),
+  true,
+);
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: false,
+    canEdit: true,
+    isAdmin: false,
+    roleKey: 'saha_koordinatoru',
+    disciplineRole: 'site_coordinator',
+    actorEmail: 'saha@example.com',
+  }),
+  true,
+);
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: true,
+    canEdit: true,
+    isAdmin: false,
+    roleKey: 'saha_koordinatoru',
+    disciplineRole: 'site_coordinator',
+    actorEmail: 'saha@example.com',
+  }),
+  false,
+);
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: true,
+    canEdit: true,
+    isAdmin: false,
+    roleKey: 'isveren',
+    disciplineRole: 'client',
+    actorEmail: 'isveren@example.com',
+  }),
+  false,
+);
+assert.equal(
+  canActorFastTrackHandover({
+    isLive: true,
+    canEdit: false,
+    isAdmin: true,
+    roleKey: 'proje_muduru',
+    disciplineRole: 'project_manager',
+    actorEmail: 'pm@example.com',
+  }),
+  false,
+);
+
+const fastTrackRoomBase = structuredClone(allSampleRooms[4]);
+const fastTrackStage0 = {
+  ...fastTrackRoomBase.handovers[0],
+  pmFastTrack: true,
+  pmFastTrackBy: 'Proje Yöneticisi',
+  pmFastTrackEmail: 'pm@example.com',
+  pmFastTrackAt: '2026-12-15T05:30:00Z',
+  pmFastTrackNote: 'PY hızlı geçiş onayı',
+  disciplineApprovals: [],
+};
+const fastTrackZeroSignerAnalysis = analyzeStageApprovals(fastTrackStage0);
+assert.equal(fastTrackZeroSignerAnalysis.distinctApproverCount, 0);
+assert.equal(fastTrackZeroSignerAnalysis.quorumMet, true);
+assert.equal(fastTrackZeroSignerAnalysis.pmFastTrack, true);
+assert.equal(fastTrackZeroSignerAnalysis.pmFastTrackBy, 'Proje Yöneticisi');
+
+const fastTrackStage1 = {
+  ...fastTrackStage0,
+  disciplineApprovals: [
+    {
+      role: 'project_manager',
+      decision: 'Onaylandı',
+      approverName: 'Proje Yöneticisi',
+      approverEmail: 'pm@example.com',
+      updatedAt: '2026-12-15T05:30:00Z',
+      note: 'Onay',
+      photos: [],
+    },
+  ],
+};
+const fastTrackOneSignerAnalysis = analyzeStageApprovals(fastTrackStage1);
+assert.equal(fastTrackOneSignerAnalysis.distinctApproverCount, 1);
+assert.equal(fastTrackOneSignerAnalysis.quorumMet, true);
+
+assert.equal(
+  canApproveHandover(fastTrackRoomBase, fastTrackStage0, {
+    requireQuorum: true,
+  }).allowed,
+  true,
+);
+assert.equal(
+  canApproveHandover(fastTrackRoomBase, fastTrackRoomBase.handovers[0], {
+    requireQuorum: true,
+    allowPmFastTrack: true,
+  }).allowed,
+  true,
+);
+assert.equal(
+  canApproveHandover(fastTrackRoomBase, fastTrackRoomBase.handovers[0], {
+    requireQuorum: true,
+  }).allowed,
+  false,
+);
+
+const fastTrackRejectedStage = {
+  ...fastTrackStage1,
+  disciplineApprovals: [
+    ...fastTrackStage1.disciplineApprovals,
+    {
+      role: 'mechanical_coordinator',
+      decision: 'Red / Çakışma',
+      approverName: 'Mekanik Koordinatör',
+      approverEmail: 'mekanik@example.com',
+      updatedAt: '2026-12-15T05:31:00Z',
+      note: 'Kanal kotu çakışması',
+      photos: [],
+    },
+  ],
+};
+assert.equal(analyzeStageApprovals(fastTrackRejectedStage).quorumMet, false);
+assert.equal(
+  canApproveHandover(fastTrackRoomBase, fastTrackRejectedStage, {
+    requireQuorum: true,
+    allowPmFastTrack: true,
+  }).allowed,
+  false,
+);
+
+const fastTrackMissingItemRoom = structuredClone(fastTrackRoomBase);
+fastTrackMissingItemRoom.checklist[0].status = 'Eksik';
+assert.equal(
+  canApproveHandover(fastTrackMissingItemRoom, fastTrackStage1, {
+    requireQuorum: true,
+    allowPmFastTrack: true,
+  }).allowed,
+  false,
+);
+
+const fastTrackOpenPunchRoom = structuredClone(fastTrackRoomBase);
+fastTrackOpenPunchRoom.punchList.push({
+  id: 'punch-ft-1',
+  phase: 1,
+  description: 'Açık saha eksiği',
+  owner: 'Saha',
+  dueDate: null,
+  status: 'Açık',
+  closingNote: '',
+  createdAt: '2026-12-15T05:32:00Z',
+});
+assert.equal(
+  canApproveHandover(fastTrackOpenPunchRoom, fastTrackStage1, {
+    requireQuorum: true,
+    allowPmFastTrack: true,
+  }).allowed,
+  false,
+);
+
+const fastTrackConflictServerRoom = structuredClone(fastTrackRoomBase);
+fastTrackConflictServerRoom.version = 5;
+fastTrackConflictServerRoom.handovers[0] = {
+  ...fastTrackConflictServerRoom.handovers[0],
+  pmFastTrack: true,
+  pmFastTrackBy: 'Eski Sunucu Onayı',
+  pmFastTrackEmail: 'eski-pm@example.com',
+  pmFastTrackAt: '2026-12-15T05:00:00Z',
+  pmFastTrackNote: 'Sunucu notu',
+};
+const fastTrackConflictLocalDraft = structuredClone(fastTrackRoomBase);
+fastTrackConflictLocalDraft.version = 4;
+fastTrackConflictLocalDraft.handovers[0] = {
+  ...fastTrackConflictLocalDraft.handovers[0],
+  decision: 'Uygun',
+  approver: 'Proje Yöneticisi (PY Hızlı Onay)',
+  checkDate: '2026-12-15',
+  pmFastTrack: true,
+  pmFastTrackBy: 'Proje Yöneticisi',
+  pmFastTrackEmail: 'pm@example.com',
+  pmFastTrackAt: '2026-12-15T05:45:00Z',
+  pmFastTrackNote:
+    'Proje Yöneticisi yetkisiyle 3/3 onay beklenmeden faz geçişi verildi.',
+};
+const mergedFastTrackRoom = mergeRoomHandoverConflict(
+  fastTrackConflictServerRoom,
+  fastTrackConflictLocalDraft,
+);
+assert.equal(mergedFastTrackRoom.handovers[0].pmFastTrack, true);
+assert.equal(
+  mergedFastTrackRoom.handovers[0].pmFastTrackBy,
+  'Proje Yöneticisi',
+);
+assert.equal(
+  mergedFastTrackRoom.handovers[0].pmFastTrackEmail,
+  'pm@example.com',
+);
+assert.equal(
+  mergedFastTrackRoom.handovers[0].pmFastTrackAt,
+  '2026-12-15T05:45:00Z',
+);
+assert.equal(
+  mergedFastTrackRoom.handovers[0].pmFastTrackNote,
+  'Proje Yöneticisi yetkisiyle 3/3 onay beklenmeden faz geçişi verildi.',
+);
+
+const fastTrackServerOnlyRoom = structuredClone(fastTrackConflictServerRoom);
+const fastTrackLocalWithoutFast = structuredClone(fastTrackRoomBase);
+const mergedServerFastRoom = mergeRoomHandoverConflict(
+  fastTrackServerOnlyRoom,
+  fastTrackLocalWithoutFast,
+);
+assert.equal(mergedServerFastRoom.handovers[0].pmFastTrack, true);
+assert.equal(
+  mergedServerFastRoom.handovers[0].pmFastTrackBy,
+  'Eski Sunucu Onayı',
+);
+assert.equal(
+  mergedServerFastRoom.handovers[0].pmFastTrackAt,
+  '2026-12-15T05:00:00Z',
+);
+
+console.log(
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest & PM fast-track tests passed.',
+);

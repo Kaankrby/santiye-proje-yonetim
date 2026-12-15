@@ -1,0 +1,130 @@
+# Şantiye Proje Yönetim Merkezi
+
+Şantiye iş planı, Gantt & revizyon takibi, Kanban saha eksikleri, mahal bazlı QA/QC teslim kontrolleri, vektörel PDF pafta okuyucu, ihale/tedarik paketleri, günlük saha puantajı ve Google Drive sıfır-silme arşiv otomasyonunu tek bir uygulamada birleştiren **açık kaynak (MIT)**, kendi sunucunuzda (**Hostinger VPS / Docker / Nginx**) barındırılabilir proje yönetim portalı.
+
+İlk kurulumda örnek proje (`PROJE-001`), 8 anonim örnek mahal kartı, örnek Kanban eksikleri, tedarik paketleri ve puantaj verileriyle hemen denenebilir; Supabase ve Google Drive bağlandığında canlı ekibinizle gerçek zamanlı çalışır.
+
+## Öne Çıkan Özellikler
+
+- **Ana İş Planı & Gantt:** Sabit plan vs. güncel tahmin karşılaştırması, bağımlılık çizgileri, faz bazlı filtreleme ve Excel/CSV/JSON içe aktarma.
+- **Mahal QA/QC & Dijital İkiz:** Kat ve mahal bazlı disiplin kontrolleri, QR kod ile sahadan hızlı erişim, fotoğraf ekleme ve teslim yüzdesi hesaplama.
+- **Saha Kanban & Tedarik/İhale Takibi:** Acil/kritik eksik listeleri, sorumlu ve son tarih takibi, keşif/metraj (BOQ) ilerleme analizi.
+- **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı ve zumlu inceleme.
+- **Günlük Saha Raporu, Puantaj & Yönetici Özeti:** WhatsApp özet metni, 4 sekmeli `.xlsx` yönetici raporu ve Markdown arşiv dışa aktarımı.
+- **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
+- **Çevrimdışı Kuyruk & PWA:** Şantiye interneti kesildiğinde fotoğrafları ve değişiklikleri yerel kuyrukta tutup bağlantı gelince eşitleme.
+
+---
+
+## Mimari Özeti
+
+```
+[ Tarayıcı / PWA ]  ───▶  [ Hostinger VPS (Docker + Nginx) ]
+        │
+        ├──▶ [ Supabase (Ücretsiz Katman) ] : Postgres, RLS, Google OAuth, Realtime, Storage
+        └──▶ [ Google Apps Script Web App ] : Kendi Google Drive klasörünüze sıfır-silme arşivleme
+```
+
+---
+
+## 1. Yerel Geliştirme / Hızlı Deneme
+
+Node.js **22+** gerekir.
+
+```bash
+git clone <repo-adresi>
+cd santiye-proje-yonetim
+cp .env.example .env
+npm install
+npm run dev
+```
+
+`.env` içindeki `VITE_SUPABASE_URL` ve `VITE_SUPABASE_ANON_KEY` boş bırakıldığında uygulama **yerel anonim örnek modu** ile açılır ve tarayıcı `localStorage` üzerinde test edilebilir.
+
+---
+
+## 2. Supabase Kurulumu (Canlı Veritabanı & Google OAuth)
+
+1. [Supabase](https://supabase.com) üzerinde ücretsiz yeni bir proje oluşturun.
+2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir).
+3. İlk yönetici hesabınızı SQL Editor üzerinden ekleyin:
+
+```sql
+insert into public.allowed_editors(email, label, is_admin, role_key, role_title, discipline_role)
+values ('yonetici@example.com', 'Proje Yöneticisi', true, 'proje_muduru', 'Proje Müdürü', 'project_manager')
+on conflict (email) do update
+  set label = excluded.label,
+      is_admin = excluded.is_admin,
+      role_key = excluded.role_key,
+      role_title = excluded.role_title,
+      discipline_role = excluded.discipline_role;
+```
+
+4. **Authentication → Providers → Google** sekmesinde Google Cloud OAuth istemcinizin Client ID / Secret bilgilerini tanımlayın.
+5. **Authentication → URL Configuration** altında:
+   - **Site URL:** `https://proje.example.com`
+   - **Redirect URLs:** `https://proje.example.com/**` ve yerel test için `http://localhost:3000/**`
+6. **Project Settings → API** altından `Project URL` ve public `anon` anahtarını `.env` dosyasına yazın (`service_role` anahtarını **asla** tarayıcıya veya `.env` dosyasına koymayın).
+
+---
+
+## 3. Google Drive Arşivi (Apps Script Tek Tıkla Klasör Kurulumu)
+
+Saha fotoğraflarının ve haftalık/günlük raporların kendi Google Drive’ınıza yedeklenmesi için harici sunucu veya ücretli depolama gerekmez:
+
+1. Google Drive’da projeniz için yeni bir ana klasör oluşturun ve adres çubuğundaki klasör ID’sini kopyalayın (`https://drive.google.com/drive/folders/<KLASOR_ID>`).
+2. [script.google.com](https://script.google.com) üzerinde yeni bir proje açın ve [`deploy/google-drive-photo-bridge.gs`](deploy/google-drive-photo-bridge.gs) dosyasının tamamını `Code.gs` içine yapıştırın.
+3. `ROOT_FOLDER_ID` değerini kendi Drive ana klasör ID’niz ile değiştirin.
+4. **Proje Ayarları → Komut Dosyası Özellikleri** kısmına `UPLOAD_SECRET` adıyla güçlü bir parola ekleyin.
+5. Üst menüden `setupFolders` fonksiyonunu seçip **Çalıştır**’a basın ve izin verin. Script 4 alt klasörü otomatik oluşturur:
+   - `01_Mahal_Fotograflari`
+   - `02_Kanban_Saha_Konulari`
+   - `03_Saha_Raporlari`
+   - `04_Belgeler_ve_Revizyonlar`
+   ve Execution Log ekranında `.env` dosyanıza doğrudan yapıştırabileceğiniz `VITE_DRIVE_*_URL` satırlarını üretir.
+6. Sağ üstten **Dağıt → Yeni dağıtım → Web Uygulaması** seçin:
+   - **Yürütme kimliği:** Ben (Me)
+   - **Erişim izni:** Herkes (Anyone)
+7. Oluşan Web App URL’sini `VITE_DRIVE_BRIDGE_URL`, parolanızı `VITE_DRIVE_BRIDGE_SECRET` olarak `.env` dosyanıza ekleyin.
+
+---
+
+## 4. Hostinger VPS / Docker ile Yayınlama
+
+### Seçenek A — Doğrudan VPS üzerinde Docker Compose build
+
+```bash
+cp .env.example .env
+# .env içine Supabase, marka ve Google Drive değerlerinizi yazın
+docker compose up -d --build
+```
+
+Uygulama `APP_PORT` (varsayılan `8080`) üzerinden Nginx ile sunulur; Hostinger paneli veya mevcut Nginx/Caddy/Traefik ters vekilinizle alan adınıza bağlayabilirsiniz.
+
+### Seçenek B — GitHub Actions (GHCR) + Traefik (`docker-compose.vps.yml`)
+
+Ayrıntılı adımlar için [`docs/YAYIN_KURULUMU.md`](docs/YAYIN_KURULUMU.md) rehberine bakabilirsiniz.
+
+---
+
+## 5. Excel / CSV İş Planı Şablonu
+
+Kendi gerçek projenizi tek seferde yüklemek için uygulama içindeki **Şablon indir** düğmesini veya [`public/IS_PLANI_SABLONU_V1.xlsx`](public/IS_PLANI_SABLONU_V1.xlsx) dosyasını kullanabilirsiniz.
+
+- Şablon sözleşmesi: [`docs/IS_PLANI_SABLONU_V1.md`](docs/IS_PLANI_SABLONU_V1.md)
+- Proje kurulum rehberi: [`docs/PROJE_KURULUMU.md`](docs/PROJE_KURULUMU.md)
+- Saha raporu CSV aktarımı: [`docs/SAHA_RAPORU_AKTARIMI.md`](docs/SAHA_RAPORU_AKTARIMI.md)
+
+## Doğrulama Komutları
+
+```bash
+npm run typecheck
+npm test
+npm run lint
+npm run build:hostinger
+```
+
+## Güvenlik ve Lisans
+
+- Güvenlik ilkeleri: [`SECURITY.md`](SECURITY.md)
+- Lisans: [`LICENSE`](LICENSE) (MIT)

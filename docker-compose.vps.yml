@@ -1,0 +1,13 @@
+services:
+  portal:
+    image: ${CONTAINER_IMAGE:-ghcr.io/your-user/santiye-proje-yonetim:latest}
+    pull_policy: always
+    container_name: santiye-proje-portal
+    restart: unless-stopped
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.santiye-portal.entrypoints=websecure
+      - traefik.http.routers.santiye-portal.rule=Host(`${APP_HOST:-proje.example.com}`)
+      - traefik.http.routers.santiye-portal.tls=true
+      - traefik.http.routers.santiye-portal.tls.certresolver=letsencrypt
+      - traefik.http.services.santiye-portal.loadbalancer.server.port=80

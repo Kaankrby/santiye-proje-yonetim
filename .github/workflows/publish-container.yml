@@ -1,0 +1,72 @@
+name: Build and publish Santiye Proje portal
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "lib/**"
+      - "components/**"
+      - "hooks/**"
+      - "vite.hostinger.config.ts"
+      - "tsconfig.json"
+      - "src/**"
+      - "public/**"
+      - "deploy/**"
+      - "index.html"
+      - "package.json"
+      - "package-lock.json"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/publish-container.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image name
+        run: echo "IMAGE_NAME=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:latest
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          build-args: |
+            VITE_SUPABASE_URL=${{ secrets.VITE_SUPABASE_URL }}
+            VITE_SUPABASE_ANON_KEY=${{ secrets.VITE_SUPABASE_ANON_KEY }}
+            VITE_PROJECT_CODE=${{ vars.VITE_PROJECT_CODE || 'PROJE-001' }}
+            VITE_APP_NAME=${{ vars.VITE_APP_NAME || 'Şantiye Proje Yönetim Merkezi' }}
+            VITE_APP_SHORT_NAME=${{ vars.VITE_APP_SHORT_NAME || 'Şantiye Proje' }}
+            VITE_APP_URL=${{ vars.VITE_APP_URL }}
+            VITE_DRIVE_BRIDGE_URL=${{ secrets.VITE_DRIVE_BRIDGE_URL }}
+            VITE_DRIVE_BRIDGE_SECRET=${{ secrets.VITE_DRIVE_BRIDGE_SECRET }}
+            VITE_DRIVE_ROOT_URL=${{ vars.VITE_DRIVE_ROOT_URL }}
+            VITE_DRIVE_ROOMS_URL=${{ vars.VITE_DRIVE_ROOMS_URL }}
+            VITE_DRIVE_KANBAN_URL=${{ vars.VITE_DRIVE_KANBAN_URL }}
+            VITE_DRIVE_REPORTS_URL=${{ vars.VITE_DRIVE_REPORTS_URL }}
+            VITE_DRIVE_DOCUMENTS_URL=${{ vars.VITE_DRIVE_DOCUMENTS_URL }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

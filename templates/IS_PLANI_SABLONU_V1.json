@@ -1,0 +1,119 @@
+{
+  "PROJE": [
+    {
+      "ProjeKodu": "DEMO-KARMA-001",
+      "ProjeAdi": "Örnek Karma Proje",
+      "Lokasyon": "İstanbul",
+      "Musteri": "Örnek işveren",
+      "ProjeYoneticisi": "Proje ekibi",
+      "BaslangicTarihi": "2026-09-01",
+      "HedefTarihi": "2026-11-30",
+      "Sablon": "construction-v1"
+    }
+  ],
+  "PLAN": [
+    {
+      "Faz": "Hazırlık",
+      "FazSira": 1,
+      "GorevKodu": "HAZ-001",
+      "IsKalemi": "Uygulama kapsamının netleştirilmesi",
+      "Aciklama": "Kapsam, kaynaklar ve sorumluluklar doğrulanır.",
+      "Sorumlu": "Proje yönetimi",
+      "Taseron": "",
+      "Baslangic": "2026-09-01",
+      "Bitis": "2026-09-05",
+      "GercekBaslangic": "",
+      "GercekBitis": "",
+      "Ilerleme": 0,
+      "Durum": "Planlandı",
+      "Oncelik": "Yüksek",
+      "GecikmeGun": 0,
+      "Bagimliliklar": "",
+      "KaynakBelge": "",
+      "Revizyon": "",
+      "Not": ""
+    },
+    {
+      "Faz": "Hazırlık",
+      "FazSira": 1,
+      "GorevKodu": "HAZ-002",
+      "IsKalemi": "Saha başlangıç toplantısı",
+      "Aciklama": "",
+      "Sorumlu": "Proje ekibi",
+      "Taseron": "",
+      "Baslangic": "2026-09-07",
+      "Bitis": "2026-09-07",
+      "GercekBaslangic": "",
+      "GercekBitis": "",
+      "Ilerleme": 0,
+      "Durum": "Bekliyor",
+      "Oncelik": "Normal",
+      "GecikmeGun": 0,
+      "Bagimliliklar": "HAZ-001",
+      "KaynakBelge": "",
+      "Revizyon": "",
+      "Not": ""
+    },
+    {
+      "Faz": "Uygulama",
+      "FazSira": 2,
+      "GorevKodu": "UYG-001",
+      "IsKalemi": "Ana imalat kaleminin başlatılması",
+      "Aciklama": "",
+      "Sorumlu": "Uygulama ekibi",
+      "Taseron": "",
+      "Baslangic": "2026-09-08",
+      "Bitis": "2026-09-30",
+      "GercekBaslangic": "",
+      "GercekBitis": "",
+      "Ilerleme": 0,
+      "Durum": "Planlandı",
+      "Oncelik": "Normal",
+      "GecikmeGun": 0,
+      "Bagimliliklar": "HAZ-002",
+      "KaynakBelge": "",
+      "Revizyon": "",
+      "Not": ""
+    }
+  ],
+  "BELGELER": [
+    {
+      "BelgeKodu": "DOC-001",
+      "BelgeAdi": "Örnek uygulama paftası",
+      "Disiplin": "Genel",
+      "Revizyon": "Rev.00",
+      "BelgeTarihi": "2026-09-01",
+      "Durum": "Güncel",
+      "IlgiliGorevler": "HAZ-001,UYG-001",
+      "DosyaAdi": "ornek-paftasi.pdf",
+      "Not": "Demo veri; gerçek belge değildir."
+    }
+  ],
+  "TEYITLER": [
+    {
+      "TeyitKodu": "TYT-001",
+      "Konu": "Uygulama başlangıç alanının teyidi",
+      "Disiplin": "Genel",
+      "Sorumlu": "İşveren / proje ekibi",
+      "SonTarih": "2026-09-05",
+      "Durum": "Açık",
+      "Kaynak": "Başlangıç toplantısı",
+      "Karar": "",
+      "KapanisBelgesi": ""
+    }
+  ],
+  "RAPORLAR": [
+    {
+      "RaporKodu": "RAP-001",
+      "DonemBaslangic": "2026-09-01",
+      "DonemBitis": "2026-09-07",
+      "RaporTarihi": "2026-09-07",
+      "KayitTipi": "Haftalık",
+      "GenelNot": "İlk hafta demo kaydı.",
+      "IlerlemeNotu": "",
+      "EkipNotu": "",
+      "ISGKaliteNotu": "",
+      "KaynakBelge": ""
+    }
+  ]
+}

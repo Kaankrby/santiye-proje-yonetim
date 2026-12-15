@@ -1,0 +1,19 @@
+{
+  "name": "Şantiye Proje Yönetim & Saha Portalı",
+  "short_name": "Şantiye Saha",
+  "description": "Şantiye iş planı, mahal QA/QC kontrol kartları, 4 disiplin onayı, dijital Kanban ve tedarik takip portalı.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f7f5",
+  "theme_color": "#18352e",
+  "lang": "tr",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

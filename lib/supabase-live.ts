@@ -1,0 +1,1615 @@
+import {
+  createClient,
+  type RealtimeChannel,
+  type Session,
+  type SupabaseClient,
+} from '@supabase/supabase-js';
+
+import {
+  isValidEditorEmail,
+  normalizeEditorEmail,
+  resolveEditorRole,
+  type AllowedEditorRecord,
+  type MyEditorProfile,
+} from './editor-access';
+import {
+  CONFIRMATION_STATUSES,
+  PLAN_STATUSES,
+  type ConfirmationImport,
+  type ConfirmationStatus,
+  type DocumentImport,
+  type PlanPackage,
+  type PlanStatus,
+  type ReportImport,
+  type TaskImport,
+} from './plan-import';
+import {
+  ROOM_REGIMES,
+  defaultRoomSpecs,
+  inferProfileFromRegime,
+  normalizeRoomChecklistWithTemplate,
+  type ApprovalRoleId,
+  type PhaseHandover,
+  type PunchItem,
+  type RoomCheckItem,
+  type RoomHandover,
+  type RoomRegime,
+} from './room-handover';
+import { DEFAULT_PROJECT_CODE, readEnv } from './app-config';
+import { findSampleRoomSpecs } from './sample-rooms-catalog';
+
+const supabaseUrl = readEnv('VITE_SUPABASE_URL');
+const supabaseAnonKey = readEnv('VITE_SUPABASE_ANON_KEY');
+
+export const liveProjectCode = DEFAULT_PROJECT_CODE;
+export const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+
+let sharedClient: SupabaseClient | null = null;
+
+export type LiveTaskPatch = Partial<
+  Pick<
+    TaskImport,
+    'progress' | 'status' | 'delayDays' | 'note' | 'startDate' | 'endDate'
+  >
+>;
+
+export type ProjectAppStateKey =
+  | 'manpower_log'
+  | 'procurement_packages'
+  | 'document_drive_links'
+  | 'role_access_config'
+  | 'webhook_config'
+  | 'project_drawings';
+
+export type LiveProjectAppState = Partial<Record<ProjectAppStateKey, unknown>>;
+
+export type LiveWorkspace = {
+  package: PlanPackage;
+  projectId: string;
+  taskVersions: Record<string, number>;
+  confirmationVersions: Record<string, number>;
+  roomHandovers: RoomHandover[];
+  roomTableReady: boolean;
+  appState: LiveProjectAppState;
+  appStateReady: boolean;
+};
+
+export type LiveConfirmationPatch = Partial<
+  Pick<
+    ConfirmationImport,
+    | 'subject'
+    | 'discipline'
+    | 'owner'
+    | 'dueDate'
+    | 'status'
+    | 'source'
+    | 'decision'
+    | 'closingDocument'
+  >
+>;
+
+export type LiveAuditLog = {
+  id: number;
+  projectId: string;
+  actorEmail: string;
+  actorName: string;
+  entityType: string;
+  entityId: string;
+  action: 'INSERT' | 'UPDATE' | 'DELETE';
+  oldValues: Row | null;
+  newValues: Row | null;
+  createdAt: string;
+};
+
+export type LiveAllowedEditor = AllowedEditorRecord;
+
+type Row = Record<string, unknown>;
+
+const ALLOWED_EDITORS_SELECT =
+  'email, label, is_admin, role_key, role_title, discipline_role, created_at';
+
+const VALID_DISCIPLINE_ROLES = new Set<ApprovalRoleId | 'admin'>([
+  'client',
+  'project_manager',
+  'site_coordinator',
+  'mechanical_coordinator',
+  'admin',
+]);
+
+function client(): SupabaseClient {
+  if (!supabaseConfigured || !supabaseUrl || !supabaseAnonKey) {
+    throw new Error('Supabase bağlantısı yapılandırılmamış.');
+  }
+  sharedClient ??= createClient(supabaseUrl, supabaseAnonKey, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+    },
+  });
+  return sharedClient;
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function nullableText(value: unknown): string | null {
+  const valueText = text(value);
+  return valueText || null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function numberOr(value: unknown, fallback: number): number {
+  return numberOrNull(value) ?? fallback;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+function parseDisciplineRole(value: unknown): ApprovalRoleId | 'admin' | null {
+  const candidate = text(value).trim();
+  return VALID_DISCIPLINE_ROLES.has(candidate as ApprovalRoleId | 'admin')
+    ? (candidate as ApprovalRoleId | 'admin')
+    : null;
+}
+
+function planStatus(value: unknown): PlanStatus {
+  const candidate = text(value);
+  return PLAN_STATUSES.includes(candidate as PlanStatus)
+    ? (candidate as PlanStatus)
+    : 'Teyit Bekliyor';
+}
+
+function confirmationStatus(value: unknown): ConfirmationStatus {
+  const candidate = text(value);
+  return CONFIRMATION_STATUSES.includes(candidate as ConfirmationStatus)
+    ? (candidate as ConfirmationStatus)
+    : 'Teyit Bekliyor';
+}
+
+async function optionalRows(
+  table: 'documents' | 'confirmations' | 'reports',
+  projectId: string,
+): Promise<Row[]> {
+  const query = client().from(table).select('*').eq('project_id', projectId);
+  const { data, error } =
+    table === 'reports'
+      ? await query.order('period_start', { ascending: false })
+      : await query.order('code', { ascending: true });
+  if (error) {
+    if (error.code === '42501') return [];
+    throw error;
+  }
+  return (data ?? []) as Row[];
+}
+
+export async function getLiveSession(): Promise<Session | null> {
+  if (!supabaseConfigured) return null;
+  const { data } = await client().auth.getSession();
+  return data.session;
+}
+
+export async function hasLiveEditorAccess(): Promise<boolean> {
+  if (!supabaseConfigured) return false;
+  const { data, error } = await client().rpc('is_editor');
+  if (error) throw error;
+  return data === true;
+}
+
+export async function hasLiveAdminAccess(): Promise<boolean> {
+  if (!supabaseConfigured) return false;
+  const { data, error } = await client().rpc('is_admin');
+  if (error) {
+    if (error.code === 'PGRST202' || error.code === '42883') {
+      return false;
+    }
+    throw error;
+  }
+  return data === true;
+}
+
+export async function fetchMyLiveEditorProfile(): Promise<MyEditorProfile> {
+  if (!supabaseConfigured) {
+    return {
+      authorized: false,
+      isAdmin: false,
+      email: '',
+      label: '',
+      roleKey: '',
+      roleTitle: '',
+      disciplineRole: null,
+    };
+  }
+  const { data, error } = await client().rpc('get_my_editor_profile');
+  if (error) {
+    if (error.code === 'PGRST202' || error.code === '42883') {
+      const [authorized, isAdmin, session] = await Promise.all([
+        hasLiveEditorAccess(),
+        hasLiveAdminAccess(),
+        getLiveSession(),
+      ]);
+      const email = normalizeEditorEmail(session?.user.email ?? '');
+      const fallbackRole = isAdmin
+        ? resolveEditorRole('proje_muduru')
+        : resolveEditorRole('saha_gorevlisi');
+      return {
+        authorized,
+        isAdmin,
+        email,
+        label: '',
+        roleKey: authorized ? fallbackRole.roleKey : '',
+        roleTitle: authorized ? fallbackRole.roleTitle : '',
+        disciplineRole: authorized
+          ? isAdmin
+            ? 'admin'
+            : fallbackRole.defaultDisciplineRole
+          : null,
+      };
+    }
+    throw error;
+  }
+
+  const row = (data && typeof data === 'object' ? data : {}) as Row;
+  const authorized = row.authorized === true;
+  const rawRoleKey = text(row.roleKey).trim() || 'saha_gorevlisi';
+  const rawRoleTitle = text(row.roleTitle).trim();
+  const resolved = resolveEditorRole(rawRoleKey, rawRoleTitle);
+
+  return {
+    authorized,
+    isAdmin: authorized && row.isAdmin === true,
+    email: normalizeEditorEmail(text(row.email)),
+    label: text(row.label),
+    roleKey: authorized ? rawRoleKey || resolved.roleKey : '',
+    roleTitle: authorized ? rawRoleTitle || resolved.roleTitle : '',
+    disciplineRole: authorized ? parseDisciplineRole(row.disciplineRole) : null,
+  };
+}
+
+function parseAllowedEditorRow(row: Row): LiveAllowedEditor {
+  const rawRoleKey = text(row.role_key).trim() || 'saha_gorevlisi';
+  const rawRoleTitle = text(row.role_title).trim();
+  const resolved = resolveEditorRole(rawRoleKey, rawRoleTitle);
+  return {
+    email: text(row.email),
+    label: text(row.label),
+    isAdmin: row.is_admin === true,
+    createdAt: text(row.created_at),
+    roleKey: rawRoleKey || resolved.roleKey,
+    roleTitle: rawRoleTitle || resolved.roleTitle,
+    disciplineRole: parseDisciplineRole(row.discipline_role),
+  };
+}
+
+export async function fetchLiveTeamEditors(): Promise<LiveAllowedEditor[]> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error('Ekip listesini görmek için yetkili erişimi gerekir.');
+  }
+  const { data, error } = await client()
+    .from('allowed_editors')
+    .select(ALLOWED_EDITORS_SELECT)
+    .order('is_admin', { ascending: false })
+    .order('created_at', { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as Row[]).map(parseAllowedEditorRow);
+}
+
+export async function fetchLiveAllowedEditors(): Promise<LiveAllowedEditor[]> {
+  if (!(await hasLiveAdminAccess())) {
+    throw new Error('Yetkili listesini görmek için yönetici yetkisi gerekir.');
+  }
+  const { data, error } = await client()
+    .from('allowed_editors')
+    .select(ALLOWED_EDITORS_SELECT)
+    .order('is_admin', { ascending: false })
+    .order('created_at', { ascending: true });
+  if (error) throw error;
+  return ((data ?? []) as Row[]).map(parseAllowedEditorRow);
+}
+
+export async function upsertLiveAllowedEditor(input: {
+  email: string;
+  label?: string;
+  isAdmin?: boolean;
+  roleKey?: string;
+  roleTitle?: string;
+  disciplineRole?: ApprovalRoleId | 'admin' | null;
+}): Promise<LiveAllowedEditor> {
+  const email = normalizeEditorEmail(input.email);
+  if (!isValidEditorEmail(email)) {
+    throw new Error('Geçerli bir Google / e-posta adresi girin.');
+  }
+  if (!(await hasLiveAdminAccess())) {
+    throw new Error(
+      'Yetkili kişi eklemek veya güncellemek için yönetici yetkisi gerekir.',
+    );
+  }
+  const resolved = resolveEditorRole(
+    input.roleKey ?? 'saha_gorevlisi',
+    input.roleTitle,
+  );
+  const nextDiscipline =
+    input.disciplineRole !== undefined
+      ? input.disciplineRole
+      : resolved.defaultDisciplineRole;
+  const { data, error } = await client()
+    .from('allowed_editors')
+    .upsert(
+      {
+        email,
+        label: input.label?.trim() || null,
+        is_admin: Boolean(input.isAdmin),
+        role_key: resolved.roleKey,
+        role_title: resolved.roleTitle,
+        discipline_role: nextDiscipline,
+      },
+      { onConflict: 'email' },
+    )
+    .select(ALLOWED_EDITORS_SELECT)
+    .single();
+  if (error) throw error;
+  return parseAllowedEditorRow(data as Row);
+}
+
+export async function updateLiveAllowedEditor(
+  email: string,
+  patch: {
+    label?: string;
+    isAdmin?: boolean;
+    roleKey?: string;
+    roleTitle?: string;
+    disciplineRole?: ApprovalRoleId | 'admin' | null;
+  },
+): Promise<LiveAllowedEditor> {
+  const cleanEmail = normalizeEditorEmail(email);
+  if (!isValidEditorEmail(cleanEmail)) {
+    throw new Error('Geçerli bir e-posta adresi belirtilmelidir.');
+  }
+  if (!(await hasLiveAdminAccess())) {
+    throw new Error('Yetkili güncellemek için yönetici yetkisi gerekir.');
+  }
+  const updates: Record<string, unknown> = {};
+  if (patch.label !== undefined) {
+    updates.label = patch.label.trim() || null;
+  }
+  if (patch.isAdmin !== undefined) {
+    updates.is_admin = patch.isAdmin;
+  }
+  if (patch.roleKey !== undefined || patch.roleTitle !== undefined) {
+    const resolved = resolveEditorRole(
+      patch.roleKey ?? 'diger',
+      patch.roleTitle,
+    );
+    updates.role_key = resolved.roleKey;
+    updates.role_title = resolved.roleTitle;
+  }
+  if (patch.disciplineRole !== undefined) {
+    updates.discipline_role = patch.disciplineRole;
+  }
+  const { data, error } = await client()
+    .from('allowed_editors')
+    .update(updates)
+    .eq('email', cleanEmail)
+    .select(ALLOWED_EDITORS_SELECT)
+    .single();
+  if (error) throw error;
+  return parseAllowedEditorRow(data as Row);
+}
+
+export async function deleteLiveAllowedEditor(email: string): Promise<void> {
+  const cleanEmail = normalizeEditorEmail(email);
+  if (!(await hasLiveAdminAccess())) {
+    throw new Error('Yetkili kaldırmak için yönetici yetkisi gerekir.');
+  }
+  const { error } = await client()
+    .from('allowed_editors')
+    .delete()
+    .eq('email', cleanEmail);
+  if (error) throw error;
+}
+
+export function observeLiveSession(
+  listener: (session: Session | null) => void,
+): () => void {
+  if (!supabaseConfigured) return () => undefined;
+  const { data } = client().auth.onAuthStateChange((_event, session) => {
+    listener(session);
+  });
+  return () => data.subscription.unsubscribe();
+}
+
+export async function signInWithGoogle(): Promise<void> {
+  const redirectTo = `${window.location.origin}/`;
+  const { error } = await client().auth.signInWithOAuth({
+    provider: 'google',
+    options: { redirectTo },
+  });
+  if (error) throw error;
+}
+
+export async function signOutLive(): Promise<void> {
+  const { error } = await client().auth.signOut();
+  if (error) throw error;
+}
+
+/** A single atomic INSERT preserves existing reports and all other project data. */
+export async function insertLiveReports(
+  projectId: string,
+  reports: ReportImport[],
+): Promise<void> {
+  if (!reports.length || reports.length > 500)
+    throw new Error('1–500 rapor seçilmelidir.');
+  if (!(await hasLiveEditorAccess()))
+    throw new Error('Rapor eklemek için düzenleyici yetkisi gerekir.');
+  const { error } = await client()
+    .from('reports')
+    .insert(
+      reports.map((item) => ({
+        project_id: projectId,
+        code: item.code,
+        period_start: item.periodStart,
+        period_end: item.periodEnd,
+        report_date: item.reportDate,
+        record_type: item.recordType || null,
+        general_note: item.generalNote || null,
+        progress_note: item.progressNote || null,
+        team_note: item.teamNote || null,
+        safety_quality_note: item.safetyQualityNote || null,
+        source_document: item.sourceDocument || null,
+      })),
+    );
+  if (error?.code === '23505')
+    throw new Error(
+      'Bu rapor kodlarından biri zaten kayıtlı. Mevcut rapor değiştirilmedi; yeni bir kod kullanın.',
+    );
+  if (error) throw error;
+}
+
+export async function insertLiveConfirmation(
+  projectId: string,
+  confirmation: ConfirmationImport,
+): Promise<void> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error('Teyit eklemek için düzenleyici yetkisi gerekir.');
+  }
+  const { error } = await client()
+    .from('confirmations')
+    .insert({
+      project_id: projectId,
+      code: confirmation.code,
+      subject: confirmation.subject,
+      discipline: confirmation.discipline || null,
+      owner: confirmation.owner || null,
+      due_date: confirmation.dueDate,
+      status: confirmation.status,
+      source: confirmation.source || null,
+      decision: confirmation.decision || null,
+      closing_document: confirmation.closingDocument || null,
+    });
+  if (error?.code === '23505') {
+    throw new Error(
+      'Bu teyit kodu zaten kayıtlı. Farklı bir teyit kodu kullanın.',
+    );
+  }
+  if (error) throw error;
+}
+
+export async function updateLiveConfirmation(
+  projectId: string,
+  code: string,
+  version: number,
+  patch: LiveConfirmationPatch,
+): Promise<number> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Teyit / konu güncellemek için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const values: Row = {};
+  if (patch.subject !== undefined) values.subject = patch.subject;
+  if (patch.discipline !== undefined)
+    values.discipline = patch.discipline || null;
+  if (patch.owner !== undefined) values.owner = patch.owner || null;
+  if (patch.dueDate !== undefined) values.due_date = patch.dueDate;
+  if (patch.status !== undefined) values.status = patch.status;
+  if (patch.source !== undefined) values.source = patch.source || null;
+  if (patch.decision !== undefined) values.decision = patch.decision || null;
+  if (patch.closingDocument !== undefined)
+    values.closing_document = patch.closingDocument || null;
+
+  const { data, error } = await client()
+    .from('confirmations')
+    .update(values)
+    .eq('project_id', projectId)
+    .eq('code', code)
+    .eq('version', version)
+    .select('version')
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) {
+    throw new Error(
+      'Bu konu başka bir kullanıcı tarafından güncellendi; güncel kayıt yenileniyor.',
+    );
+  }
+  return numberOr((data as Row).version, version + 1);
+}
+
+export async function bulkSeedLiveConfirmations(
+  projectId: string,
+  items: ConfirmationImport[],
+): Promise<{ inserted: number; skipped: number }> {
+  if (!items.length) return { inserted: 0, skipped: 0 };
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Saha Kanban konularını canlıya aktarmak için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const database = client();
+  const { data: existingRows, error: fetchError } = await database
+    .from('confirmations')
+    .select('code')
+    .eq('project_id', projectId);
+  if (fetchError) throw fetchError;
+
+  const existingCodes = new Set(
+    ((existingRows ?? []) as Row[]).map((row) =>
+      text(row.code).trim().toUpperCase(),
+    ),
+  );
+  const missingItems = items.filter(
+    (item) => !existingCodes.has(item.code.trim().toUpperCase()),
+  );
+  const skipped = items.length - missingItems.length;
+  if (!missingItems.length) {
+    return { inserted: 0, skipped };
+  }
+
+  const chunkSize = 50;
+  for (let offset = 0; offset < missingItems.length; offset += chunkSize) {
+    const chunk = missingItems.slice(offset, offset + chunkSize);
+    const { error } = await database.from('confirmations').upsert(
+      chunk.map((item) => ({
+        project_id: projectId,
+        code: item.code,
+        subject: item.subject,
+        discipline: item.discipline || null,
+        owner: item.owner || null,
+        due_date: item.dueDate,
+        status: item.status,
+        source: item.source || null,
+        decision: item.decision || null,
+        closing_document: item.closingDocument || null,
+      })),
+      { onConflict: 'project_id,code', ignoreDuplicates: true },
+    );
+    if (error) throw error;
+  }
+
+  return { inserted: missingItems.length, skipped };
+}
+
+function roomRegime(value: unknown): RoomRegime {
+  const candidate = text(value);
+  return ROOM_REGIMES.includes(candidate as RoomRegime)
+    ? (candidate as RoomRegime)
+    : 'Islak Üretim';
+}
+
+function parseRoomHandoverRow(row: Row): RoomHandover {
+  const numericArea =
+    typeof row.area_sqm === 'number'
+      ? row.area_sqm
+      : typeof row.area_sqm === 'string' && row.area_sqm.trim()
+        ? Number(row.area_sqm)
+        : null;
+  const code = text(row.code);
+  const floor = text(row.floor);
+  const regime = roomRegime(row.regime);
+  return normalizeRoomChecklistWithTemplate({
+    id: text(row.id),
+    code,
+    name: text(row.name),
+    floor,
+    areaSqm:
+      numericArea !== null && Number.isFinite(numericArea) ? numericArea : null,
+    regime,
+    recordNo: text(row.record_no),
+    checklist: Array.isArray(row.checklist)
+      ? (row.checklist as RoomCheckItem[])
+      : [],
+    handovers: Array.isArray(row.handovers)
+      ? (row.handovers as PhaseHandover[])
+      : [],
+    punchList: Array.isArray(row.punch_list)
+      ? (row.punch_list as PunchItem[])
+      : [],
+    version: numberOr(row.version, 1),
+    updatedAt: text(row.updated_at),
+    specs:
+      findSampleRoomSpecs(code) ??
+      defaultRoomSpecs(inferProfileFromRegime(regime), floor),
+  });
+}
+
+function isMissingTableError(error: { code?: string } | null): boolean {
+  return error?.code === '42P01' || error?.code === 'PGRST205';
+}
+
+async function optionalRoomRows(
+  projectId: string,
+): Promise<{ rows: Row[]; tableReady: boolean }> {
+  const { data, error } = await client()
+    .from('room_handovers')
+    .select('*')
+    .eq('project_id', projectId)
+    .order('code', { ascending: true });
+  if (error) {
+    if (error.code === '42501') return { rows: [], tableReady: true };
+    if (isMissingTableError(error)) return { rows: [], tableReady: false };
+    throw error;
+  }
+  return { rows: (data ?? []) as Row[], tableReady: true };
+}
+
+export async function createLiveRoomHandover(
+  projectId: string,
+  room: RoomHandover,
+): Promise<RoomHandover> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error('Mahal kaydı eklemek için düzenleyici yetkisi gerekir.');
+  }
+  const { data, error } = await client()
+    .from('room_handovers')
+    .insert({
+      project_id: projectId,
+      code: room.code,
+      name: room.name,
+      floor: room.floor || null,
+      area_sqm: room.areaSqm,
+      regime: room.regime,
+      record_no: room.recordNo || null,
+      checklist: room.checklist,
+      handovers: room.handovers,
+      punch_list: room.punchList,
+    })
+    .select('*')
+    .single();
+  if (error?.code === '23505') {
+    throw new Error(
+      'Bu mahal kodu zaten kayıtlı. Farklı bir mahal kodu kullanın.',
+    );
+  }
+  if (isMissingTableError(error)) {
+    throw new Error(
+      'Canlı veritabanında room_handovers tablosu henüz oluşturulmamış. Supabase SQL Editor’de güncel supabase/schema.sql dosyasını çalıştırın.',
+    );
+  }
+  if (error) throw error;
+  const parsed = parseRoomHandoverRow(data as Row);
+  return room.specs ? { ...parsed, specs: room.specs } : parsed;
+}
+
+export async function bulkSeedLiveRoomHandovers(
+  projectId: string,
+  rooms: RoomHandover[],
+): Promise<{ inserted: number; skipped: number }> {
+  if (!rooms.length) return { inserted: 0, skipped: 0 };
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Mahal paketini canlıya aktarmak için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const database = client();
+  const { data: existingRows, error: fetchError } = await database
+    .from('room_handovers')
+    .select('code')
+    .eq('project_id', projectId);
+  if (isMissingTableError(fetchError)) {
+    throw new Error(
+      'Canlı veritabanında room_handovers tablosu henüz oluşturulmamış. Supabase SQL Editor’de güncel supabase/schema.sql dosyasını çalıştırın.',
+    );
+  }
+  if (fetchError) throw fetchError;
+
+  const existingCodes = new Set(
+    ((existingRows ?? []) as Row[]).map((row) =>
+      text(row.code).trim().toUpperCase(),
+    ),
+  );
+  const missingRooms = rooms.filter(
+    (room) => !existingCodes.has(room.code.trim().toUpperCase()),
+  );
+  const skipped = rooms.length - missingRooms.length;
+  if (!missingRooms.length) {
+    return { inserted: 0, skipped };
+  }
+
+  const chunkSize = 50;
+  for (let offset = 0; offset < missingRooms.length; offset += chunkSize) {
+    const chunk = missingRooms.slice(offset, offset + chunkSize);
+    const { error } = await database.from('room_handovers').upsert(
+      chunk.map((room) => ({
+        project_id: projectId,
+        code: room.code,
+        name: room.name,
+        floor: room.floor || null,
+        area_sqm: room.areaSqm,
+        regime: room.regime,
+        record_no: room.recordNo || null,
+        checklist: room.checklist,
+        handovers: room.handovers,
+        punch_list: room.punchList,
+      })),
+      { onConflict: 'project_id,code', ignoreDuplicates: true },
+    );
+    if (error) throw error;
+  }
+
+  return { inserted: missingRooms.length, skipped };
+}
+
+export async function saveLiveRoomHandover(
+  projectId: string,
+  room: RoomHandover,
+): Promise<RoomHandover> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Mahal tutanağını güncellemek için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const { data, error } = await client()
+    .from('room_handovers')
+    .update({
+      name: room.name,
+      floor: room.floor || null,
+      area_sqm: room.areaSqm,
+      regime: room.regime,
+      record_no: room.recordNo || null,
+      checklist: room.checklist,
+      handovers: room.handovers,
+      punch_list: room.punchList,
+    })
+    .eq('project_id', projectId)
+    .eq('code', room.code)
+    .eq('version', room.version)
+    .select('*')
+    .maybeSingle();
+  if (isMissingTableError(error)) {
+    throw new Error(
+      'Canlı veritabanında room_handovers tablosu henüz oluşturulmamış. Supabase SQL Editor’de güncel supabase/schema.sql dosyasını çalıştırın.',
+    );
+  }
+  if (error) throw error;
+  if (!data) {
+    throw new Error(
+      'Bu mahal kaydı başka bir kullanıcı tarafından güncellendi; güncel sürüm yenileniyor.',
+    );
+  }
+  return parseRoomHandoverRow(data as Row);
+}
+
+export async function fetchLiveRoomHandoverByCode(
+  projectId: string,
+  code: string,
+): Promise<RoomHandover | null> {
+  const { data, error } = await client()
+    .from('room_handovers')
+    .select('*')
+    .eq('project_id', projectId)
+    .eq('code', code)
+    .maybeSingle();
+  if (isMissingTableError(error)) return null;
+  if (error) throw error;
+  return data ? parseRoomHandoverRow(data as Row) : null;
+}
+
+async function optionalProjectAppStateRows(
+  projectId: string,
+): Promise<{ state: LiveProjectAppState; tableReady: boolean }> {
+  const { data, error } = await client()
+    .from('project_app_state')
+    .select('state_key, payload')
+    .eq('project_id', projectId);
+  if (error) {
+    if (error.code === '42501') return { state: {}, tableReady: true };
+    if (isMissingTableError(error)) return { state: {}, tableReady: false };
+    throw error;
+  }
+  const state: LiveProjectAppState = {};
+  for (const row of (data ?? []) as Row[]) {
+    const key = text(row.state_key) as ProjectAppStateKey;
+    if (key) {
+      state[key] = row.payload;
+    }
+  }
+  return { state, tableReady: true };
+}
+
+export async function upsertLiveProjectAppState(
+  projectId: string,
+  stateKey: ProjectAppStateKey,
+  payload: unknown,
+  updatedByEmail?: string,
+): Promise<void> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error('Bulut durum kaydı için düzenleyici yetkisi gerekir.');
+  }
+  const { error } = await client()
+    .from('project_app_state')
+    .upsert(
+      {
+        project_id: projectId,
+        state_key: stateKey,
+        payload,
+        updated_by_email: updatedByEmail?.trim().toLowerCase() || null,
+      },
+      { onConflict: 'project_id,state_key' },
+    );
+  if (isMissingTableError(error)) {
+    return;
+  }
+  if (error) throw error;
+}
+
+export async function createLiveDrawingSignedUrls(
+  paths: string[],
+  expiresInSeconds = 3600,
+): Promise<Record<string, string>> {
+  if (!supabaseConfigured) return {};
+  const uniquePaths = Array.from(
+    new Set(paths.map((path) => path.trim()).filter(Boolean)),
+  );
+  if (uniquePaths.length === 0) return {};
+
+  const result: Record<string, string> = {};
+  const chunkSize = 50;
+  for (let offset = 0; offset < uniquePaths.length; offset += chunkSize) {
+    const chunk = uniquePaths.slice(offset, offset + chunkSize);
+    const { data, error } = await client()
+      .storage.from('project-drawings')
+      .createSignedUrls(chunk, expiresInSeconds);
+    if (error) throw error;
+    for (const item of data ?? []) {
+      if (item?.path && item.signedUrl && !item.error) {
+        result[item.path] = item.signedUrl;
+      }
+    }
+  }
+  return result;
+}
+
+export async function uploadLiveDrawingAsset(
+  path: string,
+  blob: Blob,
+  contentType = 'image/webp',
+): Promise<void> {
+  const cleanPath = path.trim();
+  if (!cleanPath) {
+    throw new Error('Pafta görseli yolu boş olamaz.');
+  }
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Pafta görseli yüklemek için yetkili düzenleyici erişimi gerekir.',
+    );
+  }
+  const { error } = await client()
+    .storage.from('project-drawings')
+    .upload(cleanPath, blob, { contentType, upsert: false });
+  if (error) {
+    throw new Error(
+      `Pafta görseli yüklenemedi (${cleanPath}): ${error.message}`,
+    );
+  }
+}
+
+export async function fetchLiveWorkspace(
+  code = liveProjectCode,
+  options: { includePrivate?: boolean } = {},
+): Promise<LiveWorkspace | null> {
+  if (!supabaseConfigured) return null;
+  const includePrivate = options.includePrivate ?? false;
+  const database = client();
+  const { data: project, error: projectError } = await database
+    .from('projects')
+    .select('*')
+    .eq('code', code)
+    .maybeSingle();
+  if (projectError) throw projectError;
+  if (!project) return null;
+
+  const projectRow = project as Row;
+  const projectId = text(projectRow.id);
+  const [
+    phaseResult,
+    taskResult,
+    documentRows,
+    confirmationRows,
+    reportRows,
+    roomResult,
+    appStateResult,
+  ] = await Promise.all([
+    database
+      .from('phases')
+      .select('*')
+      .eq('project_id', projectId)
+      .order('sort_order', { ascending: true }),
+    database
+      .from('tasks')
+      .select('*')
+      .eq('project_id', projectId)
+      .eq('is_archived', false)
+      .order('position', { ascending: true }),
+    includePrivate
+      ? optionalRows('documents', projectId)
+      : Promise.resolve<Row[]>([]),
+    includePrivate
+      ? optionalRows('confirmations', projectId)
+      : Promise.resolve<Row[]>([]),
+    includePrivate
+      ? optionalRows('reports', projectId)
+      : Promise.resolve<Row[]>([]),
+    includePrivate
+      ? optionalRoomRows(projectId)
+      : Promise.resolve<{ rows: Row[]; tableReady: boolean }>({
+          rows: [],
+          tableReady: true,
+        }),
+    includePrivate
+      ? optionalProjectAppStateRows(projectId)
+      : Promise.resolve<{ state: LiveProjectAppState; tableReady: boolean }>({
+          state: {},
+          tableReady: true,
+        }),
+  ]);
+  if (phaseResult.error) throw phaseResult.error;
+  if (taskResult.error) throw taskResult.error;
+
+  const phases = (phaseResult.data ?? []) as Row[];
+  const phaseById = new Map(phases.map((phase) => [text(phase.id), phase]));
+  const tasks: TaskImport[] = ((taskResult.data ?? []) as Row[]).map((row) => {
+    const phase = phaseById.get(text(row.phase_id));
+    return {
+      phase: text(phase?.name) || 'Faz teyit bekliyor',
+      phaseOrder: numberOrNull(phase?.sort_order),
+      code: text(row.task_code),
+      name: text(row.name),
+      description: text(row.description),
+      owner: text(row.owner),
+      contractor: text(row.contractor),
+      startDate: nullableText(row.start_date),
+      endDate: nullableText(row.end_date),
+      actualStartDate: nullableText(row.actual_start_date),
+      actualEndDate: nullableText(row.actual_end_date),
+      progress: numberOrNull(row.progress),
+      status: planStatus(row.status),
+      priority: text(row.priority),
+      delayDays: numberOr(row.delay_days, 0),
+      dependencies: stringList(row.dependencies),
+      sourceDocument: text(row.source_document),
+      revision: text(row.document_revision),
+      note: text(row.note),
+    };
+  });
+  const taskVersions = Object.fromEntries(
+    ((taskResult.data ?? []) as Row[]).map((row) => [
+      text(row.task_code),
+      numberOr(row.version, 1),
+    ]),
+  );
+  const documents: DocumentImport[] = documentRows.map((row) => ({
+    code: text(row.code),
+    name: text(row.name),
+    discipline: text(row.discipline),
+    revision: text(row.document_revision),
+    date: nullableText(row.document_date),
+    status: text(row.status),
+    relatedTasks: stringList(row.related_tasks),
+    fileName: text(row.file_name),
+    note: text(row.note),
+  }));
+  const confirmations: ConfirmationImport[] = confirmationRows.map((row) => ({
+    code: text(row.code),
+    subject: text(row.subject),
+    discipline: text(row.discipline),
+    owner: text(row.owner),
+    dueDate: nullableText(row.due_date),
+    status: confirmationStatus(row.status),
+    source: text(row.source),
+    decision: text(row.decision),
+    closingDocument: text(row.closing_document),
+  }));
+  const confirmationVersions = Object.fromEntries(
+    confirmationRows.map((row) => [text(row.code), numberOr(row.version, 1)]),
+  );
+  const reports: ReportImport[] = reportRows.map((row) => ({
+    code: text(row.code),
+    periodStart: text(row.period_start),
+    periodEnd: text(row.period_end),
+    reportDate: nullableText(row.report_date),
+    recordType: text(row.record_type),
+    generalNote: text(row.general_note),
+    progressNote: text(row.progress_note),
+    teamNote: text(row.team_note),
+    safetyQualityNote: text(row.safety_quality_note),
+    sourceDocument: text(row.source_document),
+  }));
+  const roomHandovers = roomResult.rows.map(parseRoomHandoverRow);
+
+  return {
+    projectId,
+    taskVersions,
+    confirmationVersions,
+    roomHandovers,
+    roomTableReady: roomResult.tableReady,
+    appState: appStateResult.state,
+    appStateReady: appStateResult.tableReady,
+    package: {
+      project: {
+        code: text(projectRow.code),
+        name: text(projectRow.name),
+        location: text(projectRow.location),
+        client: text(projectRow.client),
+        manager: text(projectRow.manager),
+        startDate: nullableText(projectRow.start_date),
+        targetDate: nullableText(projectRow.target_date),
+        template: text(projectRow.template_name) || 'construction-v1',
+      },
+      tasks,
+      documents,
+      confirmations,
+      reports,
+      sourceFileName: 'Supabase canlı çalışma alanı',
+      sourceFormat: 'json',
+    },
+  };
+}
+
+export async function saveLiveTask(
+  projectId: string,
+  code: string,
+  version: number,
+  patch: LiveTaskPatch,
+): Promise<number> {
+  const values: Row = {};
+  if (patch.progress !== undefined) values.progress = patch.progress;
+  if (patch.status !== undefined) values.status = patch.status;
+  if (patch.delayDays !== undefined) values.delay_days = patch.delayDays;
+  if (patch.note !== undefined) values.note = patch.note;
+  if (patch.startDate !== undefined) values.start_date = patch.startDate;
+  if (patch.endDate !== undefined) values.end_date = patch.endDate;
+  const { data, error } = await client()
+    .from('tasks')
+    .update(values)
+    .eq('project_id', projectId)
+    .eq('task_code', code)
+    .eq('version', version)
+    .select('version')
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) {
+    throw new Error(
+      'Bu görev başka bir kullanıcı tarafından değiştirildi; güncel kayıt yeniden yüklendi.',
+    );
+  }
+  return numberOr((data as Row).version, version + 1);
+}
+
+export async function applyLiveAiTaskUpdates(
+  projectId: string,
+  patches: Array<{
+    code: string;
+    patch: Partial<
+      Pick<
+        TaskImport,
+        | 'progress'
+        | 'status'
+        | 'startDate'
+        | 'endDate'
+        | 'actualStartDate'
+        | 'actualEndDate'
+        | 'delayDays'
+        | 'owner'
+        | 'contractor'
+        | 'note'
+      >
+    >;
+  }>,
+  onProgress?: (done: number, total: number) => void,
+): Promise<number> {
+  if (!patches.length) return 0;
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Canlı iş kalemlerini güncellemek için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const database = client();
+  const total = patches.length;
+  let updated = 0;
+  const batchSize = 15;
+
+  for (let offset = 0; offset < total; offset += batchSize) {
+    const batch = patches.slice(offset, offset + batchSize);
+    await Promise.all(
+      batch.map(async ({ code, patch }) => {
+        const values: Row = {};
+        if (patch.progress !== undefined) values.progress = patch.progress;
+        if (patch.status !== undefined) values.status = patch.status;
+        if (patch.delayDays !== undefined) values.delay_days = patch.delayDays;
+        if (patch.startDate !== undefined) values.start_date = patch.startDate;
+        if (patch.endDate !== undefined) values.end_date = patch.endDate;
+        if (patch.actualStartDate !== undefined) {
+          values.actual_start_date = patch.actualStartDate;
+        }
+        if (patch.actualEndDate !== undefined) {
+          values.actual_end_date = patch.actualEndDate;
+        }
+        if (patch.owner !== undefined) values.owner = patch.owner || null;
+        if (patch.contractor !== undefined) {
+          values.contractor = patch.contractor || null;
+        }
+        if (patch.note !== undefined) values.note = patch.note || null;
+        if (Object.keys(values).length === 0) return;
+
+        const { error } = await database
+          .from('tasks')
+          .update(values)
+          .eq('project_id', projectId)
+          .eq('task_code', code);
+        if (error) throw error;
+      }),
+    );
+    updated += batch.length;
+    onProgress?.(updated, total);
+  }
+
+  return updated;
+}
+
+export async function updateLiveDocumentMeta(
+  projectId: string,
+  code: string,
+  patch: {
+    revision?: string;
+    date?: string | null;
+    status?: string;
+    note?: string;
+  },
+): Promise<void> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Belge kaydını güncellemek için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const values: Row = {};
+  if (patch.revision !== undefined) {
+    values.document_revision = patch.revision || null;
+  }
+  if (patch.date !== undefined) {
+    values.document_date = patch.date || null;
+  }
+  if (patch.status !== undefined) {
+    values.status = patch.status || null;
+  }
+  if (patch.note !== undefined) {
+    values.note = patch.note || null;
+  }
+  if (Object.keys(values).length === 0) return;
+
+  const { error } = await client()
+    .from('documents')
+    .update(values)
+    .eq('project_id', projectId)
+    .eq('code', code);
+  if (error) throw error;
+}
+
+export async function fetchLiveAudits(
+  projectId: string,
+): Promise<LiveAuditLog[]> {
+  const { data, error } = await client()
+    .from('audit_logs')
+    .select('*')
+    .eq('project_id', projectId)
+    .order('created_at', { ascending: false })
+    .limit(80);
+  if (error) throw error;
+  return ((data ?? []) as Row[]).map((row) => ({
+    id: numberOr(row.id, 0),
+    projectId: text(row.project_id),
+    actorEmail: text(row.actor_email),
+    actorName: text(row.actor_name),
+    entityType: text(row.entity_type),
+    entityId: text(row.entity_id),
+    action: text(row.action) as LiveAuditLog['action'],
+    oldValues:
+      row.old_values && typeof row.old_values === 'object'
+        ? (row.old_values as Row)
+        : null,
+    newValues:
+      row.new_values && typeof row.new_values === 'object'
+        ? (row.new_values as Row)
+        : null,
+    createdAt: text(row.created_at),
+  }));
+}
+
+const RESTORE_FIELDS: Record<string, string[]> = {
+  tasks: [
+    'phase_id',
+    'task_code',
+    'name',
+    'description',
+    'owner',
+    'contractor',
+    'start_date',
+    'end_date',
+    'actual_start_date',
+    'actual_end_date',
+    'progress',
+    'status',
+    'priority',
+    'delay_days',
+    'dependencies',
+    'source_document',
+    'document_revision',
+    'note',
+    'position',
+    'is_archived',
+    'completed_at',
+  ],
+  phases: ['name', 'sort_order'],
+  documents: [
+    'code',
+    'name',
+    'discipline',
+    'document_revision',
+    'document_date',
+    'status',
+    'related_tasks',
+    'file_name',
+    'note',
+  ],
+  confirmations: [
+    'code',
+    'subject',
+    'discipline',
+    'owner',
+    'due_date',
+    'status',
+    'source',
+    'decision',
+    'closing_document',
+  ],
+  reports: [
+    'code',
+    'period_start',
+    'period_end',
+    'report_date',
+    'record_type',
+    'general_note',
+    'progress_note',
+    'team_note',
+    'safety_quality_note',
+    'source_document',
+  ],
+  room_handovers: [
+    'code',
+    'name',
+    'floor',
+    'area_sqm',
+    'regime',
+    'record_no',
+    'checklist',
+    'handovers',
+    'punch_list',
+  ],
+};
+
+export async function restoreLiveAudit(audit: LiveAuditLog): Promise<void> {
+  if (!audit.oldValues) {
+    throw new Error('Bu işlemde geri yüklenecek eski sürüm bulunmuyor.');
+  }
+  const fields = RESTORE_FIELDS[audit.entityType];
+  if (!fields) throw new Error('Bu kayıt türü geri yüklenemiyor.');
+  const payload = Object.fromEntries(
+    fields
+      .filter((field) => audit.oldValues?.[field] !== undefined)
+      .map((field) => [field, audit.oldValues?.[field]]),
+  );
+  const database = client();
+  if (audit.action === 'DELETE') {
+    const result = await database.from(audit.entityType).insert({
+      id: audit.entityId,
+      project_id: audit.projectId,
+      ...payload,
+      version: numberOr(audit.oldValues.version, 0) + 1,
+    });
+    if (result.error) throw result.error;
+    return;
+  }
+  const result = await database
+    .from(audit.entityType)
+    .update(payload)
+    .eq('id', audit.entityId);
+  if (result.error) throw result.error;
+}
+
+function phaseRowsFromPackage(planPackage: PlanPackage, projectId: string) {
+  const phases = new Map<string, number>();
+  planPackage.tasks.forEach((task, index) => {
+    const current = phases.get(task.phase);
+    const order = task.phaseOrder ?? index;
+    phases.set(
+      task.phase,
+      current === undefined ? order : Math.min(current, order),
+    );
+  });
+  return Array.from(phases, ([name, sortOrder]) => ({
+    project_id: projectId,
+    name,
+    sort_order: sortOrder,
+  }));
+}
+
+export async function importLivePlanPackage(
+  planPackage: PlanPackage,
+): Promise<string> {
+  const database = client();
+  const { data: sessionData } = await database.auth.getSession();
+  if (!sessionData.session) {
+    throw new Error('Canlı projeyi oluşturmak için Google ile giriş yapın.');
+  }
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Canlı plan içe aktarmak için düzenleyici yetkisi gerekir.',
+    );
+  }
+
+  const { data: rpcProjectId, error: rpcError } = await database.rpc(
+    'import_plan_package',
+    { payload: planPackage },
+  );
+  if (!rpcError && typeof rpcProjectId === 'string' && rpcProjectId) {
+    return rpcProjectId;
+  }
+  if (rpcError && rpcError.code !== 'PGRST202' && rpcError.code !== '42883') {
+    throw rpcError;
+  }
+
+  const projectValues = {
+    code: planPackage.project.code,
+    name: planPackage.project.name,
+    location: planPackage.project.location || null,
+    client: planPackage.project.client || null,
+    manager: planPackage.project.manager || null,
+    start_date: planPackage.project.startDate,
+    target_date: planPackage.project.targetDate,
+    template_name: planPackage.project.template || 'construction-v1',
+  };
+  const { data: project, error: projectError } = await database
+    .from('projects')
+    .upsert(projectValues, { onConflict: 'code' })
+    .select('id')
+    .single();
+  if (projectError) throw projectError;
+  const projectId = text((project as Row).id);
+
+  const phaseValues = phaseRowsFromPackage(planPackage, projectId);
+  const { data: savedPhases, error: phaseError } = await database
+    .from('phases')
+    .upsert(phaseValues, { onConflict: 'project_id,name' })
+    .select('id,name');
+  if (phaseError) throw phaseError;
+  const phaseIds = new Map(
+    ((savedPhases ?? []) as Row[]).map((row) => [text(row.name), text(row.id)]),
+  );
+
+  const taskValues = planPackage.tasks.map((task, position) => ({
+    project_id: projectId,
+    phase_id: phaseIds.get(task.phase),
+    task_code: task.code,
+    name: task.name,
+    description: task.description || null,
+    owner: task.owner || null,
+    contractor: task.contractor || null,
+    start_date: task.startDate,
+    end_date: task.endDate,
+    actual_start_date: task.actualStartDate,
+    actual_end_date: task.actualEndDate,
+    progress: task.progress,
+    status: task.status,
+    priority: task.priority || null,
+    delay_days: task.delayDays,
+    dependencies: task.dependencies,
+    source_document: task.sourceDocument || null,
+    document_revision: task.revision || null,
+    note: task.note || null,
+    position,
+    is_archived: false,
+  }));
+  const taskResult = await database
+    .from('tasks')
+    .upsert(taskValues, { onConflict: 'project_id,task_code' });
+  if (taskResult.error) throw taskResult.error;
+
+  const importedCodes = new Set(planPackage.tasks.map((task) => task.code));
+  const { data: activeRows, error: activeError } = await database
+    .from('tasks')
+    .select('task_code')
+    .eq('project_id', projectId)
+    .eq('is_archived', false);
+  if (activeError) throw activeError;
+  const staleCodes = ((activeRows ?? []) as Row[])
+    .map((row) => text(row.task_code))
+    .filter((taskCode) => taskCode && !importedCodes.has(taskCode));
+  if (staleCodes.length) {
+    const archiveResult = await database
+      .from('tasks')
+      .update({ is_archived: true })
+      .eq('project_id', projectId)
+      .eq('is_archived', false)
+      .in('task_code', staleCodes);
+    if (archiveResult.error) throw archiveResult.error;
+  }
+
+  if (planPackage.documents.length) {
+    const result = await database.from('documents').upsert(
+      planPackage.documents.map((item) => ({
+        project_id: projectId,
+        code: item.code,
+        name: item.name,
+        discipline: item.discipline || null,
+        document_revision: item.revision || null,
+        document_date: item.date,
+        status: item.status || null,
+        related_tasks: item.relatedTasks,
+        file_name: item.fileName || null,
+        note: item.note || null,
+      })),
+      { onConflict: 'project_id,code' },
+    );
+    if (result.error) throw result.error;
+  }
+  if (planPackage.confirmations.length) {
+    const result = await database.from('confirmations').upsert(
+      planPackage.confirmations.map((item) => ({
+        project_id: projectId,
+        code: item.code,
+        subject: item.subject,
+        discipline: item.discipline || null,
+        owner: item.owner || null,
+        due_date: item.dueDate,
+        status: item.status,
+        source: item.source || null,
+        decision: item.decision || null,
+        closing_document: item.closingDocument || null,
+      })),
+      { onConflict: 'project_id,code' },
+    );
+    if (result.error) throw result.error;
+  }
+  if (planPackage.reports.length) {
+    const result = await database.from('reports').upsert(
+      planPackage.reports.map((item) => ({
+        project_id: projectId,
+        code: item.code,
+        period_start: item.periodStart,
+        period_end: item.periodEnd,
+        report_date: item.reportDate,
+        record_type: item.recordType || null,
+        general_note: item.generalNote || null,
+        progress_note: item.progressNote || null,
+        team_note: item.teamNote || null,
+        safety_quality_note: item.safetyQualityNote || null,
+        source_document: item.sourceDocument || null,
+      })),
+      { onConflict: 'project_id,code' },
+    );
+    if (result.error) throw result.error;
+  }
+
+  const { data: latestRevision } = await database
+    .from('project_revisions')
+    .select('revision_number')
+    .eq('project_id', projectId)
+    .order('revision_number', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  const revisionResult = await database.from('project_revisions').insert({
+    project_id: projectId,
+    revision_number:
+      numberOr((latestRevision as Row | null)?.revision_number, 0) + 1,
+    source_file_name: planPackage.sourceFileName,
+    source_format: planPackage.sourceFormat,
+    imported_by: sessionData.session.user.id,
+  });
+  if (revisionResult.error) throw revisionResult.error;
+  return projectId;
+}
+
+export function subscribeLiveWorkspace(
+  projectId: string,
+  onChange: () => void,
+): () => void {
+  if (!supabaseConfigured) return () => undefined;
+  const database = client();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleRefresh = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(onChange, 250);
+  };
+  const channel: RealtimeChannel = database
+    .channel(`project:${projectId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'tasks',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'phases',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'room_handovers',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'confirmations',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'audit_logs',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'project_app_state',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .subscribe();
+  return () => {
+    if (timer) clearTimeout(timer);
+    void database.removeChannel(channel);
+  };
+}

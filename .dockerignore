@@ -1,0 +1,10 @@
+node_modules
+dist
+dist-hostinger
+.git
+.env
+.env.*
+!.env.example
+outputs
+work
+.artifact-work

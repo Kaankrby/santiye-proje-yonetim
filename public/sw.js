@@ -1,5 +1,5 @@
-const CACHE_NAME = 'santiye-portal-shell-v1';
-const SHELL_ASSETS = ['/', '/favicon.svg', '/manifest.webmanifest'];
+const CACHE_NAME = 'santiye-portal-shell-v2';
+const SHELL_ASSETS = ['./', './favicon.svg', './manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -31,8 +31,8 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
 
-  // Immutable hashed assets: cache-first
-  if (url.pathname.startsWith('/assets/')) {
+  // Immutable hashed assets: cache-first (works at root and subpath deployments)
+  if (url.pathname.includes('/assets/')) {
     event.respondWith(
       caches.match(request).then(
         (cached) =>
@@ -64,7 +64,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => caches.match('/')),
+        .catch(() => caches.match('./')),
     );
   }
 });

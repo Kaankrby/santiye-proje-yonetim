@@ -1,3 +1,4 @@
+import { resolvePublicAssetUrl } from './app-config.ts';
 import type {
   ConfirmationImport,
   DocumentImport,
@@ -55,7 +56,7 @@ export type TaskPatch = Partial<
   >
 >;
 
-export const TEMPLATE_URL = '/IS_PLANI_SABLONU_V1.xlsx';
+export const TEMPLATE_URL = resolvePublicAssetUrl('IS_PLANI_SABLONU_V1.xlsx');
 
 export const statusStyles: Record<string, string> = {
   'Devam ediyor': 'border-[#a9d6c9] bg-[#e7f5ef] text-[#28715e]',

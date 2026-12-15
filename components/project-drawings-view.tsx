@@ -77,8 +77,10 @@ import {
   inferDrawingFloorFromText,
   inferRevitSheetGrouping,
   isLegacyDriveSeedSheet,
+  isLocalPublicDrawingPath,
   mergeProjectDrawings,
   normalizeDrawingCode,
+  resolveDrawingAssetUrl,
   type DrawingDiscipline,
   type DrawingFieldPin,
   type DrawingFloor,
@@ -1130,9 +1132,10 @@ export function ProjectDrawingsView({
     Boolean(activeRevisionEntry) &&
     activeRevisionEntry?.storagePath !== activeSheet?.storagePath;
 
-  const activeImageUrl = displayStoragePath
-    ? mergedUrls[displayStoragePath] || ''
-    : '';
+  const activeImageUrl = resolveDrawingAssetUrl(
+    displayStoragePath,
+    mergedUrls,
+  );
   const isImageBroken = Boolean(
     activeImageUrl && failedImageUrls[activeImageUrl],
   );
@@ -1306,7 +1309,10 @@ export function ProjectDrawingsView({
     candidates.push(...visibleThumbPaths);
 
     const missing = Array.from(new Set(candidates)).filter(
-      (path) => !mergedUrls[path] && !requestedPathsRef.current.has(path),
+      (path) =>
+        !isLocalPublicDrawingPath(path) &&
+        !mergedUrls[path] &&
+        !requestedPathsRef.current.has(path),
     );
     if (missing.length === 0) return;
 
@@ -2527,9 +2533,8 @@ export function ProjectDrawingsView({
       activeSheet &&
       normalizeDrawingCode(sheet.code) ===
         normalizeDrawingCode(activeSheet.code);
-    const thumbUrl = sheet.thumbStoragePath
-      ? mergedUrls[sheet.thumbStoragePath]
-      : undefined;
+    const thumbUrl =
+      resolveDrawingAssetUrl(sheet.thumbStoragePath, mergedUrls) || undefined;
     const openPinsCount = sheet.pins.filter((p) => !p.resolved).length;
 
     return (

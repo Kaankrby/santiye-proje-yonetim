@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+import { resolvePublicAssetUrl } from '../lib/app-config.ts';
+
 import {
   buildBoqWorkbookSheets,
   computeBoqProgress,
@@ -63,7 +65,9 @@ import {
   findNearestRoomHotspot,
   inferRevitSheetGrouping,
   isLegacyDriveSeedSheet,
+  isLocalPublicDrawingPath,
   mergeProjectDrawings,
+  resolveDrawingAssetUrl,
 } from '../lib/project-drawings.ts';
 import { buildQrMatrix, buildQrSvgDataUri } from '../lib/qr-svg.ts';
 import {
@@ -1953,10 +1957,48 @@ assert.equal(
 );
 assert.equal(inferRoleKeyFromTitle('unknown_key', 'Harita Mühendisi'), 'diger');
 
-// 13. Starter Drawings Catalog (empty by default for clean self-hosted setup)
+// 13. Starter Drawings Catalog (2 architectural demo SVG plans with validated hotspots)
 assert.equal(Array.isArray(DEFAULT_DRAWING_SHEETS), true);
-assert.equal(DEFAULT_DRAWING_SHEETS.length, 0);
+assert.equal(DEFAULT_DRAWING_SHEETS.length, 2);
 assert.equal(DRAWING_FLOORS.length, 6);
+
+const demoSheetCodes = DEFAULT_DRAWING_SHEETS.map((sheet) => sheet.code).sort();
+assert.deepEqual(demoSheetCodes, ['101-01', '101-02']);
+
+const repoRootDir = decodeURIComponent(new URL('..', import.meta.url).pathname);
+const sampleRoomCodes = new Set(SAMPLE_ROOM_SEEDS.map((room) => room.code));
+
+for (const sheet of DEFAULT_DRAWING_SHEETS) {
+  assert.equal(isLocalPublicDrawingPath(sheet.storagePath), true);
+  await fs.access(path.join(repoRootDir, 'public', sheet.storagePath));
+  assert.equal(Array.isArray(sheet.roomHotspots) && sheet.roomHotspots.length > 0, true);
+  for (const hotspot of sheet.roomHotspots ?? []) {
+    assert.equal(hotspot.xPercent >= 0 && hotspot.xPercent <= 100, true);
+    assert.equal(hotspot.yPercent >= 0 && hotspot.yPercent <= 100, true);
+    assert.equal(sampleRoomCodes.has(hotspot.roomCode), true);
+  }
+}
+
+assert.equal(
+  resolvePublicAssetUrl('vendor/pdfjs/pdf.min.mjs', '/'),
+  '/vendor/pdfjs/pdf.min.mjs',
+);
+assert.equal(
+  resolvePublicAssetUrl('vendor/pdfjs/pdf.min.mjs', '/santiye-proje-yonetim/'),
+  '/santiye-proje-yonetim/vendor/pdfjs/pdf.min.mjs',
+);
+assert.equal(
+  resolveDrawingAssetUrl('demo-drawings/101-02_zemin_kat_plani.svg', {}, '/santiye-proje-yonetim/'),
+  '/santiye-proje-yonetim/demo-drawings/101-02_zemin_kat_plani.svg',
+);
+assert.equal(
+  resolveDrawingAssetUrl(
+    'uploads/live.webp',
+    { 'uploads/live.webp': 'https://cdn.example.com/live.webp' },
+    '/santiye-proje-yonetim/',
+  ),
+  'https://cdn.example.com/live.webp',
+);
 
 // 14. Drawing Hotspot Clamping & Zero-Deletion mergeProjectDrawings
 assert.equal(clampHotspotPercent(-12), 0.5);

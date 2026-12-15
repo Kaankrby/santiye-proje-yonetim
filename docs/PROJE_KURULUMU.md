@@ -20,7 +20,7 @@ Excel yüklemek günlük takip için gerekli değildir. Excel; yeni proje, ilk k
 ## GitHub’dan yerel kurulum
 
 ```bash
-git clone <repo-adresi>
+git clone https://github.com/Kaankrby/santiye-proje-yonetim.git
 cd santiye-proje-yonetim
 cp .env.example .env
 npm install

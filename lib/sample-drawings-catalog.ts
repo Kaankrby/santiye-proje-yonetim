@@ -1,7 +1,137 @@
 import type { ProjectDrawingSheet } from './project-drawings.ts';
 
 /**
- * Varsayılan başlangıç pafta listesi boştur; kullanıcılar "Yeni Proje / PDF Yükle"
- * sihirbazıyla kendi Revit/AutoCAD vektörel PDF veya PNG/WebP paftalarını ekleyebilir.
+ * Canlı demo ve ilk kurulum için 2 adet anonim CAD/Revit örnek kat planı.
+ * Kullanıcılar "Yeni Proje / PDF Yükle" sihirbazıyla kendi vektörel PDF veya
+ * PNG/WebP paftalarını ekleyebilir; aynı pafta kodu yüklenirse otomatik yeni revizyon eklenir.
  */
-export const DEFAULT_DRAWING_SHEETS: readonly ProjectDrawingSheet[] = [];
+export const DEFAULT_DRAWING_SHEETS: readonly ProjectDrawingSheet[] = [
+  {
+    id: 'demo-sheet-101-02',
+    code: '101-02',
+    title: 'Zemin Kat (00 FFL) Mimari Plan',
+    floor: '00 FFL',
+    discipline: 'Mimari',
+    mainCategory: '1_UP',
+    subCategory: '101_FLOOR PLANS',
+    sourceTag: 'Örnek Mimari Set',
+    revision: 'Rev.01',
+    updatedAt: '2026-09-12T10:00:00Z',
+    storagePath: 'demo-drawings/101-02_zemin_kat_plani.svg',
+    thumbStoragePath: 'demo-drawings/101-02_zemin_kat_plani.svg',
+    width: 2400,
+    height: 1600,
+    fileSizeKb: 18,
+    sourcePdfName: '101-02_Zemin_Kat_Mimari_Plan.pdf',
+    sourcePageNumber: 1,
+    roomHotspots: [
+      {
+        roomCode: 'PRJ/101/001',
+        xPercent: 27.5,
+        yPercent: 43.0,
+        roomName: 'ISLAK ÜRETİM & YIKAMA BÖLÜMÜ',
+      },
+      {
+        roomCode: 'PRJ/102/001',
+        xPercent: 56.5,
+        yPercent: 43.0,
+        roomName: 'PİŞİRME & ISIL İŞLEM HATTI',
+      },
+    ],
+    pins: [
+      {
+        id: 'pin-demo-1',
+        xPercent: 27.5,
+        yPercent: 33.3,
+        title: 'Yer kanalı & 24s göllenme testi',
+        note: 'Paslanmaz süzgeç kotu ve %1,5 şap eğimi lazer ile doğrulandıktan sonra seramik kaplamaya geçilecek.',
+        category: 'Saha Notu',
+        roomCode: 'PRJ/101/001',
+        author: 'Saha Koordinatörü',
+        createdAt: '2026-09-12T11:30:00Z',
+        updatedAt: '2026-09-12T11:30:00Z',
+        resolved: false,
+        resolvedAt: null,
+        linkedKanbanCode: 'ACL-001',
+      },
+    ],
+    revisions: [
+      {
+        revision: 'Rev.01',
+        storagePath: 'demo-drawings/101-02_zemin_kat_plani.svg',
+        thumbStoragePath: 'demo-drawings/101-02_zemin_kat_plani.svg',
+        width: 2400,
+        height: 1600,
+        fileSizeKb: 18,
+        sourcePdfName: '101-02_Zemin_Kat_Mimari_Plan.pdf',
+        sourcePageNumber: 1,
+        uploadedBy: 'Örnek Kurulum',
+        uploadedAt: '2026-09-12T10:00:00Z',
+      },
+    ],
+  },
+  {
+    id: 'demo-sheet-101-01',
+    code: '101-01',
+    title: 'Bodrum Kat (-01 FFL) Mimari Plan',
+    floor: '-01 FFL',
+    discipline: 'Mimari',
+    mainCategory: '1_UP',
+    subCategory: '101_FLOOR PLANS',
+    sourceTag: 'Örnek Mimari Set',
+    revision: 'Rev.01',
+    updatedAt: '2026-09-10T09:00:00Z',
+    storagePath: 'demo-drawings/101-01_bodrum_kat_plani.svg',
+    thumbStoragePath: 'demo-drawings/101-01_bodrum_kat_plani.svg',
+    width: 2400,
+    height: 1600,
+    fileSizeKb: 16,
+    sourcePdfName: '101-01_Bodrum_Kat_Mimari_Plan.pdf',
+    sourcePageNumber: 1,
+    roomHotspots: [
+      {
+        roomCode: 'PRJ/001/001',
+        xPercent: 30.0,
+        yPercent: 45.0,
+        roomName: 'ANA DEPO & MAL KABUL ALANI',
+      },
+      {
+        roomCode: 'PRJ/002/001',
+        xPercent: 60.5,
+        yPercent: 35.0,
+        roomName: 'ANA TEKNİK & TRAFO / PANO ODASI',
+      },
+    ],
+    pins: [
+      {
+        id: 'pin-demo-2',
+        xPercent: 60.5,
+        yPercent: 28.5,
+        title: 'Kablo tavası & havalandırma kanalı kot çakışması',
+        note: 'Elektrik kablo tavası alt kota alınarak +3,40 m temiz geçiş korunacak.',
+        category: 'Çakışma',
+        roomCode: 'PRJ/002/001',
+        author: 'MEP Koordinasyon',
+        createdAt: '2026-09-11T14:15:00Z',
+        updatedAt: '2026-09-11T14:15:00Z',
+        resolved: false,
+        resolvedAt: null,
+        linkedKanbanCode: 'SH-001',
+      },
+    ],
+    revisions: [
+      {
+        revision: 'Rev.01',
+        storagePath: 'demo-drawings/101-01_bodrum_kat_plani.svg',
+        thumbStoragePath: 'demo-drawings/101-01_bodrum_kat_plani.svg',
+        width: 2400,
+        height: 1600,
+        fileSizeKb: 16,
+        sourcePdfName: '101-01_Bodrum_Kat_Mimari_Plan.pdf',
+        sourcePageNumber: 1,
+        uploadedBy: 'Örnek Kurulum',
+        uploadedAt: '2026-09-10T09:00:00Z',
+      },
+    ],
+  },
+];

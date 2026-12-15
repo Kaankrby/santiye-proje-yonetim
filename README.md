@@ -4,6 +4,25 @@
 
 İlk kurulumda örnek proje (`PROJE-001`), 8 anonim örnek mahal kartı, örnek Kanban eksikleri, tedarik paketleri ve puantaj verileriyle hemen denenebilir; Supabase ve Google Drive bağlandığında canlı ekibinizle gerçek zamanlı çalışır.
 
+## Canlı Demo
+
+Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye-proje-yonetim/](https://kaankrby.github.io/santiye-proje-yonetim/)**
+
+- **Giriş gerektirmez:** Anonim demo modunda doğrudan açılır; yaptığınız değişiklikler yalnızca kendi tarayıcınızda (`localStorage`) saklanır.
+- **Hazır mimari paftalar & hotspotlar:** Bodrum ve Zemin Kat CAD/SVG kat planları, mahal hotspot etiketleri, Gantt iş planı ve mahal QA/QC kontrol listeleri yüklü gelir.
+- **Tek tıkla sıfırlama:** Üstteki **CANLI DEMO** çubuğundaki **Demoyu Sıfırla** düğmesiyle tüm demo verilerini ilk hâline döndürebilirsiniz.
+
+## Ekran Görüntüleri
+
+### Ana İş Planı & Gantt Takip Matrisi
+![Ana İş Planı ve Gantt Şeması](docs/screenshots/01-ana-plan-gantt.png)
+
+### Pafta Görüntüleyici & Mahal Hotspotları
+![Mimari Kat Planı ve Mahal Hotspotları](docs/screenshots/02-pafta-hotspot.png)
+
+### Mahal Bazlı QA/QC & Teslim Kontrolleri
+![Mahal QA/QC Kontrol Listesi](docs/screenshots/03-mahal-qa-qc.png)
+
 ## Öne Çıkan Özellikler
 
 - **Ana İş Planı & Gantt:** Sabit plan vs. güncel tahmin karşılaştırması, bağımlılık çizgileri, faz bazlı filtreleme ve Excel/CSV/JSON içe aktarma.
@@ -32,7 +51,7 @@
 Node.js **22+** gerekir.
 
 ```bash
-git clone <repo-adresi>
+git clone https://github.com/Kaankrby/santiye-proje-yonetim.git
 cd santiye-proje-yonetim
 cp .env.example .env
 npm install
@@ -105,6 +124,10 @@ Uygulama `APP_PORT` (varsayılan `8080`) üzerinden Nginx ile sunulur; Hostinger
 
 Ayrıntılı adımlar için [`docs/YAYIN_KURULUMU.md`](docs/YAYIN_KURULUMU.md) rehberine bakabilirsiniz.
 
+### Seçenek C — GitHub Pages (Ücretsiz Canlı Demo)
+
+Depoyu fork’ladıktan veya yayınladıktan sonra **Settings → Pages → Source: GitHub Actions** seçeneğini açmanız yeterlidir. [`deploy-pages.yml`](.github/workflows/deploy-pages.yml) iş akışı uygulamayı otomatik olarak `VITE_BASE_PATH="/<repo>/"` alt yoluyla statik derleyip GitHub Pages üzerinde canlı demoyu yayınlar.
+
 ---
 
 ## 5. Excel / CSV İş Planı Şablonu
@@ -128,3 +151,7 @@ npm run build:hostinger
 
 - Güvenlik ilkeleri: [`SECURITY.md`](SECURITY.md)
 - Lisans: [`LICENSE`](LICENSE) (MIT)
+
+---
+
+Parametrically tarafından geliştirildi — kurumsal kurulum, özel şantiye akışları ve BIM / Revit entegrasyonu için: [parametrically.com](https://parametrically.com)

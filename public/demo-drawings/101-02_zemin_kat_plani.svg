@@ -1,0 +1,285 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1600" viewBox="0 0 2400 1600" role="img" aria-label="101-02 Zemin Kat (00 FFL) Mimari Plan">
+  <defs>
+    <pattern id="gridMinor" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e9f0ed" stroke-width="1"/>
+    </pattern>
+    <pattern id="gridMajor" width="200" height="200" patternUnits="userSpaceOnUse">
+      <rect width="200" height="200" fill="url(#gridMinor)"/>
+      <path d="M 200 0 L 0 0 0 200" fill="none" stroke="#dbe6e1" stroke-width="1.5"/>
+    </pattern>
+    <pattern id="hatchWet" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 0 24 L 24 0" fill="none" stroke="#d9ebe4" stroke-width="1"/>
+    </pattern>
+    <pattern id="hatchCore" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M 0 16 L 16 0 M 0 0 L 16 16" fill="none" stroke="#d5dfdc" stroke-width="1"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#236b58"/>
+    </marker>
+    <style>
+      .wall-ext { fill: #d7e2de; stroke: #1c2d28; stroke-width: 3.5; }
+      .wall-int { fill: #e6eeeb; stroke: #1c2d28; stroke-width: 2.5; }
+      .col { fill: #1c2d28; }
+      .axis { stroke: #94aba3; stroke-width: 1.5; stroke-dasharray: 18 8 4 8; fill: none; }
+      .dim { stroke: #5f7770; stroke-width: 1.4; fill: none; }
+      .equip { fill: #f5f9f7; stroke: #31544a; stroke-width: 2; }
+      .dash { fill: none; stroke: #31544a; stroke-width: 2; stroke-dasharray: 10 6; }
+      .door-arc { fill: none; stroke: #48695f; stroke-width: 1.6; stroke-dasharray: 6 4; }
+      .door-leaf { stroke: #1c2d28; stroke-width: 2.4; }
+      .bubble { fill: #ffffff; stroke: #1c2d28; stroke-width: 2.4; }
+      .txt-axis { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 20px; font-weight: 700; fill: #1c2d28; text-anchor: middle; dominant-baseline: central; }
+      .txt-dim { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 16px; font-weight: 600; fill: #4d665f; text-anchor: middle; }
+      .txt-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 22px; font-weight: 800; fill: #16483b; text-anchor: middle; }
+      .txt-room { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 20px; font-weight: 700; fill: #1c2d28; text-anchor: middle; }
+      .txt-sub { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 15px; font-weight: 600; fill: #4a635c; text-anchor: middle; }
+      .txt-note { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; font-weight: 600; fill: #2f554b; }
+      .tb-line { stroke: #1c2d28; stroke-width: 2.2; fill: none; }
+      .tb-lbl { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 13px; font-weight: 700; fill: #5f7770; letter-spacing: 0.06em; }
+      .tb-val { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 18px; font-weight: 700; fill: #162622; }
+    </style>
+  </defs>
+
+  <!-- CAD Sheet Paper & Grid -->
+  <rect width="2400" height="1600" fill="#fbfcfb"/>
+  <rect x="60" y="60" width="2280" height="1480" fill="url(#gridMajor)" stroke="#1c2d28" stroke-width="3"/>
+  <rect x="74" y="74" width="2252" height="1452" fill="none" stroke="#9ab0a8" stroke-width="1"/>
+
+  <!-- Structural Grid Axes X: A..F -->
+  <g>
+    <line class="axis" x1="340" y1="150" x2="340" y2="1360"/>
+    <circle class="bubble" cx="340" cy="126" r="24"/><text class="txt-axis" x="340" y="126">A</text>
+    <line class="axis" x1="660" y1="150" x2="660" y2="1360"/>
+    <circle class="bubble" cx="660" cy="126" r="24"/><text class="txt-axis" x="660" y="126">B</text>
+    <line class="axis" x1="980" y1="150" x2="980" y2="1360"/>
+    <circle class="bubble" cx="980" cy="126" r="24"/><text class="txt-axis" x="980" y="126">C</text>
+    <line class="axis" x1="1356" y1="150" x2="1356" y2="1360"/>
+    <circle class="bubble" cx="1356" cy="126" r="24"/><text class="txt-axis" x="1356" y="126">D</text>
+    <line class="axis" x1="1732" y1="150" x2="1732" y2="1360"/>
+    <circle class="bubble" cx="1732" cy="126" r="24"/><text class="txt-axis" x="1732" y="126">E</text>
+    <line class="axis" x1="2040" y1="150" x2="2040" y2="1360"/>
+    <circle class="bubble" cx="2040" cy="126" r="24"/><text class="txt-axis" x="2040" y="126">F</text>
+  </g>
+
+  <!-- Structural Grid Axes Y: 1..4 -->
+  <g>
+    <line class="axis" x1="220" y1="320" x2="2130" y2="320"/>
+    <circle class="bubble" cx="192" cy="320" r="24"/><text class="txt-axis" x="192" y="320">1</text>
+    <line class="axis" x1="220" y1="700" x2="2130" y2="700"/>
+    <circle class="bubble" cx="192" cy="700" r="24"/><text class="txt-axis" x="192" y="700">2</text>
+    <line class="axis" x1="220" y1="1056" x2="2130" y2="1056"/>
+    <circle class="bubble" cx="192" cy="1056" r="24"/><text class="txt-axis" x="192" y="1056">3</text>
+    <line class="axis" x1="220" y1="1260" x2="2130" y2="1260"/>
+    <circle class="bubble" cx="192" cy="1260" r="24"/><text class="txt-axis" x="192" y="1260">4</text>
+  </g>
+
+  <!-- Dimension Lines Top & Left -->
+  <g>
+    <line class="dim" x1="340" y1="205" x2="2040" y2="205"/>
+    <line class="dim" x1="340" y1="190" x2="340" y2="220"/>
+    <line class="dim" x1="980" y1="190" x2="980" y2="220"/>
+    <line class="dim" x1="1732" y1="190" x2="1732" y2="220"/>
+    <line class="dim" x1="2040" y1="190" x2="2040" y2="220"/>
+    <text class="txt-dim" x="660" y="195">12.00 m</text>
+    <text class="txt-dim" x="1356" y="195">14.10 m</text>
+    <text class="txt-dim" x="1886" y="195">5.80 m</text>
+    <text class="txt-dim" x="1190" y="168">TOPLAM AKS BOYUTU: 31.90 m</text>
+
+    <line class="dim" x1="265" y1="320" x2="265" y2="1260"/>
+    <line class="dim" x1="250" y1="320" x2="280" y2="320"/>
+    <line class="dim" x1="250" y1="1056" x2="280" y2="1056"/>
+    <line class="dim" x1="250" y1="1260" x2="280" y2="1260"/>
+    <text class="txt-dim" x="255" y="690" transform="rotate(-90 255 690)">8.00 m</text>
+    <text class="txt-dim" x="255" y="1158" transform="rotate(-90 255 1158)">3.20 m</text>
+  </g>
+
+  <!-- Room Fills & Floor Patterns -->
+  <rect x="348" y="328" width="624" height="720" fill="url(#hatchWet)" opacity="0.65"/>
+  <rect x="988" y="328" width="736" height="720" fill="#f7faf8"/>
+  <rect x="348" y="1064" width="1684" height="188" fill="#f1f5f3"/>
+  <rect x="1740" y="328" width="292" height="720" fill="#eef3f1"/>
+
+  <!-- Interior Details: PRJ/101/001 Islak Uretim (Drainage & Wash) -->
+  <g>
+    <!-- Stainless steel floor slot trench -->
+    <rect x="440" y="520" width="440" height="26" fill="#dcebe4" stroke="#236b58" stroke-width="2"/>
+    <line x1="440" y1="533" x2="880" y2="533" stroke="#236b58" stroke-width="1.4" stroke-dasharray="10 6"/>
+    <circle cx="660" cy="533" r="14" fill="#ffffff" stroke="#236b58" stroke-width="2.4"/>
+    <text class="txt-note" x="450" y="505">PASLANMAZ YER KANALI · Ø100 SÜZGEÇ</text>
+
+    <!-- Floor slope arrows -->
+    <line x1="470" y1="415" x2="555" y2="495" stroke="#236b58" stroke-width="2" marker-end="url(#arrow)"/>
+    <line x1="850" y1="415" x2="765" y2="495" stroke="#236b58" stroke-width="2" marker-end="url(#arrow)"/>
+    <text class="txt-note" x="500" y="405">%1,5 EĞİM</text>
+    <text class="txt-note" x="780" y="405">%1,5 EĞİM</text>
+
+    <!-- Wash basins / prep benches along west wall -->
+    <rect class="equip" x="372" y="380" width="56" height="190"/>
+    <rect class="equip" x="372" y="610" width="56" height="190"/>
+    <rect class="equip" x="372" y="830" width="56" height="160"/>
+    <text class="txt-note" x="380" y="485" transform="rotate(-90 380 485)">YIKAMA EVİYESİ</text>
+  </g>
+
+  <!-- Interior Details: PRJ/102/001 Pisirme & Isil Islem -->
+  <g>
+    <!-- Exhaust Hood Canopy dashed -->
+    <rect class="dash" x="1080" y="385" width="530" height="175"/>
+    <rect class="equip" x="1105" y="410" width="145" height="125"/>
+    <rect class="equip" x="1272" y="410" width="145" height="125"/>
+    <rect class="equip" x="1439" y="410" width="145" height="125"/>
+    <text class="txt-note" x="1095" y="372">DKP DAVLUMBAZ &amp; UL300 SÖNDÜRME ZONU (+2.40 m KOT)</text>
+
+    <!-- Mechanical / Gas Shaft -->
+    <rect x="1635" y="355" width="80" height="135" fill="url(#hatchCore)" stroke="#1c2d28" stroke-width="2"/>
+    <text class="txt-note" x="1675" y="512" text-anchor="middle">MEK. ŞAFT</text>
+
+    <!-- Process Island & Drainage -->
+    <rect class="equip" x="1160" y="820" width="400" height="110"/>
+    <text class="txt-note" x="1360" y="880" text-anchor="middle">PASLANMAZ HAZIRLIK &amp; SEVK TEZGAHI</text>
+  </g>
+
+  <!-- Core: Staircase & Service Elevator -->
+  <g>
+    <rect x="1740" y="328" width="292" height="372" fill="#e8efec" stroke="#1c2d28" stroke-width="2"/>
+    <!-- Stair treads -->
+    <line x1="1765" y1="380" x2="2005" y2="380" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1765" y1="415" x2="2005" y2="415" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1765" y1="450" x2="2005" y2="450" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1765" y1="485" x2="2005" y2="485" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1765" y1="520" x2="2005" y2="520" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1765" y1="555" x2="2005" y2="555" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1765" y1="590" x2="2005" y2="590" stroke="#456159" stroke-width="1.6"/>
+    <line x1="1885" y1="365" x2="1885" y2="625" stroke="#1c2d28" stroke-width="2" marker-end="url(#arrow)"/>
+    <text class="txt-sub" x="1886" y="665">YANGIN MERDİVENİ (EI 90)</text>
+
+    <!-- Elevator -->
+    <rect x="1775" y="745" width="220" height="235" fill="#ffffff" stroke="#1c2d28" stroke-width="2.5"/>
+    <line x1="1775" y1="745" x2="1995" y2="980" stroke="#9ab0a8" stroke-width="1.5"/>
+    <line x1="1995" y1="745" x2="1775" y2="980" stroke="#9ab0a8" stroke-width="1.5"/>
+    <text class="txt-sub" x="1885" y="868">YÜK ASANSÖRÜ</text>
+  </g>
+
+  <!-- Structural Walls (Exterior & Partitions) -->
+  <g>
+    <!-- North Wall -->
+    <rect class="wall-ext" x="328" y="308" width="1724" height="22"/>
+    <!-- South Exterior Wall -->
+    <rect class="wall-ext" x="328" y="1248" width="1724" height="22"/>
+    <!-- West Exterior Wall -->
+    <rect class="wall-ext" x="328" y="308" width="22" height="962"/>
+    <!-- East Exterior Wall -->
+    <rect class="wall-ext" x="2030" y="308" width="22" height="962"/>
+
+    <!-- Corridor Wall Y=1056 (with Door Openings) -->
+    <rect class="wall-int" x="348" y="1048" width="250" height="16"/>
+    <rect class="wall-int" x="720" y="1048" width="580" height="16"/>
+    <rect class="wall-int" x="1420" y="1048" width="380" height="16"/>
+    <rect class="wall-int" x="1930" y="1048" width="102" height="16"/>
+
+    <!-- Partition between PRJ/101/001 and PRJ/102/001 (with connecting doorway) -->
+    <rect class="wall-int" x="972" y="328" width="16" height="320"/>
+    <rect class="wall-int" x="972" y="758" width="16" height="292"/>
+
+    <!-- Core Partition X=1732 -->
+    <rect class="wall-int" x="1724" y="328" width="16" height="720"/>
+
+    <!-- Structural RC Columns -->
+    <rect class="col" x="324" y="304" width="32" height="32"/>
+    <rect class="col" x="964" y="304" width="32" height="32"/>
+    <rect class="col" x="1716" y="304" width="32" height="32"/>
+    <rect class="col" x="2024" y="304" width="32" height="32"/>
+    <rect class="col" x="324" y="684" width="32" height="32"/>
+    <rect class="col" x="1716" y="684" width="32" height="32"/>
+    <rect class="col" x="2024" y="684" width="32" height="32"/>
+    <rect class="col" x="324" y="1040" width="32" height="32"/>
+    <rect class="col" x="964" y="1040" width="32" height="32"/>
+    <rect class="col" x="1716" y="1040" width="32" height="32"/>
+    <rect class="col" x="2024" y="1040" width="32" height="32"/>
+    <rect class="col" x="324" y="1244" width="32" height="32"/>
+    <rect class="col" x="964" y="1244" width="32" height="32"/>
+    <rect class="col" x="1716" y="1244" width="32" height="32"/>
+    <rect class="col" x="2024" y="1244" width="32" height="32"/>
+  </g>
+
+  <!-- Door Swings -->
+  <g>
+    <!-- Corridor -> PRJ/101/001 -->
+    <line class="door-leaf" x1="598" y1="1056" x2="598" y2="956"/>
+    <path class="door-arc" d="M 598 956 A 100 100 0 0 1 698 1056"/>
+    <!-- PRJ/101/001 <-> PRJ/102/001 -->
+    <line class="door-leaf" x1="980" y1="648" x2="1080" y2="648"/>
+    <path class="door-arc" d="M 1080 648 A 100 100 0 0 1 980 748"/>
+    <!-- Corridor -> PRJ/102/001 -->
+    <line class="door-leaf" x1="1300" y1="1056" x2="1300" y2="956"/>
+    <path class="door-arc" d="M 1300 956 A 100 100 0 0 1 1400 1056"/>
+    <!-- Corridor -> Stairwell -->
+    <line class="door-leaf" x1="1800" y1="1056" x2="1800" y2="956"/>
+    <path class="door-arc" d="M 1800 956 A 100 100 0 0 1 1900 1056"/>
+  </g>
+
+  <!-- Room Tag Callout Boxes (Aligned at Hotspot Centers) -->
+  <!-- PRJ/101/001 center: (660, 688) = 27.5%, 43.0% -->
+  <g transform="translate(660, 688)">
+    <rect x="-185" y="-56" width="370" height="112" rx="10" fill="#ffffff" fill-opacity="0.94" stroke="#1c2d28" stroke-width="2.4"/>
+    <line x1="-185" y1="-12" x2="185" y2="-12" stroke="#c8d8d2" stroke-width="1.5"/>
+    <text class="txt-code" x="0" y="-30">PRJ/101/001</text>
+    <text class="txt-room" x="0" y="14">ISLAK ÜRETİM &amp; YIKAMA</text>
+    <text class="txt-sub" x="0" y="40">96.0 m² · Kot: 0.00 FFL · Seramik R11</text>
+  </g>
+
+  <!-- PRJ/102/001 center: (1356, 688) = 56.5%, 43.0% -->
+  <g transform="translate(1356, 688)">
+    <rect x="-195" y="-56" width="390" height="112" rx="10" fill="#ffffff" fill-opacity="0.94" stroke="#1c2d28" stroke-width="2.4"/>
+    <line x1="-195" y1="-12" x2="195" y2="-12" stroke="#c8d8d2" stroke-width="1.5"/>
+    <text class="txt-code" x="0" y="-30">PRJ/102/001</text>
+    <text class="txt-room" x="0" y="14">PİŞİRME &amp; ISIL İŞLEM HATTI</text>
+    <text class="txt-sub" x="0" y="40">84.2 m² · Kot: 0.00 FFL · OT-2 / UL300</text>
+  </g>
+
+  <!-- Corridor label -->
+  <text class="txt-room" x="1120" y="1162">ANA SERVİS &amp; SEVK KORİDORU (+0.00 m)</text>
+
+  <!-- North Arrow & Scale Bar (Bottom Left) -->
+  <g transform="translate(130, 1410)">
+    <circle cx="0" cy="0" r="42" fill="#ffffff" stroke="#1c2d28" stroke-width="2"/>
+    <polygon points="0,-32 13,12 0,2 -13,12" fill="#1c2d28"/>
+    <text class="txt-axis" x="0" y="-54">K</text>
+
+    <g transform="translate(90, 10)">
+      <line x1="0" y1="0" x2="250" y2="0" stroke="#1c2d28" stroke-width="2.5"/>
+      <rect x="0" y="-8" width="50" height="8" fill="#1c2d28"/>
+      <rect x="50" y="-8" width="50" height="8" fill="#ffffff" stroke="#1c2d28" stroke-width="1.5"/>
+      <rect x="100" y="-8" width="150" height="8" fill="#1c2d28"/>
+      <text class="txt-dim" x="0" y="-16">0</text>
+      <text class="txt-dim" x="50" y="-16">1 m</text>
+      <text class="txt-dim" x="100" y="-16">2 m</text>
+      <text class="txt-dim" x="250" y="-16">5 m</text>
+    </g>
+  </g>
+
+  <!-- CAD Titleblock (Bottom Right) -->
+  <g transform="translate(1690, 1320)">
+    <rect x="0" y="0" width="636" height="206" fill="#ffffff" stroke="#1c2d28" stroke-width="2.6"/>
+    <line class="tb-line" x1="0" y1="54" x2="636" y2="54"/>
+    <line class="tb-line" x1="0" y1="128" x2="636" y2="128"/>
+    <line class="tb-line" x1="360" y1="54" x2="360" y2="206"/>
+    <line class="tb-line" x1="500" y1="128" x2="500" y2="206"/>
+
+    <text class="tb-lbl" x="16" y="21">PROJE / İŞVEREN</text>
+    <text class="tb-val" x="16" y="44">PROJE-001 · Örnek Şantiye — Ticari Tesis Projesi</text>
+
+    <text class="tb-lbl" x="16" y="75">PAFTA BAŞLIĞI</text>
+    <text class="tb-val" x="16" y="106">Zemin Kat (00 FFL) Mimari Plan</text>
+
+    <text class="tb-lbl" x="376" y="75">DİSİPLİN / KAT</text>
+    <text class="tb-val" x="376" y="106">Mimari · 00 FFL</text>
+
+    <text class="tb-lbl" x="16" y="149">PAFTA KODU</text>
+    <text class="tb-val" x="16" y="184">101-02</text>
+
+    <text class="tb-lbl" x="376" y="149">REVİZYON</text>
+    <text class="tb-val" x="376" y="184">Rev.01</text>
+
+    <text class="tb-lbl" x="516" y="149">ÖLÇEK</text>
+    <text class="tb-val" x="516" y="184">1 / 50</text>
+  </g>
+</svg>

@@ -1,3 +1,4 @@
+import { resolvePublicAssetUrl } from './app-config.ts';
 import type { FieldPhotoAttachment } from './room-handover.ts';
 
 export const DRAWING_FLOORS = [
@@ -201,8 +202,10 @@ type PdfJsModule = {
   }) => PdfJsLoadingTask;
 };
 
-const PDFJS_MODULE_URL = '/vendor/pdfjs/pdf.min.mjs';
-const PDFJS_WORKER_URL = '/vendor/pdfjs/pdf.worker.min.mjs';
+const PDFJS_MODULE_URL = resolvePublicAssetUrl('vendor/pdfjs/pdf.min.mjs');
+const PDFJS_WORKER_URL = resolvePublicAssetUrl(
+  'vendor/pdfjs/pdf.worker.min.mjs',
+);
 
 export function clampHotspotPercent(n: number): number {
   const safe = Number.isFinite(n) ? n : 50;
@@ -594,6 +597,31 @@ export function mergeProjectDrawings(
 
 export function isLegacyDriveSeedSheet(sheet: ProjectDrawingSheet): boolean {
   return sheet.sourceTag === 'Drive Arşiv Seti';
+}
+
+export function isLocalPublicDrawingPath(
+  storagePath: string | undefined,
+): boolean {
+  const trimmed = (storagePath ?? '').trim();
+  return (
+    trimmed.startsWith('demo-drawings/') ||
+    trimmed.startsWith('/demo-drawings/') ||
+    /^(?:https?:|data:|blob:)/i.test(trimmed)
+  );
+}
+
+export function resolveDrawingAssetUrl(
+  storagePath: string | undefined,
+  signedUrls: Record<string, string>,
+  basePathOverride?: string,
+): string {
+  const trimmed = (storagePath ?? '').trim();
+  if (!trimmed) return '';
+  if (signedUrls[trimmed]) return signedUrls[trimmed];
+  if (isLocalPublicDrawingPath(trimmed)) {
+    return resolvePublicAssetUrl(trimmed, basePathOverride);
+  }
+  return '';
 }
 
 export function findNearestRoomHotspot(
@@ -1415,9 +1443,7 @@ async function loadSelfHostedPdfJs(): Promise<PdfJsModule> {
     /* @vite-ignore */ PDFJS_MODULE_URL
   )) as PdfJsModule;
   if (!loaded || typeof loaded.getDocument !== 'function') {
-    throw new Error(
-      'PDF işleme modülü (/vendor/pdfjs/pdf.min.mjs) yüklenemedi.',
-    );
+    throw new Error(`PDF işleme modülü (${PDFJS_MODULE_URL}) yüklenemedi.`);
   }
   loaded.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_URL;
   return loaded;

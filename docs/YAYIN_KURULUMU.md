@@ -51,7 +51,7 @@ Yeni bir düzenleyici veya saha mühendisi eklemek yalnızca `is_admin = true` y
 ### Yöntem A — Sunucu üzerinde doğrudan Docker build (`docker-compose.yml`)
 
 ```bash
-git clone <repo-adresi>
+git clone https://github.com/Kaankrby/santiye-proje-yonetim.git
 cd santiye-proje-yonetim
 cp .env.example .env
 # .env içine Supabase, marka ve Drive değişkenlerini yazın

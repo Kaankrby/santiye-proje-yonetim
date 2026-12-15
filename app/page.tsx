@@ -17,6 +17,7 @@ import {
   ClipboardCheck,
   ClipboardList,
   CloudDownload,
+  ExternalLink,
   FileStack,
   FileText,
   History,
@@ -29,6 +30,7 @@ import {
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Truck,
   Upload,
@@ -126,18 +128,22 @@ import {
   type TaskImport,
 } from '@/lib/plan-import';
 import {
+  DEFAULT_PROCUREMENT_PACKAGES,
   loadProcurementPackages,
   saveProcurementPackages,
   type ProcurementPackage,
 } from '@/lib/procurement';
-import { type ProjectDrawingSheet } from '@/lib/project-drawings';
+import {
+  isLocalPublicDrawingPath,
+  type ProjectDrawingSheet,
+} from '@/lib/project-drawings';
 import {
   loadRoleLockConfig,
   saveRoleLockConfig,
   type DisciplineRoleAssignment,
   type RoleLockConfig,
 } from '@/lib/role-access';
-import { APP_SHORT_NAME } from '@/lib/app-config';
+import { APP_SHORT_NAME, resolvePublicAssetUrl } from '@/lib/app-config';
 import {
   buildRoomCatalogFromSeeds,
   canActorFastTrackHandover,
@@ -148,6 +154,7 @@ import {
 } from '@/lib/room-handover';
 import { buildScheduleForecast, filterScheduleByTasks } from '@/lib/schedule';
 import {
+  DEFAULT_MANPOWER_LOG,
   loadManpowerLog,
   saveManpowerLog,
   type DailyManpowerEntry,
@@ -525,7 +532,9 @@ export default function Home() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     if ('serviceWorker' in navigator) {
-      void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+      void navigator.serviceWorker
+        .register(resolvePublicAssetUrl('sw.js'))
+        .catch(() => undefined);
     }
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -1512,6 +1521,7 @@ export default function Home() {
     }
     const missing = Array.from(new Set(candidates)).filter(
       (path) =>
+        !isLocalPublicDrawingPath(path) &&
         !drawingSignedUrlsRef.current[path] &&
         !attemptedDrawingPathsRef.current.has(path),
     );
@@ -2709,6 +2719,55 @@ export default function Home() {
     return result;
   }
 
+  function handleResetDemo() {
+    if (isCurrentProjectLive) return;
+    if (typeof window !== 'undefined') {
+      try {
+        const keysToClear: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i += 1) {
+          const key = window.localStorage.key(i);
+          if (key && key.startsWith('santiye_')) {
+            keysToClear.push(key);
+          }
+        }
+        for (const key of keysToClear) {
+          window.localStorage.removeItem(key);
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    const defaultDrawings = [...DEFAULT_DRAWING_SHEETS];
+    const defaultManpower = DEFAULT_MANPOWER_LOG.map((entry) => ({
+      ...entry,
+      trades: { ...entry.trades },
+    }));
+    const defaultProcurement = DEFAULT_PROCUREMENT_PACKAGES.map((pkg) => ({
+      ...pkg,
+      linkedTaskCodes: [...pkg.linkedTaskCodes],
+    }));
+    setActivePackage(null);
+    setSelectedFile(null);
+    setPendingImport(null);
+    setFilter('Tümü');
+    setDeepLinkRoomCode('');
+    setDemoTaskState(demoTasks);
+    setDemoConfirmationState(initialDemoConfirmations);
+    setDemoRoomsState(demoRoomHandovers);
+    setDemoReportsState([...demoReports]);
+    setDemoDocumentsState(demoDocuments);
+    drawingSheetsRef.current = defaultDrawings;
+    setDrawingSheets(defaultDrawings);
+    manpowerEntriesRef.current = defaultManpower;
+    setManpowerEntries(defaultManpower);
+    procurementPackagesRef.current = defaultProcurement;
+    setProcurementPackages(defaultProcurement);
+    docDriveLinksRef.current = {};
+    setDocDriveLinks({});
+    setOfflineQueue([]);
+    setNotice('Demo verileri başlangıç durumuna sıfırlandı.');
+  }
+
   function handleUpdateRoom(updated: RoomHandover) {
     if (isCurrentProjectLive && liveWorkspace) {
       if (!liveCanEdit || !liveWorkspace.roomTableReady) {
@@ -3630,6 +3689,39 @@ export default function Home() {
         </header>
 
         <div className="page-content">
+          {!isCurrentProjectLive ? (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#c8dfd3] bg-[#eef8f3] px-3.5 py-2.5 text-xs text-[#1d4d3f]">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="inline-flex shrink-0 items-center rounded-full bg-[#236b58] px-2.5 py-0.5 text-[10px] font-bold tracking-[0.08em] text-white">
+                  CANLI DEMO
+                </span>
+                <p className="min-w-0 font-medium text-[#21453b]">
+                  Tarayıcı içi anonim demo modundasınız — tüm değişiklikler
+                  yalnızca bu cihazda saklanır.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleResetDemo}
+                  className="h-8 border-[#b8d6c8] bg-white px-2.5 text-[11px] font-bold text-[#1f5c4a] hover:bg-[#e1f1ea]"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" /> Demoyu Sıfırla
+                </Button>
+                <a
+                  href="https://github.com/Kaankrby/santiye-proje-yonetim"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#236b58] px-3 text-[11px] font-bold text-white transition hover:bg-[#1d594a]"
+                >
+                  GitHub · Kendi Sunucuna Kur
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              </div>
+            </div>
+          ) : null}
           <div className="page-heading">
             <div className="min-w-0 max-w-full">
               <p className="eyebrow">

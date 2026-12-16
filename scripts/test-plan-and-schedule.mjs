@@ -20,6 +20,15 @@ import {
   normalizeWebhookConfig,
 } from '../lib/daily-digest.ts';
 import {
+  DOCUMENT_CATALOG_SCHEMA_VERSION,
+  buildDocumentsRegisterCsv,
+  buildRevisionBumpPatch,
+  nextDocumentCode,
+  parseDocumentsCatalogJson,
+  serializeDocumentsCatalogJson,
+  suggestNextRevision,
+} from '../lib/documents-ops.ts';
+import {
   buildDocumentsRegisterBundle,
   buildExecutiveArchiveBundle,
   buildKanbanArchiveBundle,
@@ -4021,6 +4030,77 @@ const mergedProfilePreferNewerLocal = mergeProjectProfile(
 );
 assert.equal(mergedProfilePreferNewerLocal.clientCompany, 'Yeni Yerel A.Ş.');
 
+// Documents v2: code generation, revision bump history preservation, JSON & CSV export/import
+assert.equal(
+  nextDocumentCode([{ code: 'BLG-001' }, { code: 'BLG-004' }, { code: 'DOC-01' }]),
+  'BLG-005',
+);
+assert.equal(suggestNextRevision('Rev.01'), 'Rev.02');
+assert.equal(suggestNextRevision('Rev.09'), 'Rev.10');
+assert.equal(suggestNextRevision('R02'), 'R03');
+assert.equal(suggestNextRevision('Revizyon teyit bekliyor'), 'Rev.01');
+assert.equal(suggestNextRevision('A'), 'B');
+
+const revBumpPatch = buildRevisionBumpPatch({
+  current: {
+    revision: 'Rev.01',
+    date: '2026-09-01',
+    status: 'İncelemede',
+    fileName: 'mimari_rev01.pdf',
+    note: 'İlk onaylı set',
+  },
+  nextRevision: 'Rev.02',
+  nextDate: '2026-12-16',
+  nextStatus: 'Uygulamada',
+  nextFileName: 'mimari_rev02.pdf',
+  revisionSummary: 'Şaft ölçüsü güncellendi',
+  previousDriveUrl: 'https://drive.google.com/file/d/oldRev1FileId/view',
+  actorLabel: 'Proje Yöneticisi',
+  stampDate: '16.12.2026',
+});
+assert.equal(revBumpPatch.revision, 'Rev.02');
+assert.equal(revBumpPatch.status, 'Uygulamada');
+assert.equal(revBumpPatch.fileName, 'mimari_rev02.pdf');
+assert.ok(revBumpPatch.note?.includes('Rev.01 → Rev.02: Şaft ölçüsü güncellendi'));
+assert.ok(revBumpPatch.note?.includes('Önceki Dosya: mimari_rev01.pdf'));
+assert.ok(revBumpPatch.note?.includes('https://drive.google.com/file/d/oldRev1FileId/view'));
+assert.ok(revBumpPatch.note?.includes('İlk onaylı set'));
+
+const sampleDocsForExport = [
+  {
+    code: 'BLG-001',
+    name: 'Mimari Uygulama Seti',
+    discipline: 'Mimari',
+    revision: 'Rev.02',
+    date: '2026-12-16',
+    status: 'Uygulamada',
+    relatedTasks: ['PRJ-001'],
+    fileName: 'mimari_rev02.pdf',
+    note: revBumpPatch.note ?? '',
+  },
+];
+const serializedDocsJson = serializeDocumentsCatalogJson(
+  sampleDocsForExport,
+  { 'BLG-001': 'https://drive.google.com/file/d/newRev2FileId/view' },
+  'PROJE-001',
+);
+const parsedDocsManifest = JSON.parse(serializedDocsJson);
+assert.equal(parsedDocsManifest.schemaVersion, DOCUMENT_CATALOG_SCHEMA_VERSION);
+const parsedDocsResult = parseDocumentsCatalogJson(serializedDocsJson);
+assert.equal(parsedDocsResult.errors.length, 0);
+assert.equal(parsedDocsResult.documents.length, 1);
+assert.equal(parsedDocsResult.documents[0].code, 'BLG-001');
+assert.equal(
+  parsedDocsResult.driveLinks['BLG-001'],
+  'https://drive.google.com/file/d/newRev2FileId/view',
+);
+
+const csvRegister = buildDocumentsRegisterCsv(sampleDocsForExport, {
+  'BLG-001': 'https://drive.google.com/file/d/newRev2FileId/view',
+});
+assert.ok(csvRegister.startsWith('\uFEFFBelgeKodu;BelgeAdi;'));
+assert.ok(csvRegister.includes('BLG-001;Mimari Uygulama Seti;Mimari;Rev.02'));
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core & Project Profile/Admin tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin & Documents v2 tests passed.',
 );

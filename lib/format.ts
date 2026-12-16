@@ -30,6 +30,7 @@ export type DisplayDocument = {
   type: string;
   revision: string;
   date: string;
+  rawDate?: string | null;
   status: string;
   discipline?: string;
   fileName?: string;
@@ -179,6 +180,7 @@ export function buildDocuments(items: DocumentImport[]): DisplayDocument[] {
       : 'BELGE',
     revision: document.revision || 'Revizyon teyit bekliyor',
     date: formatDate(document.date),
+    rawDate: document.date ?? null,
     status: document.status || 'Teyit Bekliyor',
     discipline: document.discipline || 'Genel',
     fileName: document.fileName || '',

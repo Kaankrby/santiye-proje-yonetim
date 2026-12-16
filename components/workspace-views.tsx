@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type ChangeEvent } from 'react';
+import { useRef, useState, type ChangeEvent, type SyntheticEvent } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -14,22 +14,27 @@ import {
   CloudDownload,
   CloudUpload,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  GitBranch,
   History,
   Layers,
   Link2,
+  Pencil,
   Plus,
   Printer,
+  Save,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Upload,
   Users,
+  X,
 } from 'lucide-react';
 
 import { CoordinationBoard } from '@/components/coordination-board';
@@ -52,6 +57,17 @@ import {
   SectionTitle,
   StatusPill,
 } from '@/components/workspace-primitives';
+import {
+  DOCUMENT_DISCIPLINES,
+  DOCUMENT_STATUSES,
+  buildDocumentsRegisterCsv,
+  buildRevisionBumpPatch,
+  nextDocumentCode,
+  parseDocumentsCatalogJson,
+  serializeDocumentsCatalogJson,
+  suggestNextRevision,
+  type DocumentPatch,
+} from '@/lib/documents-ops';
 import {
   DRIVE_DOCUMENTS_ROOT_FOLDER_URL,
   DRIVE_MANAGEMENT_ROOT_URL,
@@ -76,6 +92,7 @@ import {
 } from '@/lib/format';
 import type {
   ConfirmationImport,
+  DocumentImport,
   PlanImportResult,
   ReportImport,
   TaskImport,
@@ -1278,6 +1295,8 @@ export function ReportsView({
 
 export function DocumentsView({
   items,
+  rawDocuments,
+  projectCode = 'PROJE-001',
   tasks = [],
   confirmations = [],
   readOnly = true,
@@ -1286,8 +1305,13 @@ export function DocumentsView({
   onSaveDriveLinks,
   onNavigate,
   onArchiveRegisterToDrive,
+  onCreateDocument,
+  onUpdateDocument,
+  onImportDocumentsCatalog,
 }: {
   items: DisplayDocument[];
+  rawDocuments?: DocumentImport[];
+  projectCode?: string;
   tasks?: TaskImport[];
   confirmations?: ConfirmationImport[];
   readOnly?: boolean;
@@ -1296,10 +1320,24 @@ export function DocumentsView({
   onSaveDriveLinks?: (next: Record<string, string>) => Promise<void> | void;
   onNavigate?: (view: View) => void;
   onArchiveRegisterToDrive?: () => Promise<void>;
+  onCreateDocument?: (
+    doc: DocumentImport,
+    driveUrl?: string,
+  ) => Promise<void> | void;
+  onUpdateDocument?: (
+    code: string,
+    patch: DocumentPatch,
+    driveUrl?: string,
+  ) => Promise<void> | void;
+  onImportDocumentsCatalog?: (
+    docs: DocumentImport[],
+    importedDriveLinks: Record<string, string>,
+  ) => Promise<{ created: number; updated: number }>;
 }) {
   const [selectedCode, setSelectedCode] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('Tümü');
+  const [disciplineFilter, setDisciplineFilter] = useState<string>('Tümü');
   const [localDriveLinks, setLocalDriveLinks] = useState<
     Record<string, string>
   >(() => loadDocDriveLinks());
@@ -1310,17 +1348,77 @@ export function DocumentsView({
   const [fileUploadBusy, setFileUploadBusy] = useState(false);
   const [driveDocMessage, setDriveDocMessage] = useState('');
   const [driveDocError, setDriveDocError] = useState('');
+  const jsonImportInputRef = useRef<HTMLInputElement>(null);
+
+  // Create / Edit / Revision modal/panel states
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createCode, setCreateCode] = useState('');
+  const [createName, setCreateName] = useState('');
+  const [createDiscipline, setCreateDiscipline] = useState<string>('Mimari');
+  const [createRevision, setCreateRevision] = useState('Rev.01');
+  const [createDate, setCreateDate] = useState('');
+  const [createStatus, setCreateStatus] = useState<string>('Uygulamada');
+  const [createFileName, setCreateFileName] = useState('');
+  const [createDriveUrl, setCreateDriveUrl] = useState('');
+  const [createRelatedTasks, setCreateRelatedTasks] = useState<string[]>([]);
+  const [createNote, setCreateNote] = useState('');
+  const [docActionBusy, setDocActionBusy] = useState(false);
+
+  const [detailMode, setDetailMode] = useState<'view' | 'edit' | 'revision'>(
+    'view',
+  );
+  const [editName, setEditName] = useState('');
+  const [editDiscipline, setEditDiscipline] = useState<string>('Genel');
+  const [editRevision, setEditRevision] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editStatus, setEditStatus] = useState<string>('Uygulamada');
+  const [editFileName, setEditFileName] = useState('');
+  const [editRelatedTasks, setEditRelatedTasks] = useState<string[]>([]);
+  const [editNote, setEditNote] = useState('');
+
+  const [revNextCode, setRevNextCode] = useState('');
+  const [revDate, setRevDate] = useState('');
+  const [revStatus, setRevStatus] = useState<string>('Uygulamada');
+  const [revFileName, setRevFileName] = useState('');
+  const [revDriveUrl, setRevDriveUrl] = useState('');
+  const [revSummary, setRevSummary] = useState('');
 
   const driveReady = isDriveBridgeConfigured();
+
+  const sourceDocs: DocumentImport[] =
+    rawDocuments ??
+    items.map((doc) => ({
+      code: doc.code,
+      name: doc.name,
+      discipline: doc.discipline || 'Genel',
+      revision: doc.revision,
+      date: doc.rawDate ?? null,
+      status: doc.status,
+      relatedTasks: doc.relatedTasks ?? [],
+      fileName: doc.fileName ?? '',
+      note: doc.note ?? '',
+    }));
 
   const statuses = [
     'Tümü',
     ...Array.from(new Set(items.map((item) => item.status).filter(Boolean))),
   ];
+  const disciplines = [
+    'Tümü',
+    ...Array.from(
+      new Set(items.map((item) => item.discipline || 'Genel').filter(Boolean)),
+    ),
+  ];
 
   const q = searchQuery.trim().toLocaleLowerCase('tr-TR');
   const filteredItems = items.filter((item) => {
     if (statusFilter !== 'Tümü' && item.status !== statusFilter) return false;
+    if (
+      disciplineFilter !== 'Tümü' &&
+      (item.discipline || 'Genel') !== disciplineFilter
+    ) {
+      return false;
+    }
     if (!q) return true;
     return [
       item.code,
@@ -1348,8 +1446,14 @@ export function DocumentsView({
     ? filteredItems.findIndex((item) => item.code === activeDoc.code)
     : -1;
 
+  function todayIsoDate(): string {
+    return new Date().toISOString().slice(0, 10);
+  }
+
   function selectDocument(code: string) {
     setSelectedCode(code);
+    setDetailMode('view');
+    setDriveInput('');
     setDriveDocMessage('');
     setDriveDocError('');
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
@@ -1359,6 +1463,249 @@ export function DocumentsView({
           block: 'start',
         });
       });
+    }
+  }
+
+  function openCreateForm() {
+    setCreateCode(nextDocumentCode(sourceDocs, 'BLG'));
+    setCreateName('');
+    setCreateDiscipline('Mimari');
+    setCreateRevision('Rev.01');
+    setCreateDate(todayIsoDate());
+    setCreateStatus('Uygulamada');
+    setCreateFileName('');
+    setCreateDriveUrl('');
+    setCreateRelatedTasks([]);
+    setCreateNote('');
+    setDriveDocMessage('');
+    setDriveDocError('');
+    setCreateOpen(true);
+  }
+
+  function openEditForm(doc: DisplayDocument) {
+    const raw = sourceDocs.find((item) => item.code === doc.code);
+    setEditName(doc.name);
+    setEditDiscipline(doc.discipline || 'Genel');
+    setEditRevision(
+      raw?.revision ??
+        (doc.revision === 'Revizyon teyit bekliyor' ? 'Rev.01' : doc.revision),
+    );
+    setEditDate(raw?.date ?? doc.rawDate ?? '');
+    setEditStatus(doc.status || 'Uygulamada');
+    setEditFileName(doc.fileName ?? '');
+    setEditRelatedTasks([...(doc.relatedTasks ?? [])]);
+    setEditNote(doc.note ?? '');
+    setDriveDocMessage('');
+    setDriveDocError('');
+    setDetailMode('edit');
+  }
+
+  function openRevisionForm(doc: DisplayDocument) {
+    const raw = sourceDocs.find((item) => item.code === doc.code);
+    const currentRev = raw?.revision ?? doc.revision;
+    setRevNextCode(suggestNextRevision(currentRev));
+    setRevDate(todayIsoDate());
+    setRevStatus(doc.status || 'Uygulamada');
+    setRevFileName(doc.fileName ?? '');
+    setRevDriveUrl('');
+    setRevSummary('');
+    setDriveDocMessage('');
+    setDriveDocError('');
+    setDetailMode('revision');
+  }
+
+  function toggleTaskCode(
+    list: string[],
+    setter: (next: string[]) => void,
+    code: string,
+  ) {
+    const upper = code.trim().toUpperCase();
+    if (list.includes(upper)) {
+      setter(list.filter((c) => c !== upper));
+    } else {
+      setter([...list, upper]);
+    }
+  }
+
+  async function handleCreateSubmit(event: SyntheticEvent) {
+    event.preventDefault();
+    if (!onCreateDocument || readOnly) return;
+    const cleanCode = createCode.trim().toUpperCase();
+    const cleanName = createName.trim();
+    if (!cleanCode || !cleanName) {
+      setDriveDocError('Belge kodu ve adı zorunludur.');
+      return;
+    }
+    if (
+      sourceDocs.some(
+        (item) => item.code.trim().toUpperCase() === cleanCode,
+      )
+    ) {
+      setDriveDocError(
+        `${cleanCode} belge kodu zaten kayıtlı. Mevcut belgeyi güncellemek için listeden seçip Düzenle veya Yeni Revizyon kullanın.`,
+      );
+      return;
+    }
+    setDocActionBusy(true);
+    setDriveDocError('');
+    setDriveDocMessage('');
+    try {
+      const newDoc: DocumentImport = {
+        code: cleanCode,
+        name: cleanName,
+        discipline: createDiscipline.trim() || 'Genel',
+        revision: createRevision.trim() || 'Rev.01',
+        date: createDate.trim() || null,
+        status: createStatus.trim() || 'Uygulamada',
+        relatedTasks: createRelatedTasks,
+        fileName: createFileName.trim(),
+        note: createNote.trim(),
+      };
+      await onCreateDocument(newDoc, createDriveUrl.trim() || undefined);
+      setCreateOpen(false);
+      setSelectedCode(cleanCode);
+      setDetailMode('view');
+      setDriveDocMessage(`${cleanCode} (${cleanName}) belge kütüğüne eklendi.`);
+    } catch (error) {
+      setDriveDocError(
+        error instanceof Error ? error.message : 'Belge kaydı eklenemedi.',
+      );
+    } finally {
+      setDocActionBusy(false);
+    }
+  }
+
+  async function handleEditSubmit(event: SyntheticEvent) {
+    event.preventDefault();
+    if (!activeDoc || !onUpdateDocument || readOnly) return;
+    if (!editName.trim()) {
+      setDriveDocError('Belge adı boş olamaz.');
+      return;
+    }
+    setDocActionBusy(true);
+    setDriveDocError('');
+    setDriveDocMessage('');
+    try {
+      await onUpdateDocument(activeDoc.code, {
+        name: editName.trim(),
+        discipline: editDiscipline.trim() || 'Genel',
+        revision: editRevision.trim() || 'Rev.01',
+        date: editDate.trim() || null,
+        status: editStatus.trim() || 'Uygulamada',
+        fileName: editFileName.trim(),
+        relatedTasks: editRelatedTasks,
+        note: editNote.trim(),
+      });
+      setDetailMode('view');
+      setDriveDocMessage(`${activeDoc.code} belge bilgileri güncellendi.`);
+    } catch (error) {
+      setDriveDocError(
+        error instanceof Error ? error.message : 'Belge güncellenemedi.',
+      );
+    } finally {
+      setDocActionBusy(false);
+    }
+  }
+
+  async function handleRevisionSubmit(event: SyntheticEvent) {
+    event.preventDefault();
+    if (!activeDoc || !onUpdateDocument || readOnly) return;
+    const raw = sourceDocs.find((item) => item.code === activeDoc.code);
+    const previousDriveUrl = driveLinks[activeDoc.code] ?? '';
+    const patch = buildRevisionBumpPatch({
+      current: {
+        revision: raw?.revision ?? activeDoc.revision,
+        date: raw?.date ?? activeDoc.rawDate ?? null,
+        status: activeDoc.status,
+        fileName: activeDoc.fileName ?? '',
+        note: activeDoc.note ?? '',
+      },
+      nextRevision: revNextCode,
+      nextDate: revDate.trim() || null,
+      nextStatus: revStatus,
+      nextFileName: revFileName,
+      revisionSummary: revSummary,
+      previousDriveUrl:
+        revDriveUrl.trim() && revDriveUrl.trim() !== previousDriveUrl
+          ? previousDriveUrl
+          : undefined,
+      actorLabel,
+    });
+    setDocActionBusy(true);
+    setDriveDocError('');
+    setDriveDocMessage('');
+    try {
+      await onUpdateDocument(
+        activeDoc.code,
+        patch,
+        revDriveUrl.trim() || undefined,
+      );
+      setDetailMode('view');
+      setDriveDocMessage(
+        `${activeDoc.code} → ${patch.revision} revizyonuna yükseltildi (önceki geçmiş korundu).`,
+      );
+    } catch (error) {
+      setDriveDocError(
+        error instanceof Error ? error.message : 'Yeni revizyon kaydedilemedi.',
+      );
+    } finally {
+      setDocActionBusy(false);
+    }
+  }
+
+  function handleExportJson() {
+    const json = serializeDocumentsCatalogJson(
+      sourceDocs,
+      driveLinks,
+      projectCode,
+    );
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `belge-kutugu-${projectCode.toLowerCase()}-${todayIsoDate()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function handleExportCsv() {
+    const csv = buildDocumentsRegisterCsv(sourceDocs, driveLinks);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `belge-kutugu-${projectCode.toLowerCase()}-${todayIsoDate()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleImportJsonFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || readOnly || !onImportDocumentsCatalog) return;
+    setDocActionBusy(true);
+    setDriveDocError('');
+    setDriveDocMessage('');
+    try {
+      const text = await file.text();
+      const parsed = parseDocumentsCatalogJson(text);
+      if (parsed.errors.length > 0) {
+        setDriveDocError(parsed.errors[0]);
+        return;
+      }
+      const res = await onImportDocumentsCatalog(
+        parsed.documents,
+        parsed.driveLinks,
+      );
+      setDriveDocMessage(
+        `Belge kütüğü içe aktarıldı: ${res.created} yeni belge eklendi, ${res.updated} mevcut belge güncellendi.${parsed.warnings.length > 0 ? ` (${parsed.warnings.length} uyarı)` : ''}`,
+      );
+    } catch (error) {
+      setDriveDocError(
+        error instanceof Error ? error.message : 'Belge JSON içe aktarılamadı.',
+      );
+    } finally {
+      setDocActionBusy(false);
     }
   }
 
@@ -1478,16 +1825,66 @@ export function DocumentsView({
         <SectionTitle
           eyebrow="Belgeler & revizyonlar"
           title={`Kaynak merkezi (${items.length})`}
-          detail="Herhangi bir belge veya revizyona tıklayarak teknik notlarını, ilgili iş planı kalemlerini ve bağlı saha teyitlerini inceleyin."
+          detail="Sözleşme, ruhsat, şartname, tutanak ve teknik revizyonları ekleyin, düzenleyin, sıfır-silme revizyon yükseltin ve görevlere bağlayın."
         />
         <div className="flex flex-wrap items-center gap-2">
+          {!readOnly && onCreateDocument ? (
+            <Button
+              type="button"
+              onClick={openCreateForm}
+              className="h-10 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a] sm:h-9"
+            >
+              <Plus className="h-4 w-4" /> Yeni Belge
+            </Button>
+          ) : null}
+          {items.length > 0 ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleExportCsv}
+                className="h-10 border-[#d6e1dc] bg-white text-xs font-bold text-[#2b4d44] hover:bg-[#f2f8f5] sm:h-9"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5" /> CSV
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleExportJson}
+                className="h-10 border-[#d6e1dc] bg-white text-xs font-bold text-[#2b4d44] hover:bg-[#f2f8f5] sm:h-9"
+              >
+                <Download className="h-3.5 w-3.5" /> JSON
+              </Button>
+            </>
+          ) : null}
+          {!readOnly && onImportDocumentsCatalog ? (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={docActionBusy}
+                onClick={() => jsonImportInputRef.current?.click()}
+                className="h-10 border-[#d6e1dc] bg-white text-xs font-bold text-[#2b4d44] hover:bg-[#f2f8f5] sm:h-9"
+              >
+                <Upload className="h-3.5 w-3.5" /> İçe Aktar
+              </Button>
+              <input
+                ref={jsonImportInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="sr-only"
+                onChange={(e) => void handleImportJsonFile(e)}
+              />
+            </>
+          ) : null}
           {onNavigate ? (
             <Button
               type="button"
+              variant="outline"
               onClick={() => onNavigate('drawings')}
-              className="h-10 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a] sm:h-9"
+              className="h-10 border-[#c8dfd3] bg-[#eef8f3] text-xs font-bold text-[#1f5c4a] hover:bg-[#dff1e8] sm:h-9"
             >
-              <Layers className="h-4 w-4" /> Zoomlu Pafta Ekranında Aç
+              <Layers className="h-4 w-4" /> Paftalar
             </Button>
           ) : null}
           {DRIVE_DOCUMENTS_ROOT_FOLDER_URL ? (
@@ -1497,7 +1894,7 @@ export function DocumentsView({
               rel="noopener noreferrer"
               className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#c8dfd3] bg-[#eef8f3] px-3 text-xs font-bold text-[#1f5c4a] transition hover:bg-[#dff1e8] sm:h-9"
             >
-              <FolderOpen className="h-4 w-4" /> Drive Klasörü
+              <FolderOpen className="h-4 w-4" /> Drive
             </a>
           ) : null}
           {!readOnly && driveReady && onArchiveRegisterToDrive ? (
@@ -1509,7 +1906,7 @@ export function DocumentsView({
               className="h-10 border-[#edd39f] bg-[#fffaf0] text-xs font-bold text-[#8b5b14] hover:bg-[#fff2d6] sm:h-9"
             >
               <CloudUpload className="h-4 w-4" />{' '}
-              {registerBusy ? 'Aktarılıyor…' : 'Belge Listesini Drive’a Aktar'}
+              {registerBusy ? 'Aktarılıyor…' : 'Drive’a Arşivle'}
             </Button>
           ) : null}
         </div>
@@ -1529,19 +1926,219 @@ export function DocumentsView({
         </p>
       ) : null}
 
-      {/* Search & Status Filters */}
-      {items.length > 0 ? (
-        <div className="flex flex-col gap-2.5 rounded-xl border border-[#dfe9e4] bg-white p-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative min-w-0 flex-1 sm:max-w-xs">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6b8079]" />
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder="Belge kodu, ad, disiplin veya revizyon ara…"
-              aria-label="Belgelerde ara"
-              className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-[#fafcfb] pl-8 pr-2.5 text-xs text-[#243a36] outline-none focus:border-[#4b8571] focus:bg-white"
+      {/* Create New Document Panel */}
+      {createOpen ? (
+        <form
+          onSubmit={(e) => void handleCreateSubmit(e)}
+          className="space-y-4 rounded-2xl border border-[#b9dbc9] bg-white p-5 shadow-[0_10px_28px_rgba(24,53,46,0.06)]"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[#ebf1ee] pb-3">
+            <div>
+              <p className="text-[10px] font-extrabold uppercase tracking-[0.12em] text-[#236b58]">
+                YENİ BELGE &amp; REVİZYON KAYDI
+              </p>
+              <h3 className="text-sm font-bold text-[#18352e]">
+                Belge Kütüğüne Yeni Kayıt Ekle
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCreateOpen(false)}
+              className="rounded-lg p-1 text-[#5d736c] hover:bg-[#eef6f2] hover:text-[#18352e]"
+              aria-label="Yeni belge formunu kapat"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-3">
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Belge Kodu *</span>
+              <input
+                type="text"
+                required
+                value={createCode}
+                onChange={(e) => setCreateCode(e.target.value)}
+                placeholder="Örn: BLG-001"
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] px-3 text-xs text-[#18352e]"
+              />
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941] md:col-span-2">
+              <span>Belge Adı *</span>
+              <input
+                type="text"
+                required
+                value={createName}
+                onChange={(e) => setCreateName(e.target.value)}
+                placeholder="Örn: Uygulama Projesi Mimari Mahal Listesi veya İşveren Onay Tutanağı"
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] px-3 text-xs text-[#18352e]"
+              />
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Disiplin / Kategori</span>
+              <select
+                value={createDiscipline}
+                onChange={(e) => setCreateDiscipline(e.target.value)}
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs text-[#18352e]"
+              >
+                {DOCUMENT_DISCIPLINES.map((disc) => (
+                  <option key={disc} value={disc}>
+                    {disc}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Revizyon</span>
+              <input
+                type="text"
+                value={createRevision}
+                onChange={(e) => setCreateRevision(e.target.value)}
+                placeholder="Rev.01"
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] px-3 text-xs text-[#18352e]"
+              />
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Durum</span>
+              <select
+                value={createStatus}
+                onChange={(e) => setCreateStatus(e.target.value)}
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs text-[#18352e]"
+              >
+                {DOCUMENT_STATUSES.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Belge Tarihi</span>
+              <input
+                type="date"
+                value={createDate}
+                onChange={(e) => setCreateDate(e.target.value)}
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] px-3 text-xs text-[#18352e]"
+              />
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Dosya Adı</span>
+              <input
+                type="text"
+                value={createFileName}
+                onChange={(e) => setCreateFileName(e.target.value)}
+                placeholder="Örn: 2026_mimari_rev01.pdf"
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] px-3 text-xs text-[#18352e]"
+              />
+            </label>
+            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+              <span>Google Drive Linki (İsteğe Bağlı)</span>
+              <input
+                type="url"
+                value={createDriveUrl}
+                onChange={(e) => setCreateDriveUrl(e.target.value)}
+                placeholder="https://drive.google.com/file/d/.../view"
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] px-3 text-xs text-[#18352e]"
+              />
+            </label>
+          </div>
+
+          {tasks.length > 0 ? (
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold text-[#2b4941]">
+                İlişkili İş Planı Kalemleri ({createRelatedTasks.length} seçili)
+              </p>
+              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[#e3ece7] bg-[#f9fcfa] p-2">
+                {tasks.map((task) => {
+                  const selected = createRelatedTasks.includes(
+                    task.code.trim().toUpperCase(),
+                  );
+                  return (
+                    <button
+                      key={task.code}
+                      type="button"
+                      onClick={() =>
+                        toggleTaskCode(
+                          createRelatedTasks,
+                          setCreateRelatedTasks,
+                          task.code,
+                        )
+                      }
+                      className={cn(
+                        'rounded-md border px-2 py-1 text-[10px] font-bold transition',
+                        selected
+                          ? 'border-[#236b58] bg-[#236b58] text-white'
+                          : 'border-[#d6e1dc] bg-white text-[#355249] hover:bg-[#eef6f2]',
+                      )}
+                    >
+                      {task.code} · {task.name.slice(0, 32)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <label className="block space-y-1 text-xs font-semibold text-[#2b4941]">
+            <span>Revizyon Notu &amp; Kapsam</span>
+            <textarea
+              rows={2}
+              value={createNote}
+              onChange={(e) => setCreateNote(e.target.value)}
+              placeholder="Belge kapsamı, onaylayan kurum veya dağıtım notu..."
+              className="w-full rounded-lg border border-[#d6e1dc] px-3 py-2 text-xs text-[#18352e]"
             />
+          </label>
+
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setCreateOpen(false)}
+            >
+              Vazgeç
+            </Button>
+            <Button
+              type="submit"
+              size="sm"
+              disabled={docActionBusy}
+              className="gap-1.5 bg-[#236b58] text-white hover:bg-[#1a5243]"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {docActionBusy ? 'Kaydediliyor…' : 'Belgeyi Kaydet'}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+
+      {/* Search, Discipline & Status Filters */}
+      {items.length > 0 ? (
+        <div className="flex flex-col gap-2.5 rounded-xl border border-[#dfe9e4] bg-white p-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="relative min-w-0 flex-1 sm:w-64">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#6b8079]" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(event) => setSearchQuery(event.target.value)}
+                placeholder="Belge kodu, ad, disiplin veya revizyon ara…"
+                aria-label="Belgelerde ara"
+                className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-[#fafcfb] pl-8 pr-2.5 text-xs text-[#243a36] outline-none focus:border-[#4b8571] focus:bg-white"
+              />
+            </div>
+            <select
+              aria-label="Belge disiplin filtresi"
+              value={disciplineFilter}
+              onChange={(e) => setDisciplineFilter(e.target.value)}
+              className="h-9 rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs font-semibold text-[#355249] outline-none focus:border-[#4b8571]"
+            >
+              {disciplines.map((disc) => (
+                <option key={disc} value={disc}>
+                  {disc === 'Tümü' ? 'Tüm Disiplinler' : disc}
+                </option>
+              ))}
+            </select>
           </div>
           <div className="no-scrollbar flex flex-nowrap gap-1 overflow-x-auto sm:flex-wrap sm:overflow-visible">
             {statuses.map((status) => (
@@ -1577,6 +2174,7 @@ export function DocumentsView({
             {filteredItems.map((item) => {
               const selected = activeDoc?.code === item.code;
               const linkedCount = item.relatedTasks?.length ?? 0;
+              const hasDriveLink = Boolean(driveLinks[item.code]?.trim());
               return (
                 <button
                   key={item.code}
@@ -1628,6 +2226,11 @@ export function DocumentsView({
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#516861]">
                     <span className="font-semibold">{item.revision}</span>
                     <div className="flex items-center gap-2">
+                      {hasDriveLink ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#fff5df] px-2 py-0.5 font-bold text-[#8b5b14]">
+                          Drive
+                        </span>
+                      ) : null}
                       {linkedCount > 0 ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-[#e8f4ee] px-2 py-0.5 font-bold text-[#256350]">
                           <Link2 className="h-2.5 w-2.5" /> {linkedCount} görev
@@ -1640,9 +2243,23 @@ export function DocumentsView({
               );
             })}
             {!filteredItems.length ? (
-              <p className="py-6 text-center text-xs text-[#647972]">
-                Filtreye uyan belge kaydı bulunamadı.
-              </p>
+              <div className="space-y-3 py-6 text-center">
+                <p className="text-xs text-[#647972]">
+                  {items.length === 0
+                    ? 'Henüz belge kaydı eklenmemiş.'
+                    : 'Filtreye uyan belge kaydı bulunamadı.'}
+                </p>
+                {items.length === 0 && !readOnly && onCreateDocument ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={openCreateForm}
+                    className="gap-1.5 bg-[#236b58] text-xs font-bold text-white"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> İlk Belgeyi Ekle
+                  </Button>
+                ) : null}
+              </div>
             ) : null}
           </CardContent>
         </Card>
@@ -1670,7 +2287,51 @@ export function DocumentsView({
                     {activeDoc.discipline ? ` · ${activeDoc.discipline}` : ''}
                   </CardDescription>
                 </div>
-                <div className="no-print flex shrink-0 items-center gap-1.5">
+                <div className="no-print flex shrink-0 flex-wrap items-center gap-1.5">
+                  {!readOnly && onUpdateDocument ? (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={detailMode === 'edit' ? 'default' : 'outline'}
+                        onClick={() =>
+                          detailMode === 'edit'
+                            ? setDetailMode('view')
+                            : openEditForm(activeDoc)
+                        }
+                        className={cn(
+                          'h-8 gap-1 text-xs font-bold',
+                          detailMode === 'edit'
+                            ? 'bg-[#236b58] text-white'
+                            : 'border-[#d6e1dc] bg-white text-[#2d584b]',
+                        )}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        Düzenle
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={
+                          detailMode === 'revision' ? 'default' : 'outline'
+                        }
+                        onClick={() =>
+                          detailMode === 'revision'
+                            ? setDetailMode('view')
+                            : openRevisionForm(activeDoc)
+                        }
+                        className={cn(
+                          'h-8 gap-1 text-xs font-bold',
+                          detailMode === 'revision'
+                            ? 'bg-[#9a6b2b] text-white'
+                            : 'border-[#edd39f] bg-[#fffaf0] text-[#8b5b14]',
+                        )}
+                      >
+                        <GitBranch className="h-3.5 w-3.5" />
+                        Yeni Revizyon
+                      </Button>
+                    </>
+                  ) : null}
                   <Button
                     type="button"
                     size="sm"
@@ -1707,6 +2368,282 @@ export function DocumentsView({
               </CardHeader>
 
               <CardContent className="space-y-4 p-5">
+                {/* Inline Edit Form */}
+                {detailMode === 'edit' ? (
+                  <form
+                    onSubmit={(e) => void handleEditSubmit(e)}
+                    className="space-y-3 rounded-xl border border-[#b9dbc9] bg-[#f7fbf9] p-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <p className="text-xs font-bold text-[#18352e]">
+                        {activeDoc.code} — Belge Bilgilerini Düzenle
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setDetailMode('view')}
+                        aria-label="Düzenlemeyi kapat"
+                        className="text-[#5d736c] hover:text-[#18352e]"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <div className="grid gap-2.5 sm:grid-cols-2">
+                      <label className="space-y-1 text-xs font-semibold text-[#2b4941] sm:col-span-2">
+                        <span>Belge Adı *</span>
+                        <input
+                          type="text"
+                          required
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                        <span>Disiplin</span>
+                        <select
+                          value={editDiscipline}
+                          onChange={(e) => setEditDiscipline(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                        >
+                          {Array.from(
+                            new Set([
+                              ...DOCUMENT_DISCIPLINES,
+                              editDiscipline || 'Genel',
+                            ]),
+                          ).map((disc) => (
+                            <option key={disc} value={disc}>
+                              {disc}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                        <span>Durum</span>
+                        <select
+                          value={editStatus}
+                          onChange={(e) => setEditStatus(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                        >
+                          {Array.from(
+                            new Set([
+                              ...DOCUMENT_STATUSES,
+                              editStatus || 'Uygulamada',
+                            ]),
+                          ).map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                        <span>Revizyon</span>
+                        <input
+                          type="text"
+                          value={editRevision}
+                          onChange={(e) => setEditRevision(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                        <span>Tarih</span>
+                        <input
+                          type="date"
+                          value={editDate}
+                          onChange={(e) => setEditDate(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#2b4941] sm:col-span-2">
+                        <span>Dosya Adı</span>
+                        <input
+                          type="text"
+                          value={editFileName}
+                          onChange={(e) => setEditFileName(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                        />
+                      </label>
+                    </div>
+                    {tasks.length > 0 ? (
+                      <div className="space-y-1">
+                        <p className="text-xs font-semibold text-[#2b4941]">
+                          İlişkili Görevler ({editRelatedTasks.length} seçili)
+                        </p>
+                        <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto rounded-lg border border-[#d6e1dc] bg-white p-2">
+                          {tasks.map((task) => {
+                            const selected = editRelatedTasks.includes(
+                              task.code.trim().toUpperCase(),
+                            );
+                            return (
+                              <button
+                                key={task.code}
+                                type="button"
+                                onClick={() =>
+                                  toggleTaskCode(
+                                    editRelatedTasks,
+                                    setEditRelatedTasks,
+                                    task.code,
+                                  )
+                                }
+                                className={cn(
+                                  'rounded-md border px-2 py-0.5 text-[10px] font-bold transition',
+                                  selected
+                                    ? 'border-[#236b58] bg-[#236b58] text-white'
+                                    : 'border-[#d6e1dc] bg-[#f8fbf9] text-[#355249]',
+                                )}
+                              >
+                                {task.code}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+                    <label className="block space-y-1 text-xs font-semibold text-[#2b4941]">
+                      <span>Revizyon Notu &amp; Geçmişi</span>
+                      <textarea
+                        rows={4}
+                        value={editNote}
+                        onChange={(e) => setEditNote(e.target.value)}
+                        className="w-full rounded-lg border border-[#d6e1dc] bg-white px-3 py-2 text-xs"
+                      />
+                    </label>
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setDetailMode('view')}
+                      >
+                        Vazgeç
+                      </Button>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={docActionBusy}
+                        className="gap-1.5 bg-[#236b58] text-white"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        {docActionBusy ? 'Kaydediliyor…' : 'Değişiklikleri Kaydet'}
+                      </Button>
+                    </div>
+                  </form>
+                ) : null}
+
+                {/* Zero-Deletion Revision Bump Panel */}
+                {detailMode === 'revision' ? (
+                  <form
+                    onSubmit={(e) => void handleRevisionSubmit(e)}
+                    className="space-y-3 rounded-xl border border-[#edd39f] bg-[#fffaf0] p-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-bold text-[#7a4b12]">
+                          {activeDoc.code} — Yeni Revizyon Yükselt (Sıfır Silme)
+                        </p>
+                        <p className="text-[11px] text-[#8d6833]">
+                          Mevcut revizyon ({activeDoc.revision}) ve önceki Drive
+                          bağlantısı otomatik olarak revizyon geçmişine işlenir.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDetailMode('view')}
+                        aria-label="Revizyon formunu kapat"
+                        className="text-[#8d6833] hover:text-[#5c390c]"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    </div>
+                    <div className="grid gap-2.5 sm:grid-cols-3">
+                      <label className="space-y-1 text-xs font-semibold text-[#5c390c]">
+                        <span>Yeni Revizyon *</span>
+                        <input
+                          type="text"
+                          required
+                          value={revNextCode}
+                          onChange={(e) => setRevNextCode(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#e7c98f] bg-white px-3 text-xs font-bold text-[#18352e]"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#5c390c]">
+                        <span>Revizyon Tarihi</span>
+                        <input
+                          type="date"
+                          value={revDate}
+                          onChange={(e) => setRevDate(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#e7c98f] bg-white px-3 text-xs text-[#18352e]"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#5c390c]">
+                        <span>Yeni Durum</span>
+                        <select
+                          value={revStatus}
+                          onChange={(e) => setRevStatus(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#e7c98f] bg-white px-3 text-xs text-[#18352e]"
+                        >
+                          {DOCUMENT_STATUSES.map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#5c390c] sm:col-span-3">
+                        <span>Revizyon Değişiklik Özeti *</span>
+                        <input
+                          type="text"
+                          required
+                          value={revSummary}
+                          onChange={(e) => setRevSummary(e.target.value)}
+                          placeholder="Örn: İşveren onayı sonrası 1. kat mekanik şaft ölçüsü güncellendi"
+                          className="h-9 w-full rounded-lg border border-[#e7c98f] bg-white px-3 text-xs text-[#18352e]"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#5c390c]">
+                        <span>Yeni Dosya Adı</span>
+                        <input
+                          type="text"
+                          value={revFileName}
+                          onChange={(e) => setRevFileName(e.target.value)}
+                          className="h-9 w-full rounded-lg border border-[#e7c98f] bg-white px-3 text-xs text-[#18352e]"
+                        />
+                      </label>
+                      <label className="space-y-1 text-xs font-semibold text-[#5c390c] sm:col-span-2">
+                        <span>Yeni Drive Linki (Değiştiyse)</span>
+                        <input
+                          type="url"
+                          value={revDriveUrl}
+                          onChange={(e) => setRevDriveUrl(e.target.value)}
+                          placeholder="Boş bırakılırsa mevcut Drive linki korunur"
+                          className="h-9 w-full rounded-lg border border-[#e7c98f] bg-white px-3 text-xs text-[#18352e]"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setDetailMode('view')}
+                      >
+                        Vazgeç
+                      </Button>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={docActionBusy}
+                        className="gap-1.5 bg-[#9a6b2b] text-white hover:bg-[#7d5520]"
+                      >
+                        <GitBranch className="h-3.5 w-3.5" />
+                        {docActionBusy
+                          ? 'Yükseltiliyor…'
+                          : `${revNextCode || 'Yeni Revizyon'} Yayınla`}
+                      </Button>
+                    </div>
+                  </form>
+                ) : null}
+
                 {/* Metadata Grid */}
                 <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                   <div className="rounded-xl border border-[#e8efec] bg-[#fbfcfb] p-3">
@@ -1738,7 +2675,7 @@ export function DocumentsView({
                 {/* Revision Note */}
                 <div className="rounded-xl border border-[#e0ebe5] bg-[#f7fbf9] p-3.5">
                   <p className="text-[10px] font-bold uppercase tracking-[0.1em] text-[#4b6b61]">
-                    Revizyon Notu & Kapsam
+                    Revizyon Notu &amp; Geçmişi
                   </p>
                   <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-5 text-[#2d443f]">
                     {activeDoc.note?.trim() ||
@@ -1755,10 +2692,10 @@ export function DocumentsView({
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
                           <p className="text-[10px] font-bold uppercase tracking-[0.1em] text-[#236b58]">
-                            PDF / Pafta Önizleme (Google Drive)
+                            PDF / Belge Önizleme (Google Drive)
                           </p>
                           <p className="text-[11px] text-[#556d65]">
-                            Paftayı Drive klasörüne yükleyip paylaşım linkini
+                            Belgeyi Drive klasörüne yükleyip paylaşım linkini
                             yapıştırın; PDF doğrudan ekranda açılır.
                           </p>
                         </div>
@@ -1808,7 +2745,7 @@ export function DocumentsView({
                           value={driveInput || savedUrl}
                           onChange={(e) => setDriveInput(e.target.value)}
                           placeholder="https://drive.google.com/file/d/.../view"
-                          aria-label="Google Drive PDF veya pafta bağlantısı"
+                          aria-label="Google Drive PDF veya belge bağlantısı"
                           className="h-9 min-w-0 flex-1 rounded-lg border border-[#d0ded7] bg-white px-2.5 text-xs text-[#243a36] outline-none focus:border-[#236b58]"
                         />
                         <div className="flex shrink-0 gap-1.5">
@@ -1926,7 +2863,7 @@ export function DocumentsView({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#556d65]">
-                      İlişkili Teyit & Kanban Kayıtları (
+                      İlişkili Teyit &amp; Kanban Kayıtları (
                       {matchedConfirmations.length})
                     </p>
                     {onNavigate ? (

@@ -1386,6 +1386,174 @@ export async function applyLiveAiTaskUpdates(
   return updated;
 }
 
+export type LiveDocumentPatch = Partial<
+  Pick<
+    DocumentImport,
+    | 'name'
+    | 'discipline'
+    | 'revision'
+    | 'date'
+    | 'status'
+    | 'relatedTasks'
+    | 'fileName'
+    | 'note'
+  >
+>;
+
+export async function upsertLiveDocument(
+  projectId: string,
+  document: DocumentImport,
+): Promise<DocumentImport> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Belge kaydı eklemek için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const cleanCode = document.code.trim().toUpperCase();
+  const cleanName = document.name.trim();
+  if (!cleanCode || !cleanName) {
+    throw new Error('Belge kodu ve adı zorunludur.');
+  }
+  const normalized: DocumentImport = {
+    code: cleanCode,
+    name: cleanName,
+    discipline: document.discipline.trim() || 'Genel',
+    revision: document.revision.trim() || 'Rev.01',
+    date: document.date?.trim() || null,
+    status: document.status.trim() || 'Uygulamada',
+    relatedTasks: Array.from(
+      new Set(
+        (document.relatedTasks ?? [])
+          .map((t) => t.trim().toUpperCase())
+          .filter(Boolean),
+      ),
+    ),
+    fileName: document.fileName.trim(),
+    note: document.note.trim(),
+  };
+  const { error } = await client()
+    .from('documents')
+    .upsert(
+      {
+        project_id: projectId,
+        code: normalized.code,
+        name: normalized.name,
+        discipline: normalized.discipline || null,
+        document_revision: normalized.revision || null,
+        document_date: normalized.date || null,
+        status: normalized.status || null,
+        related_tasks: normalized.relatedTasks,
+        file_name: normalized.fileName || null,
+        note: normalized.note || null,
+      },
+      { onConflict: 'project_id,code' },
+    );
+  if (error) throw error;
+  return normalized;
+}
+
+export async function updateLiveDocument(
+  projectId: string,
+  code: string,
+  patch: LiveDocumentPatch,
+): Promise<void> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Belge kaydını güncellemek için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const values: Row = {};
+  if (patch.name !== undefined) {
+    values.name = patch.name.trim();
+  }
+  if (patch.discipline !== undefined) {
+    values.discipline = patch.discipline.trim() || null;
+  }
+  if (patch.revision !== undefined) {
+    values.document_revision = patch.revision.trim() || null;
+  }
+  if (patch.date !== undefined) {
+    values.document_date = patch.date?.trim() || null;
+  }
+  if (patch.status !== undefined) {
+    values.status = patch.status.trim() || null;
+  }
+  if (patch.relatedTasks !== undefined) {
+    values.related_tasks = Array.from(
+      new Set(
+        patch.relatedTasks
+          .map((t) => t.trim().toUpperCase())
+          .filter(Boolean),
+      ),
+    );
+  }
+  if (patch.fileName !== undefined) {
+    values.file_name = patch.fileName.trim() || null;
+  }
+  if (patch.note !== undefined) {
+    values.note = patch.note.trim() || null;
+  }
+  if (Object.keys(values).length === 0) return;
+
+  const { error } = await client()
+    .from('documents')
+    .update(values)
+    .eq('project_id', projectId)
+    .eq('code', code);
+  if (error) throw error;
+}
+
+export async function bulkUpsertLiveDocuments(
+  projectId: string,
+  incoming: readonly DocumentImport[],
+): Promise<{ created: number; updated: number }> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Belge kütüğünü içe aktarmak için düzenleyici yetkisi gerekir.',
+    );
+  }
+  if (incoming.length === 0) return { created: 0, updated: 0 };
+  const database = client();
+  const { data: existingRows, error: fetchError } = await database
+    .from('documents')
+    .select('code')
+    .eq('project_id', projectId);
+  if (fetchError) throw fetchError;
+  const existingCodes = new Set(
+    ((existingRows ?? []) as Row[]).map((row) => text(row.code).toUpperCase()),
+  );
+
+  let created = 0;
+  let updated = 0;
+  const rows = incoming.map((item) => {
+    const cleanCode = item.code.trim().toUpperCase();
+    if (existingCodes.has(cleanCode)) {
+      updated += 1;
+    } else {
+      created += 1;
+      existingCodes.add(cleanCode);
+    }
+    return {
+      project_id: projectId,
+      code: cleanCode,
+      name: item.name.trim(),
+      discipline: item.discipline.trim() || null,
+      document_revision: item.revision.trim() || null,
+      document_date: item.date?.trim() || null,
+      status: item.status.trim() || null,
+      related_tasks: item.relatedTasks ?? [],
+      file_name: item.fileName.trim() || null,
+      note: item.note.trim() || null,
+    };
+  });
+
+  const { error } = await database
+    .from('documents')
+    .upsert(rows, { onConflict: 'project_id,code' });
+  if (error) throw error;
+  return { created, updated };
+}
+
 export async function updateLiveDocumentMeta(
   projectId: string,
   code: string,
@@ -1396,32 +1564,7 @@ export async function updateLiveDocumentMeta(
     note?: string;
   },
 ): Promise<void> {
-  if (!(await hasLiveEditorAccess())) {
-    throw new Error(
-      'Belge kaydını güncellemek için düzenleyici yetkisi gerekir.',
-    );
-  }
-  const values: Row = {};
-  if (patch.revision !== undefined) {
-    values.document_revision = patch.revision || null;
-  }
-  if (patch.date !== undefined) {
-    values.document_date = patch.date || null;
-  }
-  if (patch.status !== undefined) {
-    values.status = patch.status || null;
-  }
-  if (patch.note !== undefined) {
-    values.note = patch.note || null;
-  }
-  if (Object.keys(values).length === 0) return;
-
-  const { error } = await client()
-    .from('documents')
-    .update(values)
-    .eq('project_id', projectId)
-    .eq('code', code);
-  if (error) throw error;
+  await updateLiveDocument(projectId, code, patch);
 }
 
 export async function fetchLiveAudits(

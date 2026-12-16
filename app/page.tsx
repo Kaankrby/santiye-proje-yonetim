@@ -196,9 +196,14 @@ import {
   mergeRoomHandoverConflict,
 } from '@/lib/state-merge';
 import {
+  mergeDocumentLists,
+  type DocumentPatch,
+} from '@/lib/documents-ops';
+import {
   applyLiveAiTaskUpdates,
   bulkSeedLiveConfirmations,
   bulkSeedLiveRoomHandovers,
+  bulkUpsertLiveDocuments,
   bulkUpsertLiveRoomHandovers,
   createLiveDrawingSignedUrls,
   createLiveRoomHandover,
@@ -224,9 +229,11 @@ import {
   supabaseConfigured,
   updateLiveAllowedEditor,
   updateLiveConfirmation,
+  updateLiveDocument,
   updateLiveDocumentMeta,
   uploadLiveDrawingAsset,
   upsertLiveAllowedEditor,
+  upsertLiveDocument,
   upsertLiveProjectAppState,
   type LiveAllowedEditor,
   type LiveAuditLog,
@@ -1253,7 +1260,7 @@ export default function Home() {
     return demoConfirmationState;
   }, [activePackage, demoConfirmationState, isCurrentProjectLive]);
   const rawDocuments = useMemo(() => {
-    if (activePackage?.documents && activePackage.documents.length > 0) {
+    if (activePackage?.documents) {
       return activePackage.documents;
     }
     if (isCurrentProjectLive || supabaseConfigured) {
@@ -1528,6 +1535,211 @@ export default function Home() {
     if (tab === 'team' && liveIsAdmin && liveWorkspace) {
       void refreshAllowedEditorsList();
     }
+  }
+
+  async function handleCreateDocument(
+    doc: DocumentImport,
+    driveUrl?: string,
+  ) {
+    const cleanDoc: DocumentImport = {
+      ...doc,
+      code: doc.code.trim().toUpperCase(),
+      name: doc.name.trim(),
+      discipline: doc.discipline.trim() || 'Genel',
+      revision: doc.revision.trim() || 'Rev.01',
+      date: doc.date?.trim() || null,
+      status: doc.status.trim() || 'Uygulamada',
+      relatedTasks: Array.from(
+        new Set(
+          (doc.relatedTasks ?? [])
+            .map((t) => t.trim().toUpperCase())
+            .filter(Boolean),
+        ),
+      ),
+      fileName: doc.fileName.trim(),
+      note: doc.note.trim(),
+    };
+
+    if (isCurrentProjectLive && liveWorkspace) {
+      if (!liveCanEdit || liveStatus !== 'connected') {
+        throw new Error(
+          'Canlı projeye belge eklemek için düzenleyici girişi ve aktif bağlantı gerekir.',
+        );
+      }
+      setLiveStatus('saving');
+      try {
+        const saved = await upsertLiveDocument(
+          liveWorkspace.projectId,
+          cleanDoc,
+        );
+        setActivePackage((current) =>
+          current
+            ? {
+                ...current,
+                documents: [
+                  ...current.documents.filter((d) => d.code !== saved.code),
+                  saved,
+                ],
+              }
+            : current,
+        );
+        if (driveUrl?.trim()) {
+          await handleSaveDocDriveLinks({
+            ...docDriveLinksRef.current,
+            [saved.code]: driveUrl.trim(),
+          });
+        }
+        setLiveStatus('connected');
+        setNotice(`${saved.code} belgesi Supabase’e kaydedildi.`);
+      } catch (error) {
+        setLiveStatus('error');
+        throw error;
+      }
+      return;
+    }
+
+    if (activePackage) {
+      setActivePackage((current) =>
+        current
+          ? {
+              ...current,
+              documents: [
+                ...current.documents.filter((d) => d.code !== cleanDoc.code),
+                cleanDoc,
+              ],
+            }
+          : current,
+      );
+    } else {
+      setDemoDocumentsState((current) => [
+        ...current.filter((d) => d.code !== cleanDoc.code),
+        cleanDoc,
+      ]);
+    }
+    if (driveUrl?.trim()) {
+      await handleSaveDocDriveLinks({
+        ...docDriveLinksRef.current,
+        [cleanDoc.code]: driveUrl.trim(),
+      });
+    }
+    setNotice(`${cleanDoc.code} belgesi yerel çalışma alanına eklendi.`);
+  }
+
+  async function handleUpdateDocument(
+    code: string,
+    patch: DocumentPatch,
+    driveUrl?: string,
+  ) {
+    const applyPatch = (items: DocumentImport[]): DocumentImport[] =>
+      items.map((item) => (item.code === code ? { ...item, ...patch } : item));
+
+    if (isCurrentProjectLive && liveWorkspace) {
+      if (!liveCanEdit || liveStatus !== 'connected') {
+        throw new Error(
+          'Canlı belge kaydını güncellemek için düzenleyici girişi ve aktif bağlantı gerekir.',
+        );
+      }
+      setLiveStatus('saving');
+      try {
+        await updateLiveDocument(liveWorkspace.projectId, code, patch);
+        setActivePackage((current) =>
+          current ? { ...current, documents: applyPatch(current.documents) } : current,
+        );
+        if (driveUrl?.trim()) {
+          await handleSaveDocDriveLinks({
+            ...docDriveLinksRef.current,
+            [code]: driveUrl.trim(),
+          });
+        }
+        setLiveStatus('connected');
+        setNotice(`${code} belgesi Supabase’te güncellendi.`);
+      } catch (error) {
+        setLiveStatus('error');
+        throw error;
+      }
+      return;
+    }
+
+    if (activePackage) {
+      setActivePackage((current) =>
+        current ? { ...current, documents: applyPatch(current.documents) } : current,
+      );
+    } else {
+      setDemoDocumentsState(applyPatch);
+    }
+    if (driveUrl?.trim()) {
+      await handleSaveDocDriveLinks({
+        ...docDriveLinksRef.current,
+        [code]: driveUrl.trim(),
+      });
+    }
+    setNotice(`${code} belgesi yerel çalışma alanında güncellendi.`);
+  }
+
+  async function handleImportDocumentsCatalog(
+    incomingDocs: DocumentImport[],
+    importedDriveLinks: Record<string, string>,
+  ): Promise<{ created: number; updated: number }> {
+    if (incomingDocs.length === 0) return { created: 0, updated: 0 };
+
+    if (isCurrentProjectLive && liveWorkspace) {
+      if (!liveCanEdit || liveStatus !== 'connected') {
+        throw new Error(
+          'Belge kütüğünü içe aktarmak için düzenleyici girişi ve aktif bağlantı gerekir.',
+        );
+      }
+      setLiveStatus('saving');
+      try {
+        const res = await bulkUpsertLiveDocuments(
+          liveWorkspace.projectId,
+          incomingDocs,
+        );
+        setActivePackage((current) =>
+          current
+            ? {
+                ...current,
+                documents: mergeDocumentLists(current.documents, incomingDocs)
+                  .next,
+              }
+            : current,
+        );
+        if (Object.keys(importedDriveLinks).length > 0) {
+          await handleSaveDocDriveLinks({
+            ...docDriveLinksRef.current,
+            ...importedDriveLinks,
+          });
+        }
+        setLiveStatus('connected');
+        setNotice(
+          `Belge kütüğü Supabase’e aktarıldı: ${res.created} yeni, ${res.updated} güncel.`,
+        );
+        return res;
+      } catch (error) {
+        setLiveStatus('error');
+        throw error;
+      }
+    }
+
+    const baseList: readonly DocumentImport[] =
+      activePackage?.documents ?? demoDocumentsState;
+    const merged = mergeDocumentLists(baseList, incomingDocs);
+    if (activePackage) {
+      setActivePackage((current) =>
+        current ? { ...current, documents: merged.next } : current,
+      );
+    } else {
+      setDemoDocumentsState(merged.next);
+    }
+    if (Object.keys(importedDriveLinks).length > 0) {
+      await handleSaveDocDriveLinks({
+        ...docDriveLinksRef.current,
+        ...importedDriveLinks,
+      });
+    }
+    setNotice(
+      `Belge kütüğü içe aktarıldı: ${merged.created} yeni, ${merged.updated} güncel.`,
+    );
+    return { created: merged.created, updated: merged.updated };
   }
 
   useEffect(() => {
@@ -4723,6 +4935,8 @@ export default function Home() {
           {activeView === 'documents' ? (
             <DocumentsView
               items={activeDocuments}
+              rawDocuments={rawDocuments}
+              projectCode={activeProject.code}
               tasks={activeTasks}
               confirmations={activeConfirmations}
               readOnly={isCurrentProjectLive && !liveCanEdit}
@@ -4733,6 +4947,9 @@ export default function Home() {
               onArchiveRegisterToDrive={() =>
                 archiveDocumentsRegisterToDrive(activeDocuments)
               }
+              onCreateDocument={handleCreateDocument}
+              onUpdateDocument={handleUpdateDocument}
+              onImportDocumentsCatalog={handleImportDocumentsCatalog}
             />
           ) : null}
           {activeView === 'coordination' ? (

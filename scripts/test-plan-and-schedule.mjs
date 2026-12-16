@@ -9,6 +9,10 @@ import {
   resolvePublicAssetUrl,
 } from '../lib/app-config.ts';
 import {
+  buildAssigneeOptions,
+  findMatchingAssigneeValue,
+} from '../lib/assignees.ts';
+import {
   applyWhiteLabelToHtml,
   applyWhiteLabelToManifestJson,
   resolveWhiteLabelMetadata,
@@ -4209,6 +4213,62 @@ assert.equal(isSafeCoverImageUrl('data:image/jpeg;base64,abc123'), true);
 assert.equal(isSafeCoverImageUrl('javascript:alert(1)'), false);
 assert.equal(isSafeCoverImageUrl(''), false);
 
+// Assignee roster builder (team members + role assignments + subcontractors)
+const builtAssignees = buildAssigneeOptions({
+  editors: [
+    {
+      email: 'pm@example.com',
+      label: 'Ayşe Yılmaz',
+      roleTitle: 'Proje Müdürü',
+    },
+    {
+      email: 'saha@example.com',
+      label: 'Mekanik Koordinatör',
+      roleTitle: 'Mekanik Koordinatör',
+    },
+  ],
+  roleAssignments: [
+    { email: 'pm@example.com', role: 'project_manager', label: 'Ayşe Yılmaz' },
+    { email: 'elektrik@example.com', role: 'site_coordinator', label: 'Mehmet Demir' },
+  ],
+  subcontractors: [
+    {
+      id: 'sub-1',
+      companyName: 'Örnek Mekanik Ltd.',
+      discipline: 'Mekanik & HVAC',
+      contactName: 'Ali Kaya',
+      phone: '',
+      email: 'ali@example.com',
+      scopeSummary: 'HVAC',
+      status: 'Aktif',
+    },
+  ],
+  includeDemoFallback: false,
+});
+assert.equal(builtAssignees.length, 4);
+assert.equal(builtAssignees[0].value, 'Ayşe Yılmaz');
+assert.equal(builtAssignees[0].label, 'Ayşe Yılmaz · Proje Müdürü');
+assert.equal(builtAssignees[0].group, 'team');
+assert.equal(builtAssignees[1].label, 'Mekanik Koordinatör (saha@example.com)');
+assert.equal(builtAssignees[2].value, 'Mehmet Demir');
+assert.equal(builtAssignees[3].group, 'subcontractor');
+assert.equal(builtAssignees[3].value, 'Ali Kaya (Örnek Mekanik Ltd.)');
+
+assert.equal(findMatchingAssigneeValue('ayşe yılmaz', builtAssignees), 'Ayşe Yılmaz');
+assert.equal(findMatchingAssigneeValue('pm@example.com', builtAssignees), 'Ayşe Yılmaz');
+assert.equal(findMatchingAssigneeValue('İnce İşler Şefi', builtAssignees), null);
+
+const demoAssignees = buildAssigneeOptions({
+  editors: [],
+  includeDemoFallback: true,
+});
+assert.equal(demoAssignees.length, 4);
+const liveEmptyAssignees = buildAssigneeOptions({
+  editors: [],
+  includeDemoFallback: false,
+});
+assert.equal(liveEmptyAssignees.length, 0);
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA & artistic Hero Banner tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner & Assignee Picker tests passed.',
 );

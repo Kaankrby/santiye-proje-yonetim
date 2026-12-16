@@ -1,7 +1,9 @@
 'use client';
 
 import { useState, type SyntheticEvent } from 'react';
+import { AssigneeSelect } from '@/components/assignee-select';
 import { Button } from '@/components/ui/button';
+import type { AssigneeOption } from '@/lib/assignees';
 import {
   ISSUE_DISCIPLINES,
   ISSUE_FLOORS,
@@ -25,6 +27,7 @@ import type { RoomHandover } from '@/lib/room-handover';
 export function ConfirmationForm({
   existing,
   rooms = [],
+  assigneeOptions = [],
   projectName,
   isLive,
   canSave,
@@ -35,6 +38,7 @@ export function ConfirmationForm({
 }: {
   existing: ConfirmationImport[];
   rooms?: RoomHandover[];
+  assigneeOptions?: readonly AssigneeOption[];
   projectName: string;
   isLive: boolean;
   canSave: boolean;
@@ -284,15 +288,20 @@ export function ConfirmationForm({
         </div>
 
         <div className="grid gap-3 sm:grid-cols-3">
-          <label className="block text-xs font-semibold text-[#49665c]">
+          <label
+            htmlFor="confirmation-form-owner"
+            className="block text-xs font-semibold text-[#49665c]"
+          >
             Sorumlu
-            <input
-              type="text"
+            <AssigneeSelect
+              id="confirmation-form-owner"
               disabled={busy}
               value={owner}
-              onChange={(event) => setOwner(event.target.value)}
-              placeholder="Taşeron / sorumlu ekip"
-              className="mt-1 h-10 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571] sm:h-9"
+              onChange={setOwner}
+              options={assigneeOptions}
+              placeholder="Mevcut kişilerden seçin…"
+              customPlaceholder="Kişi veya ekip adı yazın…"
+              className="h-10 sm:h-9"
             />
           </label>
           <label className="block text-xs font-semibold text-[#49665c]">

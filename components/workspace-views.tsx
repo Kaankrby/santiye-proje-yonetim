@@ -97,6 +97,7 @@ import type {
   ReportImport,
   TaskImport,
 } from '@/lib/plan-import';
+import type { AssigneeOption } from '@/lib/assignees';
 import type { RoomHandover } from '@/lib/room-handover';
 import type { ScheduleResult } from '@/lib/schedule';
 import type { LiveConfirmationPatch } from '@/lib/supabase-live';
@@ -2921,6 +2922,7 @@ export function CoordinationView({
   confirmations,
   catalogIssues,
   rooms,
+  assigneeOptions,
   projectName,
   projectCode,
   actorLabel,
@@ -2938,6 +2940,7 @@ export function CoordinationView({
   confirmations: ConfirmationImport[];
   catalogIssues?: readonly ConfirmationImport[];
   rooms?: RoomHandover[];
+  assigneeOptions?: readonly AssigneeOption[];
   projectName: string;
   projectCode: string;
   actorLabel: string;
@@ -2972,6 +2975,7 @@ export function CoordinationView({
       confirmations={confirmations}
       catalogIssues={catalogIssues}
       rooms={rooms}
+      assigneeOptions={assigneeOptions}
       projectName={projectName}
       projectCode={projectCode}
       actorLabel={actorLabel}

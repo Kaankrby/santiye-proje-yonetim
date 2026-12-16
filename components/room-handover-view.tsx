@@ -42,11 +42,13 @@ import {
   CardHeader,
   CardTitle,
 } from '@/components/ui/card';
+import { AssigneeSelect } from '@/components/assignee-select';
 import {
   ProgressBar,
   SectionTitle,
   StatusPill,
 } from '@/components/workspace-primitives';
+import type { AssigneeOption } from '@/lib/assignees';
 import {
   DRIVE_ROOMS_ROOT_FOLDER_URL,
   buildRoomDriveFloorFolder,
@@ -138,6 +140,7 @@ export function RoomHandoverView({
   rooms,
   catalogRooms = [],
   confirmations = [],
+  assigneeOptions = [],
   projectName,
   actorLabel,
   actorEmail = '',
@@ -158,6 +161,7 @@ export function RoomHandoverView({
   rooms: RoomHandover[];
   catalogRooms?: RoomHandover[];
   confirmations?: ConfirmationImport[];
+  assigneeOptions?: readonly AssigneeOption[];
   projectName: string;
   actorLabel: string;
   actorEmail?: string;
@@ -2937,15 +2941,20 @@ export function RoomHandoverView({
                         className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38]"
                       />
                     </label>
-                    <label className="block text-[11px] font-semibold text-[#49665c]">
-                      Sorumlu ekip
-                      <input
-                        type="text"
+                    <label
+                      htmlFor="room-punch-owner"
+                      className="block text-[11px] font-semibold text-[#49665c]"
+                    >
+                      Sorumlu kişi / ekip
+                      <AssigneeSelect
+                        id="room-punch-owner"
                         disabled={punchSubmitBusy}
                         value={punchOwner}
-                        onChange={(event) => setPunchOwner(event.target.value)}
-                        placeholder="Yalıtım ekibi"
-                        className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38]"
+                        onChange={setPunchOwner}
+                        options={assigneeOptions}
+                        placeholder="Mevcut kişilerden seçin…"
+                        customPlaceholder="Kişi veya ekip adı…"
+                        className="h-8"
                       />
                     </label>
                     <label className="block text-[11px] font-semibold text-[#49665c]">

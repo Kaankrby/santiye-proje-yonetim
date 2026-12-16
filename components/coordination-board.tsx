@@ -38,10 +38,12 @@ import {
   X,
 } from 'lucide-react';
 
+import { AssigneeSelect } from '@/components/assignee-select';
 import { ConfirmationForm } from '@/components/confirmation-form';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { SectionTitle, StatusPill } from '@/components/workspace-primitives';
+import type { AssigneeOption } from '@/lib/assignees';
 import { DRIVE_KANBAN_ROOT_FOLDER_URL } from '@/lib/drive-folders';
 import {
   isDriveBridgeConfigured,
@@ -161,6 +163,7 @@ export function CoordinationBoard({
   confirmations,
   catalogIssues = [],
   rooms = [],
+  assigneeOptions = [],
   projectName,
   projectCode,
   actorLabel,
@@ -178,6 +181,7 @@ export function CoordinationBoard({
   confirmations: ConfirmationImport[];
   catalogIssues?: readonly ConfirmationImport[];
   rooms?: RoomHandover[];
+  assigneeOptions?: readonly AssigneeOption[];
   projectName: string;
   projectCode: string;
   actorLabel: string;
@@ -701,6 +705,7 @@ export function CoordinationBoard({
           key={`${projectCode}-${formDiscipline}`}
           existing={confirmations}
           rooms={rooms}
+          assigneeOptions={assigneeOptions}
           projectName={projectName}
           isLive={isLive}
           canSave={canSave}
@@ -1388,6 +1393,7 @@ export function CoordinationBoard({
         key={selectedEntry?.item.code ?? 'closed'}
         entry={selectedEntry}
         rooms={rooms}
+        assigneeOptions={assigneeOptions}
         readOnly={readOnly}
         actorLabel={actorLabel}
         canPrev={selectedIndexInFiltered > 0}
@@ -1616,6 +1622,7 @@ function KanbanIssueCard({
 function IssueDetailDrawer({
   entry,
   rooms = [],
+  assigneeOptions = [],
   readOnly,
   actorLabel,
   canPrev,
@@ -1628,6 +1635,7 @@ function IssueDetailDrawer({
 }: {
   entry: EnrichedIssue | null;
   rooms?: RoomHandover[];
+  assigneeOptions?: readonly AssigneeOption[];
   readOnly: boolean;
   actorLabel: string;
   canPrev: boolean;
@@ -2202,14 +2210,19 @@ function IssueDetailDrawer({
                       Sorumlu, Termin & Sınıflandırma
                     </p>
                     <div className="grid grid-cols-2 gap-2.5">
-                      <label className="block text-[11px] font-semibold text-[#4c655d]">
+                      <label
+                        htmlFor="kanban-drawer-owner"
+                        className="block text-[11px] font-semibold text-[#4c655d]"
+                      >
                         Sorumlu
-                        <input
-                          type="text"
+                        <AssigneeSelect
+                          id="kanban-drawer-owner"
                           disabled={busy}
                           value={editOwner}
-                          onChange={(event) => setEditOwner(event.target.value)}
-                          className="mt-1 h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
+                          onChange={setEditOwner}
+                          options={assigneeOptions}
+                          placeholder="Mevcut kişilerden seçin…"
+                          customPlaceholder="Kişi veya ekip adı yazın…"
                         />
                       </label>
                       <label className="block text-[11px] font-semibold text-[#4c655d]">

@@ -69,6 +69,7 @@ import {
   loadDocDriveLinks,
   saveDocDriveLinks,
 } from '@/components/workspace-views';
+import { buildAssigneeOptions } from '@/lib/assignees';
 import {
   buildDailyDigest,
   loadLocalWebhookConfig,
@@ -913,13 +914,17 @@ export default function Home() {
               .catch(() => undefined);
             void fetchLiveTeamEditors()
               .then((team) => {
+                setAllowedEditors(team);
                 const baseRoleConfig = normalizeRoleLockConfig(
                   mergedWorkspace.appState.role_access_config,
                   loadRoleLockConfig(),
                 );
-                saveRoleLockConfig(
-                  mergeEditorRolesIntoRoleLockConfig(baseRoleConfig, team),
+                const mergedRole = mergeEditorRolesIntoRoleLockConfig(
+                  baseRoleConfig,
+                  team,
                 );
+                setRoleLockConfig(mergedRole);
+                saveRoleLockConfig(mergedRole);
               })
               .catch(() => undefined);
           }
@@ -1342,6 +1347,21 @@ export default function Home() {
       procurementPackages,
       activeTasks,
       allowedEditors,
+    ],
+  );
+  const assigneeOptions = useMemo(
+    () =>
+      buildAssigneeOptions({
+        editors: allowedEditors,
+        subcontractors: projectProfile.subcontractors,
+        roleAssignments: roleLockConfig.assignments,
+        includeDemoFallback: !isCurrentProjectLive,
+      }),
+    [
+      allowedEditors,
+      projectProfile.subcontractors,
+      roleLockConfig.assignments,
+      isCurrentProjectLive,
     ],
   );
 
@@ -4772,6 +4792,7 @@ export default function Home() {
                   : demoRoomHandovers
               }
               confirmations={activeConfirmations}
+              assigneeOptions={assigneeOptions}
               initialRoomCode={deepLinkRoomCode}
               projectName={activeProject.name}
               actorLabel={currentActorName}
@@ -4946,6 +4967,7 @@ export default function Home() {
                   : initialDemoConfirmations
               }
               rooms={activeRooms}
+              assigneeOptions={assigneeOptions}
               projectName={activeProject.name}
               projectCode={activeProject.code}
               actorLabel={currentActorName}

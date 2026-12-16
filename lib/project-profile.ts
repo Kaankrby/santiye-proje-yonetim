@@ -41,15 +41,23 @@ export type ProjectSubcontractor = {
   contractNote?: string;
 };
 
+export const COVER_FOCAL_POINTS = ['top', 'center', 'bottom'] as const;
+
+export type CoverFocalPoint = (typeof COVER_FOCAL_POINTS)[number];
+
 export type ProjectProfile = {
   projectCode: string;
   projectName: string;
+  heroEyebrow: string;
+  heroTitle: string;
+  heroSubtitle: string;
   summary: string;
   location: string;
   siteAddress: string;
   mapsUrl: string;
   coverImageUrl: string;
   coverCaption: string;
+  coverFocalPoint: CoverFocalPoint;
   clientCompany: string;
   clientRepresentative: string;
   mainContractor: string;
@@ -69,6 +77,37 @@ export type ProjectProfile = {
   subcontractors: ProjectSubcontractor[];
   updatedAt: string;
 };
+
+export const DEFAULT_HERO_EYEBROW = 'Proje kontrol merkezi';
+export const DEFAULT_HERO_SUBTITLE =
+  'Plan, güncel tahmin, tedarik/ihale, saha raporu, belge revizyonu, mahal QA/QC ve Kanban koordinasyonu aynı proje alanında.';
+
+export function resolveHeroCopy(
+  profile: Pick<ProjectProfile, 'heroEyebrow' | 'heroTitle' | 'heroSubtitle'>,
+  fallback: { projectName: string; hasActivePackage: boolean },
+): { eyebrow: string; title: string; subtitle: string; isCustom: boolean } {
+  const customEyebrow = profile.heroEyebrow.trim();
+  const customTitle = profile.heroTitle.trim();
+  const customSubtitle = profile.heroSubtitle.trim();
+  return {
+    eyebrow: customEyebrow || DEFAULT_HERO_EYEBROW,
+    title:
+      customTitle ||
+      (fallback.hasActivePackage
+        ? `${fallback.projectName} iş planı hazır.`
+        : 'Şantiye iş planını tek ekrandan yönet.'),
+    subtitle: customSubtitle || DEFAULT_HERO_SUBTITLE,
+    isCustom: Boolean(customEyebrow || customTitle || customSubtitle),
+  };
+}
+
+export function isSafeCoverImageUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  return /^(?:data:image\/(?:png|jpeg|jpg|webp|gif|avif|svg\+xml);base64,|https?:\/\/|\/|\.\/)/i.test(
+    trimmed,
+  );
+}
 
 export const PROJECT_PROFILE_SCHEMA_VERSION = 1;
 
@@ -98,12 +137,16 @@ export function createEmptyProjectProfile(
   return {
     projectCode: overrides?.projectCode?.trim() || DEFAULT_PROJECT_CODE,
     projectName: overrides?.projectName?.trim() || DEFAULT_PROJECT_NAME,
+    heroEyebrow: '',
+    heroTitle: '',
+    heroSubtitle: '',
     summary: '',
     location: overrides?.location?.trim() || DEFAULT_PROJECT_LOCATION,
     siteAddress: '',
     mapsUrl: '',
     coverImageUrl: '',
     coverCaption: '',
+    coverFocalPoint: 'center',
     clientCompany: '',
     clientRepresentative: '',
     mainContractor: '',
@@ -128,6 +171,9 @@ export function createEmptyProjectProfile(
 export const DEMO_PROJECT_PROFILE: ProjectProfile = {
   projectCode: DEFAULT_PROJECT_CODE,
   projectName: DEFAULT_PROJECT_NAME,
+  heroEyebrow: '',
+  heroTitle: '',
+  heroSubtitle: '',
   summary:
     'Üretim, soğuk muhafaza, teknik hacimler ve idari ofis katlarından oluşan ticari tesis yenileme ve fit-out şantiyesi.',
   location: DEFAULT_PROJECT_LOCATION,
@@ -135,6 +181,7 @@ export const DEMO_PROJECT_PROFILE: ProjectProfile = {
   mapsUrl: '',
   coverImageUrl: '',
   coverCaption: 'Örnek Ticari Tesis — Saha Künyesi',
+  coverFocalPoint: 'center',
   clientCompany: 'Örnek Yatırım ve Gıda A.Ş.',
   clientRepresentative: 'İşveren Yatırım Direktörü',
   mainContractor: 'Örnek Mühendislik & İnşaat Ltd.',
@@ -278,7 +325,7 @@ export function normalizeProjectProfile(
 
   type StringProfileKey = Exclude<
     keyof ProjectProfile,
-    'totalAreaSqm' | 'subcontractors'
+    'totalAreaSqm' | 'subcontractors' | 'coverFocalPoint'
   >;
   const textOrFallback = (key: StringProfileKey): string => {
     if (key in obj && typeof obj[key] === 'string') {
@@ -287,15 +334,26 @@ export function normalizeProjectProfile(
     return fallback[key];
   };
 
+  const rawFocal = cleanText(obj.coverFocalPoint);
+  const coverFocalPoint: CoverFocalPoint = COVER_FOCAL_POINTS.includes(
+    rawFocal as CoverFocalPoint,
+  )
+    ? (rawFocal as CoverFocalPoint)
+    : fallback.coverFocalPoint;
+
   return {
     projectCode: textOrFallback('projectCode') || fallback.projectCode,
     projectName: textOrFallback('projectName') || fallback.projectName,
+    heroEyebrow: textOrFallback('heroEyebrow'),
+    heroTitle: textOrFallback('heroTitle'),
+    heroSubtitle: textOrFallback('heroSubtitle'),
     summary: textOrFallback('summary'),
     location: textOrFallback('location') || fallback.location,
     siteAddress: textOrFallback('siteAddress'),
     mapsUrl: textOrFallback('mapsUrl'),
     coverImageUrl: textOrFallback('coverImageUrl'),
     coverCaption: textOrFallback('coverCaption'),
+    coverFocalPoint,
     clientCompany: textOrFallback('clientCompany'),
     clientRepresentative: textOrFallback('clientRepresentative'),
     mainContractor: textOrFallback('mainContractor'),
@@ -319,7 +377,10 @@ export function normalizeProjectProfile(
 
 export function isProjectProfilePopulated(profile: ProjectProfile): boolean {
   return Boolean(
-    profile.summary ||
+    profile.heroEyebrow ||
+      profile.heroTitle ||
+      profile.heroSubtitle ||
+      profile.summary ||
       profile.siteAddress ||
       profile.coverImageUrl ||
       profile.clientCompany ||

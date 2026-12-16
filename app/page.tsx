@@ -28,7 +28,6 @@ import {
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
   RefreshCw,
   RotateCcw,
   Settings2,
@@ -51,6 +50,7 @@ import {
   type AdminTab,
 } from '@/components/project-admin-view';
 import { ProjectDrawingsView } from '@/components/project-drawings-view';
+import { ProjectHeroBanner } from '@/components/project-hero-banner';
 import { ReportImportWizard } from '@/components/report-import-wizard';
 import { RoomHandoverView } from '@/components/room-handover-view';
 import {
@@ -4568,42 +4568,21 @@ export default function Home() {
               </div>
             </div>
           ) : null}
-          <div className="page-heading">
-            <div className="min-w-0 max-w-full">
-              <p className="eyebrow">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#d29d47]" /> Proje
-                kontrol merkezi
-              </p>
-              <h1>
-                {activePackage
-                  ? `${activeProject.name} iş planı hazır.`
-                  : 'Şantiye iş planını tek ekrandan yönet.'}
-              </h1>
-              <p className="page-lead">
-                Plan, güncel tahmin, tedarik/ihale, saha raporu, belge
-                revizyonu, mahal QA/QC ve Kanban koordinasyonu aynı proje
-                alanında.
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant="outline"
-                className="h-10 border-[#d2ddda] bg-white text-[#355b50] sm:h-9"
-                onClick={() => navigate('plan')}
-              >
-                <ClipboardList className="h-4 w-4" /> Ana iş planı
-              </Button>
-              <Button
-                className="h-10 bg-[#236b58] text-white shadow-[0_8px_20px_rgba(35,107,88,.18)] hover:bg-[#1d594a] sm:h-9"
-                onClick={() => {
-                  navigate('reports');
-                  setReportWizardOpen(true);
-                }}
-              >
-                <Plus className="h-4 w-4" /> Yeni kayıt
-              </Button>
-            </div>
-          </div>
+          <ProjectHeroBanner
+            profile={projectProfile}
+            projectName={activeProject.name}
+            projectCode={activeProject.code}
+            projectLocation={activeProject.location}
+            hasActivePackage={Boolean(activePackage)}
+            isOverview={activeView === 'overview'}
+            canEdit={!isCurrentProjectLive || liveCanEdit}
+            onOpenPlan={() => navigate('plan')}
+            onOpenNewRecord={() => {
+              navigate('reports');
+              setReportWizardOpen(true);
+            }}
+            onSaveProfile={handleSaveProjectProfile}
+          />
           {notice ? (
             <output className="notice-bar">
               <CircleDashed className="h-4 w-4 shrink-0 text-[#b17b2d]" />

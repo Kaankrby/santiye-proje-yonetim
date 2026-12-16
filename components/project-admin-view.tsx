@@ -39,6 +39,7 @@ import {
   X,
 } from 'lucide-react';
 
+import { compressProjectCoverImage } from '@/components/project-hero-banner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -68,10 +69,14 @@ import {
 } from '@/lib/editor-access';
 import { formatAuditDate, formatDate, TEMPLATE_URL } from '@/lib/format';
 import {
+  COVER_FOCAL_POINTS,
+  DEFAULT_HERO_EYEBROW,
+  DEFAULT_HERO_SUBTITLE,
   SUBCONTRACTOR_DISCIPLINES,
   SUBCONTRACTOR_STATUSES,
   parseProjectProfileJson,
   serializeProjectProfileJson,
+  type CoverFocalPoint,
   type ProjectProfile,
   type ProjectSubcontractor,
   type SubcontractorDiscipline,
@@ -183,41 +188,6 @@ function getRoleBadgeClass(roleKey: string): string {
     default:
       return 'border-[#d4dfda] bg-[#f4f7f6] text-[#38524b]';
   }
-}
-
-async function compressCoverImageFile(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Görsel okunamadı.'));
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-      if (!dataUrl) {
-        reject(new Error('Görsel verisi boş.'));
-        return;
-      }
-      const img = new Image();
-      img.onerror = () => reject(new Error('Geçersiz görsel dosyası.'));
-      img.onload = () => {
-        const maxWidth = 1280;
-        const maxHeight = 720;
-        const scale = Math.min(1, maxWidth / img.width, maxHeight / img.height);
-        const width = Math.max(1, Math.round(img.width * scale));
-        const height = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(dataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.82));
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
-  });
 }
 
 function makeSubcontractorId(): string {
@@ -387,7 +357,7 @@ export function ProjectAdminView({
     setCoverBusy(true);
     setIdentityFeedback(null);
     try {
-      const compressed = await compressCoverImageFile(file);
+      const compressed = await compressProjectCoverImage(file);
       if (editingIdentity) {
         setDraftProfile((cur) => ({ ...cur, coverImageUrl: compressed }));
       } else if (canEdit) {
@@ -1144,9 +1114,15 @@ export function ProjectAdminView({
                   <>
                     <div
                       aria-hidden="true"
-                      className="absolute inset-0 bg-cover bg-center"
+                      className="absolute inset-0 bg-cover"
                       style={{
                         backgroundImage: `url(${JSON.stringify(profile.coverImageUrl)})`,
+                        backgroundPosition:
+                          profile.coverFocalPoint === 'top'
+                            ? 'center 18%'
+                            : profile.coverFocalPoint === 'bottom'
+                              ? 'center 82%'
+                              : 'center center',
                       }}
                     />
                     <div className="absolute inset-0 bg-gradient-to-t from-[#102922]/85 via-[#102922]/30 to-transparent" />
@@ -1670,6 +1646,83 @@ export function ProjectAdminView({
                     />
                   </label>
                 </div>
+
+                <div className="mt-4 rounded-xl border border-[#dfe9e4] bg-[#f8fbf9] p-3.5">
+                  <p className="mb-2.5 text-[10px] font-extrabold uppercase tracking-[0.1em] text-[#8d6833]">
+                    Ana Sayfa Vitrin Başlığı &amp; Görsel Kadrajı (İsteğe Bağlı)
+                  </p>
+                  <div className="grid gap-3 md:grid-cols-3">
+                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                      <span>Üst Etiket</span>
+                      <input
+                        type="text"
+                        placeholder={DEFAULT_HERO_EYEBROW}
+                        value={draftProfile.heroEyebrow}
+                        onChange={(e) =>
+                          setDraftProfile((cur) => ({
+                            ...cur,
+                            heroEyebrow: e.target.value,
+                          }))
+                        }
+                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs text-[#18352e]"
+                      />
+                    </label>
+                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                      <span>Ana Başlık</span>
+                      <input
+                        type="text"
+                        placeholder={`${draftProfile.projectName || profile.projectName} iş planı hazır.`}
+                        value={draftProfile.heroTitle}
+                        onChange={(e) =>
+                          setDraftProfile((cur) => ({
+                            ...cur,
+                            heroTitle: e.target.value,
+                          }))
+                        }
+                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs text-[#18352e]"
+                      />
+                    </label>
+                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                      <span>Kapak Görseli Kadrajı</span>
+                      <select
+                        value={draftProfile.coverFocalPoint}
+                        onChange={(e) =>
+                          setDraftProfile((cur) => ({
+                            ...cur,
+                            coverFocalPoint: e.target.value as CoverFocalPoint,
+                          }))
+                        }
+                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs text-[#18352e]"
+                      >
+                        {COVER_FOCAL_POINTS.map((point) => (
+                          <option key={point} value={point}>
+                            {point === 'top'
+                              ? 'Üst Kadraj'
+                              : point === 'bottom'
+                                ? 'Alt Kadraj'
+                                : 'Orta Kadraj'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <label className="mt-3 block space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>Alt Açıklama</span>
+                    <textarea
+                      rows={2}
+                      placeholder={DEFAULT_HERO_SUBTITLE}
+                      value={draftProfile.heroSubtitle}
+                      onChange={(e) =>
+                        setDraftProfile((cur) => ({
+                          ...cur,
+                          heroSubtitle: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-lg border border-[#d6e1dc] bg-white px-3 py-2 text-xs text-[#18352e]"
+                    />
+                  </label>
+                </div>
+
                 <label className="mt-3 block space-y-1 text-xs font-semibold text-[#2b4941]">
                   <span>Şantiye Koordinasyon Kuralları &amp; Genel Notlar</span>
                   <textarea

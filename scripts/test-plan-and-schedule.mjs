@@ -99,10 +99,12 @@ import {
   DEMO_PROJECT_PROFILE,
   PROJECT_PROFILE_SCHEMA_VERSION,
   createEmptyProjectProfile,
+  isSafeCoverImageUrl,
   loadLocalProjectProfile,
   mergeProjectProfile,
   normalizeProjectProfile,
   parseProjectProfileJson,
+  resolveHeroCopy,
   serializeProjectProfileJson,
 } from '../lib/project-profile.ts';
 import { buildQrMatrix, buildQrSvgDataUri } from '../lib/qr-svg.ts';
@@ -4162,6 +4164,51 @@ assert.ok(
 );
 assert.equal(transformedManifest.start_url, './');
 
+// Hero banner customization & cover image URL safety
+const defaultHero = resolveHeroCopy(createEmptyProjectProfile(), {
+  projectName: 'Örnek Tesis',
+  hasActivePackage: true,
+});
+assert.equal(defaultHero.eyebrow, 'Proje kontrol merkezi');
+assert.equal(defaultHero.title, 'Örnek Tesis iş planı hazır.');
+assert.equal(defaultHero.isCustom, false);
+
+const customHero = resolveHeroCopy(
+  {
+    heroEyebrow: 'SAHA YÖNETİM PORTALI',
+    heroTitle: 'Yeni Üretim Kampüsü — Saha Takip Merkezi',
+    heroSubtitle: 'Canlı iş programı, mahal teslimleri ve belge revizyonları tek ekranda.',
+  },
+  { projectName: 'Örnek Tesis', hasActivePackage: true },
+);
+assert.equal(customHero.eyebrow, 'SAHA YÖNETİM PORTALI');
+assert.equal(customHero.title, 'Yeni Üretim Kampüsü — Saha Takip Merkezi');
+assert.equal(customHero.isCustom, true);
+
+const normalizedHeroProfile = normalizeProjectProfile(
+  {
+    projectName: 'Örnek Tesis',
+    heroEyebrow: 'VİTRİN',
+    heroTitle: 'Özel Başlık',
+    coverFocalPoint: 'top',
+  },
+  createEmptyProjectProfile(),
+);
+assert.equal(normalizedHeroProfile.heroEyebrow, 'VİTRİN');
+assert.equal(normalizedHeroProfile.heroTitle, 'Özel Başlık');
+assert.equal(normalizedHeroProfile.coverFocalPoint, 'top');
+
+const invalidFocalProfile = normalizeProjectProfile(
+  { coverFocalPoint: 'diagonal' },
+  createEmptyProjectProfile(),
+);
+assert.equal(invalidFocalProfile.coverFocalPoint, 'center');
+
+assert.equal(isSafeCoverImageUrl('https://example.com/building.jpg'), true);
+assert.equal(isSafeCoverImageUrl('data:image/jpeg;base64,abc123'), true);
+assert.equal(isSafeCoverImageUrl('javascript:alert(1)'), false);
+assert.equal(isSafeCoverImageUrl(''), false);
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2 & white-label HTML/PWA tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA & artistic Hero Banner tests passed.',
 );

@@ -27,9 +27,10 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 
 - **Ana İş Planı & Gantt:** Sabit plan vs. güncel tahmin karşılaştırması, bağımlılık çizgileri, faz bazlı filtreleme ve Excel/CSV/JSON içe aktarma.
 - **Mahal QA/QC & Dijital İkiz:** Kat ve mahal bazlı disiplin kontrolleri, arayüzden düzenlenebilir teknik mahal özellikleri (`specs`), **Mahal Kataloğu JSON** dışa/içe aktarma, QR kod ile sahadan hızlı erişim, fotoğraf ekleme ve teslim yüzdesi hesaplama.
-- **Saha Kanban & Tedarik/İhale Takibi:** Acil/kritik eksik listeleri, sorumlu ve son tarih takibi, keşif/metraj (BOQ) ilerleme analizi.
+- **Saha Kanban, Sorumlu Atama & Tedarik/İhale:** Acil/kritik eksik listeleri, mevcut proje ekibi (`allowed_editors`) ve alt yüklenicilerden tek tıkla sorumlu atama, mahal eksikleriyle çift yönlü senkronizasyon ve keşif/metraj (BOQ) ilerleme analizi.
 - **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı, **Pafta Paketi JSON** dışa/içe aktarma ve zumlu inceleme.
-- **Proje Künyesi & Yönetim Merkezi:** İşveren/müellif/ruhsat künyesi, alt yüklenici (taşeron) rehberi, yetkili ekip & görevli/4-disiplin atama, webhook bildirimleri, Google Drive köprüsü ve tüm portal ayarları tek ekranda.
+- **Belgeler & Revizyonlar Yönetimi:** Yeni belge ekleme, satır içi düzenleme, eski dosya/Drive bağlantısını not geçmişinde koruyan sıfır-silmeli revizyon artırma, disiplin/durum filtreleme ve JSON/CSV dışa/içe aktarma.
+- **Proje Künyesi, Artistik Ana Sayfa Vitrini & Yönetim Merkezi:** Özelleştirilebilir ana sayfa başlığı ve kapak görseli vitrini (Üst/Orta/Alt kadraj + tam ekran önizleme), işveren/müellif/ruhsat künyesi, alt yüklenici rehberi, yetkili ekip & 4-disiplin kilidi, webhook bildirimleri, Google Drive köprüsü ve white-label HTML/PWA başlıkları tek ekranda.
 - **Günlük Saha Raporu, Puantaj & Yönetici Özeti:** WhatsApp özet metni, 4 sekmeli `.xlsx` yönetici raporu ve Markdown arşiv dışa aktarımı.
 - **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
 - **Çevrimdışı Kuyruk & PWA:** Şantiye interneti kesildiğinde fotoğrafları ve değişiklikleri yerel kuyrukta tutup bağlantı gelince eşitleme.
@@ -66,7 +67,7 @@ npm run dev
 ## 2. Supabase Kurulumu (Canlı Veritabanı & Google OAuth)
 
 1. [Supabase](https://supabase.com) üzerinde ücretsiz yeni bir proje oluşturun.
-2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını güncelliyorsanız mahal teknik özellikleri (`specs`) kolonu için [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql) migrasyonunu çalıştırın.
+2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını yükseltiyorsanız [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql) ve [`supabase/migrations/20261216_add_project_profile_state.sql`](supabase/migrations/20261216_add_project_profile_state.sql) migrasyonlarını çalıştırın.
 3. İlk yönetici hesabınızı SQL Editor üzerinden ekleyin:
 
 ```sql

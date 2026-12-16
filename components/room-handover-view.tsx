@@ -1,25 +1,30 @@
 'use client';
 
-import { useState, type ChangeEvent, type SyntheticEvent } from 'react';
+import { useRef, useState, type ChangeEvent, type SyntheticEvent } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
   Building2,
   Camera,
+  Check,
   CheckCircle2,
   ClipboardCheck,
   CloudUpload,
   Database,
+  Download,
   ExternalLink,
   FolderOpen,
   Image as ImageIcon,
   Lock,
+  Pencil,
   Plus,
   Printer,
   QrCode,
   Search,
   ShieldAlert,
   ShieldCheck,
+  Upload,
+  X,
 } from 'lucide-react';
 
 import {
@@ -82,6 +87,8 @@ import {
   inferFloorKey,
   inferProfileFromRegime,
   nextRoomCode,
+  parseRoomCatalogManifest,
+  serializeRoomCatalogManifest,
   type CheckStatus,
   type FieldPhotoAttachment,
   type HandoverDecision,
@@ -94,6 +101,7 @@ import {
   type RoomProfile,
   type RoomSpecs,
 } from '@/lib/room-handover';
+import { mergeRoomHandoverConflict } from '@/lib/state-merge';
 import { cn } from '@/lib/utils';
 
 function todayIsoDate(): string {
@@ -117,6 +125,15 @@ const FLOOR_PRESETS = [
   '3. Kat / Çatı (03 FFL · +11,085 m)',
 ] as const;
 
+type PendingCatalogImport = {
+  fileName: string;
+  rooms: RoomHandover[];
+  newCount: number;
+  updatedCount: number;
+  errors: string[];
+  warnings: string[];
+};
+
 export function RoomHandoverView({
   rooms,
   catalogRooms = [],
@@ -131,6 +148,7 @@ export function RoomHandoverView({
   roomTableReady,
   onCreateRoom,
   onSeedCatalogRooms,
+  onImportRoomCatalog,
   onUpdateRoom,
   onOpenKanbanIssue,
   onCreateKanbanFromPunch,
@@ -152,6 +170,9 @@ export function RoomHandoverView({
   onSeedCatalogRooms?: (
     rooms: RoomHandover[],
   ) => Promise<{ inserted: number; skipped: number }>;
+  onImportRoomCatalog?: (
+    rooms: RoomHandover[],
+  ) => Promise<{ created: number; updated: number }>;
   onUpdateRoom: (room: RoomHandover) => void;
   onOpenKanbanIssue?: (code: string) => void;
   onCreateKanbanFromPunch?: (
@@ -191,6 +212,24 @@ export function RoomHandoverView({
   const [driveSyncNotice, setDriveSyncNotice] = useState('');
   const [photoUploadError, setPhotoUploadError] = useState('');
 
+  // Room Catalog JSON Export / Import state
+  const catalogFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingCatalogImport, setPendingCatalogImport] =
+    useState<PendingCatalogImport | null>(null);
+  const [catalogImportBusy, setCatalogImportBusy] = useState(false);
+  const [catalogImportError, setCatalogImportError] = useState('');
+  const [catalogNotice, setCatalogNotice] = useState('');
+
+  // Inline technical specifications editor state
+  const [editingSpecsRoomCode, setEditingSpecsRoomCode] = useState<
+    string | null
+  >(null);
+  const [specsDraft, setSpecsDraft] = useState<RoomSpecs | null>(null);
+  const [specsSavedNotice, setSpecsSavedNotice] = useState<{
+    code: string;
+    text: string;
+  } | null>(null);
+
   // New room form state
   const [roomCode, setRoomCode] = useState('');
   const [roomName, setRoomName] = useState('');
@@ -214,6 +253,8 @@ export function RoomHandoverView({
   const [punchError, setPunchError] = useState('');
 
   const readOnly = isLive && (!canEdit || !roomTableReady);
+  const canImportCatalog = canEdit && roomTableReady;
+  const canEditSpecs = canEdit && (!isLive || roomTableReady);
   const unsyncedOpenPunches = findUnsyncedOpenRoomPunches(rooms, confirmations);
   const effectiveCanFastTrack =
     !readOnly &&
@@ -295,6 +336,12 @@ export function RoomHandoverView({
   const activePhotoStats = activeRoom
     ? collectRoomPhotoStats(activeRoom)
     : null;
+  const isEditingSpecs = Boolean(
+    canEditSpecs &&
+    activeRoom &&
+    specsDraft &&
+    editingSpecsRoomCode === activeRoom.code,
+  );
   const visiblePhases =
     phaseFilter === 'all'
       ? ROOM_PHASES
@@ -324,6 +371,173 @@ export function RoomHandoverView({
     } finally {
       setSeedBusy(false);
     }
+  }
+
+  function handleExportRoomCatalog() {
+    if (rooms.length === 0) return;
+    const jsonContent = serializeRoomCatalogManifest(rooms);
+    const blob = new Blob([jsonContent], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = `mahal-katalogu-${todayIsoDate()}.json`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    URL.revokeObjectURL(url);
+    setCatalogImportError('');
+    setCatalogNotice(
+      `${rooms.length} mahal teknik özellikleriyle (specs) birlikte JSON olarak dışa aktarıldı.`,
+    );
+  }
+
+  async function handleCatalogFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !canImportCatalog) return;
+    setCatalogImportError('');
+    setCatalogNotice('');
+    try {
+      const rawText = await file.text();
+      const parsed = parseRoomCatalogManifest(rawText);
+      let newCount = 0;
+      let updatedCount = 0;
+      for (const room of parsed.rooms) {
+        if (existingCodes.has(room.code.trim().toUpperCase())) {
+          updatedCount += 1;
+        } else {
+          newCount += 1;
+        }
+      }
+      setPendingCatalogImport({
+        fileName: file.name,
+        rooms: parsed.rooms,
+        newCount,
+        updatedCount,
+        errors: parsed.errors,
+        warnings: parsed.warnings,
+      });
+    } catch (cause) {
+      setPendingCatalogImport(null);
+      setCatalogImportError(
+        cause instanceof Error ? cause.message : 'JSON kataloğu okunamadı.',
+      );
+    }
+  }
+
+  async function handleConfirmCatalogImport() {
+    if (
+      !pendingCatalogImport ||
+      pendingCatalogImport.rooms.length === 0 ||
+      !canImportCatalog ||
+      catalogImportBusy
+    ) {
+      return;
+    }
+    setCatalogImportBusy(true);
+    setCatalogImportError('');
+    setCatalogNotice('');
+    try {
+      let created = 0;
+      let updated = 0;
+      if (onImportRoomCatalog) {
+        const result = await onImportRoomCatalog(pendingCatalogImport.rooms);
+        created = result.created;
+        updated = result.updated;
+      } else {
+        const existingByCode = new Map(
+          rooms.map((room) => [room.code.trim().toUpperCase(), room]),
+        );
+        for (const incoming of pendingCatalogImport.rooms) {
+          const existing = existingByCode.get(
+            incoming.code.trim().toUpperCase(),
+          );
+          if (existing) {
+            onUpdateRoom(
+              mergeRoomHandoverConflict(existing, {
+                ...incoming,
+                code: existing.code,
+                recordNo: existing.recordNo?.trim() || incoming.recordNo,
+              }),
+            );
+            updated += 1;
+          } else {
+            await onCreateRoom(incoming);
+            created += 1;
+          }
+        }
+      }
+      if (!selectedCode && pendingCatalogImport.rooms[0]) {
+        setSelectedCode(pendingCatalogImport.rooms[0].code);
+      }
+      setPendingCatalogImport(null);
+      setCatalogNotice(
+        `Katalog içe aktarıldı: ${created} yeni mahal eklendi, ${updated} mevcut mahal güncellendi. Mevcut kontrol listeleri, onaylar ve eksikler korundu.`,
+      );
+    } catch (cause) {
+      setCatalogImportError(
+        cause instanceof Error
+          ? cause.message
+          : 'Mahal kataloğu içe aktarılamadı.',
+      );
+    } finally {
+      setCatalogImportBusy(false);
+    }
+  }
+
+  function handleToggleEditSpecs() {
+    if (!activeRoom || !activeSpecs || !canEditSpecs) return;
+    if (editingSpecsRoomCode === activeRoom.code) {
+      setEditingSpecsRoomCode(null);
+      setSpecsDraft(null);
+      return;
+    }
+    setSpecsDraft({ ...activeSpecs });
+    setEditingSpecsRoomCode(activeRoom.code);
+    setSpecsSavedNotice(null);
+  }
+
+  function handleApplyProfileDefaultsToDraft() {
+    if (!activeRoom || !specsDraft) return;
+    setSpecsDraft(defaultRoomSpecs(specsDraft.profile, activeRoom.floor));
+  }
+
+  function handleSaveSpecsSubmit(event: SyntheticEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!activeRoom || !activeSpecs || !specsDraft || !canEditSpecs) return;
+    const fallback = defaultRoomSpecs(specsDraft.profile, activeRoom.floor);
+    const nextSpecs: RoomSpecs = {
+      profile: specsDraft.profile,
+      floorKey: specsDraft.floorKey || inferFloorKey(activeRoom.floor),
+      floorFinish: specsDraft.floorFinish.trim() || fallback.floorFinish,
+      wallFinish: specsDraft.wallFinish.trim() || fallback.wallFinish,
+      ceilingFinish: specsDraft.ceilingFinish.trim() || fallback.ceilingFinish,
+      climateTarget: specsDraft.climateTarget.trim() || fallback.climateTarget,
+      humidityTarget:
+        specsDraft.humidityTarget.trim() || fallback.humidityTarget,
+      beamClearHeight:
+        specsDraft.beamClearHeight.trim() || fallback.beamClearHeight,
+      mepSummary: specsDraft.mepSummary.trim() || fallback.mepSummary,
+      fireClass: specsDraft.fireClass.trim() || fallback.fireClass,
+    };
+    const nextRegime =
+      nextSpecs.profile !== activeSpecs.profile
+        ? ROOM_PROFILE_META[nextSpecs.profile].regime
+        : activeRoom.regime;
+    onUpdateRoom({
+      ...activeRoom,
+      regime: nextRegime,
+      specs: nextSpecs,
+      updatedAt: new Date().toISOString(),
+    });
+    setEditingSpecsRoomCode(null);
+    setSpecsDraft(null);
+    setSpecsSavedNotice({
+      code: activeRoom.code,
+      text: `${activeRoom.code} teknik özellikleri güncellendi.`,
+    });
   }
 
   async function handleCreateRoomSubmit(
@@ -1011,6 +1225,32 @@ export function RoomHandoverView({
           detail="Hold-Point kilitli faz geçişleri, punch list takibi ve sahada PDF yazdırılabilir teslim tutanağı."
         />
         <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            disabled={rooms.length === 0}
+            onClick={handleExportRoomCatalog}
+            className="border-[#d2ddda] bg-white text-[#2f564b]"
+          >
+            <Download className="h-4 w-4" /> Katalog JSON Dışa Aktar
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={!canImportCatalog || catalogImportBusy}
+            onClick={() => catalogFileInputRef.current?.click()}
+            className="border-[#d2ddda] bg-white text-[#2f564b]"
+          >
+            <Upload className="h-4 w-4" /> Katalog JSON İçe Aktar
+          </Button>
+          <input
+            ref={catalogFileInputRef}
+            type="file"
+            accept=".json,application/json"
+            aria-label="Mahal kataloğu JSON dosyası seç"
+            className="sr-only"
+            onChange={(event) => void handleCatalogFileChange(event)}
+          />
           {activeRoom ? (
             <>
               <Button
@@ -1061,13 +1301,151 @@ export function RoomHandoverView({
         </div>
       </div>
 
+      {catalogNotice ? (
+        <output className="no-print flex items-center justify-between gap-3 rounded-xl border border-[#b9decb] bg-[#ebf8f1] px-4 py-2.5 text-xs font-semibold text-[#1f5c4a]">
+          <span>{catalogNotice}</span>
+          <button
+            type="button"
+            onClick={() => setCatalogNotice('')}
+            aria-label="Bildirimi kapat"
+            className="shrink-0 rounded-md p-1 text-[#2f6653] hover:bg-[#d8efe3]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </output>
+      ) : null}
+
+      {catalogImportError ? (
+        <p
+          role="alert"
+          className="no-print flex items-center justify-between gap-3 rounded-xl border border-[#e8b4aa] bg-[#fff0ed] px-4 py-2.5 text-xs font-semibold text-[#9f3124]"
+        >
+          <span>{catalogImportError}</span>
+          <button
+            type="button"
+            onClick={() => setCatalogImportError('')}
+            aria-label="Hata mesajını kapat"
+            className="shrink-0 rounded-md p-1 text-[#9f3124] hover:bg-[#fde2dc]"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </p>
+      ) : null}
+
+      {pendingCatalogImport ? (
+        <section
+          aria-label="Mahal kataloğu içe aktarma önizlemesi"
+          className="no-print space-y-3 rounded-xl border border-[#b9decb] bg-[#f2faf6] p-4 shadow-[0_6px_24px_rgba(36,61,54,.05)]"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="flex items-center gap-2 text-xs font-bold text-[#1f5c4a]">
+                <Upload className="h-4 w-4 shrink-0" />
+                Katalog İçe Aktarma Önizlemesi ·{' '}
+                <span className="truncate font-mono text-[11px]">
+                  {pendingCatalogImport.fileName}
+                </span>
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="rounded-full border border-[#b9decb] bg-white px-2.5 py-0.5 font-bold text-[#1f5c4a]">
+                  +{pendingCatalogImport.newCount} yeni mahal
+                </span>
+                <span className="rounded-full border border-[#d6e4dd] bg-white px-2.5 py-0.5 font-bold text-[#3a6457]">
+                  {pendingCatalogImport.updatedCount} güncellenecek mahal
+                </span>
+                <span className="text-[#4a6a60]">
+                  (Toplam {pendingCatalogImport.rooms.length} geçerli kayıt)
+                </span>
+              </div>
+              <p className="text-[11px] text-[#3f6257]">
+                Mevcut mahallerin 5 fazlı kontrol listeleri, faz devir onayları,
+                fotoğrafları ve Punch List kayıtları korunur; yalnızca mahal
+                bilgileri ve teknik özellikleri (specs) kayıpsız birleştirilir.
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={catalogImportBusy}
+                onClick={() => setPendingCatalogImport(null)}
+                className="border-[#cadad3] bg-white text-[#415f55]"
+              >
+                İptal
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={
+                  catalogImportBusy ||
+                  pendingCatalogImport.rooms.length === 0 ||
+                  !canImportCatalog
+                }
+                onClick={() => void handleConfirmCatalogImport()}
+                className="bg-[#236b58] text-white hover:bg-[#1d594a]"
+              >
+                <Check className="h-3.5 w-3.5" />{' '}
+                {catalogImportBusy
+                  ? 'Aktarılıyor…'
+                  : `${pendingCatalogImport.rooms.length} Mahali İçe Aktar`}
+              </Button>
+            </div>
+          </div>
+
+          {pendingCatalogImport.warnings.length > 0 ? (
+            <div className="rounded-lg border border-[#efd19d] bg-[#fff8e8] px-3 py-2 text-[11px] text-[#8d5d16]">
+              <p className="font-bold">
+                Uyarılar ({pendingCatalogImport.warnings.length}):
+              </p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {pendingCatalogImport.warnings.slice(0, 3).map((warning) => (
+                  <li key={warning}>{warning}</li>
+                ))}
+                {pendingCatalogImport.warnings.length > 3 ? (
+                  <li>
+                    …ve {pendingCatalogImport.warnings.length - 3} ek uyarı
+                    daha.
+                  </li>
+                ) : null}
+              </ul>
+            </div>
+          ) : null}
+
+          {pendingCatalogImport.errors.length > 0 ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-[#e8b4aa] bg-[#fff0ed] px-3 py-2 text-[11px] text-[#9f3124]"
+            >
+              <p className="font-bold">
+                Geçersiz / Atlanan Satırlar (
+                {pendingCatalogImport.errors.length}
+                ):
+              </p>
+              <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                {pendingCatalogImport.errors.slice(0, 5).map((err) => (
+                  <li key={err}>{err}</li>
+                ))}
+                {pendingCatalogImport.errors.length > 5 ? (
+                  <li>
+                    …ve {pendingCatalogImport.errors.length - 5} ek hata daha.
+                  </li>
+                ) : null}
+              </ul>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
       {isLive && !canEdit ? (
         <output className="no-print flex items-center gap-2.5 rounded-xl border border-[#efd19d] bg-[#fff5df] px-4 py-3 text-xs text-[#9a681e]">
           <Lock className="h-4 w-4 shrink-0" />
           <span>
-            Canlı mahal tutanaklarını işaretlemek ve Supabase’e kaydetmek için
-            düzenleyici Google hesabıyla giriş yapın. Aşağıda örnek proje mahal
-            listesi önizlemesi ({rooms.length} mahal) gösterilir.
+            Canlı mahal tutanaklarını görüntülemek, işaretlemek ve Supabase’e
+            kaydetmek için düzenleyici Google hesabıyla giriş yapın.
+            {rooms.length > 0
+              ? ` Mevcut görünümde ${rooms.length} mahal listeleniyor.`
+              : ''}
           </span>
         </output>
       ) : null}
@@ -1087,6 +1465,7 @@ export function RoomHandoverView({
       canEdit &&
       roomTableReady &&
       onSeedCatalogRooms &&
+      catalogRooms.length > 0 &&
       missingCatalogRooms.length > 0 ? (
         <section
           aria-label="Örnek mahal paketini canlıya aktar"
@@ -1461,7 +1840,9 @@ export function RoomHandoverView({
           ) : (
             <p className="py-6 text-center text-xs text-[#647972]">
               {rooms.length === 0
-                ? 'Canlı tabloda henüz mahal kaydı bulunmuyor. Yukarıdaki düğmeyle örnek mahal paketini aktarabilir veya yeni mahal kartı oluşturabilirsiniz.'
+                ? catalogRooms.length > 0
+                  ? 'Canlı tabloda henüz mahal kaydı bulunmuyor. Yukarıdaki düğmeyle örnek mahal paketini aktarabilir, Katalog JSON İçe Aktar ile yükleyebilir veya yeni mahal kartı oluşturabilirsiniz.'
+                  : 'Henüz mahal kaydı bulunmuyor. Katalog JSON İçe Aktar ile toplu mahal yükleyebilir veya Yeni mahal düğmesiyle yeni mahal kartı oluşturabilirsiniz.'
                 : 'Seçili kat, profil veya arama filtresine uyan mahal bulunamadı.'}
             </p>
           )}
@@ -1591,47 +1972,264 @@ export function RoomHandoverView({
               </div>
 
               {/* Teknik Mahal Künyesi (Kaplamalar, MEP & Yangın) */}
-              <div className="grid gap-2.5 rounded-xl border border-[#e0ebe5] bg-[#f7fbf9] p-3.5 sm:grid-cols-2 lg:grid-cols-3">
-                <div>
-                  <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
-                    Zemin Kaplaması
-                  </span>
-                  <p className="mt-0.5 text-xs font-medium text-[#223834]">
-                    {activeSpecs.floorFinish}
-                  </p>
+              <div className="space-y-3 rounded-xl border border-[#e0ebe5] bg-[#f7fbf9] p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#557067]">
+                      Teknik Mahal Özellikleri (Künye)
+                    </span>
+                    {specsSavedNotice &&
+                    specsSavedNotice.code === activeRoom.code ? (
+                      <output className="no-print rounded-full border border-[#b9decb] bg-[#ebf8f1] px-2 py-0.5 text-[10px] font-semibold text-[#1f5c4a]">
+                        {specsSavedNotice.text}
+                      </output>
+                    ) : null}
+                  </div>
+                  {canEditSpecs ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={handleToggleEditSpecs}
+                      className="no-print h-7 border-[#cfe0d7] bg-white px-2.5 text-[11px] font-semibold text-[#2b5d4e] hover:bg-[#eef7f2]"
+                    >
+                      {isEditingSpecs ? (
+                        <>
+                          <X className="h-3.5 w-3.5" /> Düzenlemeyi Kapat
+                        </>
+                      ) : (
+                        <>
+                          <Pencil className="h-3 w-3" /> Teknik Özellikleri
+                          Düzenle
+                        </>
+                      )}
+                    </Button>
+                  ) : null}
                 </div>
-                <div>
-                  <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
-                    Duvar Kaplaması
-                  </span>
-                  <p className="mt-0.5 text-xs font-medium text-[#223834]">
-                    {activeSpecs.wallFinish}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
-                    Tavan Kaplaması
-                  </span>
-                  <p className="mt-0.5 text-xs font-medium text-[#223834]">
-                    {activeSpecs.ceilingFinish}
-                  </p>
-                </div>
-                <div className="sm:col-span-2">
-                  <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
-                    MEP, FCU, DKP & Ekipman Koordinasyonu
-                  </span>
-                  <p className="mt-0.5 text-xs font-medium text-[#223834]">
-                    {activeSpecs.mepSummary}
-                  </p>
-                </div>
-                <div>
-                  <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
-                    Yangın Sınıfı & Kompartıman
-                  </span>
-                  <p className="mt-0.5 text-xs font-medium text-[#223834]">
-                    {activeSpecs.fireClass}
-                  </p>
-                </div>
+
+                {isEditingSpecs && specsDraft ? (
+                  <form
+                    onSubmit={handleSaveSpecsSubmit}
+                    className="no-print space-y-3 border-t border-[#dce8e1] pt-3"
+                  >
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Teknik Mahal Profili
+                        <select
+                          value={specsDraft.profile}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              profile: event.target.value as RoomProfile,
+                            })
+                          }
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        >
+                          {ROOM_PROFILES.map((profile) => (
+                            <option key={profile} value={profile}>
+                              {ROOM_PROFILE_META[profile].label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        İklim / Sıcaklık Hedefi
+                        <input
+                          type="text"
+                          value={specsDraft.climateTarget}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              climateTarget: event.target.value,
+                            })
+                          }
+                          placeholder="+22°C (±2)"
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Nem Hedefi
+                        <input
+                          type="text"
+                          value={specsDraft.humidityTarget}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              humidityTarget: event.target.value,
+                            })
+                          }
+                          placeholder="%40-%60 ARASI"
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Net Kiriş Altı Kotu
+                        <input
+                          type="text"
+                          value={specsDraft.beamClearHeight}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              beamClearHeight: event.target.value,
+                            })
+                          }
+                          placeholder="3,60 m net kiriş altı"
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Zemin Kaplaması
+                        <input
+                          type="text"
+                          value={specsDraft.floorFinish}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              floorFinish: event.target.value,
+                            })
+                          }
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Duvar Kaplaması
+                        <input
+                          type="text"
+                          value={specsDraft.wallFinish}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              wallFinish: event.target.value,
+                            })
+                          }
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Tavan Kaplaması
+                        <input
+                          type="text"
+                          value={specsDraft.ceilingFinish}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              ceilingFinish: event.target.value,
+                            })
+                          }
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c] sm:col-span-2">
+                        MEP, FCU, DKP & Ekipman Koordinasyonu
+                        <input
+                          type="text"
+                          value={specsDraft.mepSummary}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              mepSummary: event.target.value,
+                            })
+                          }
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                      <label className="block text-[11px] font-semibold text-[#49665c]">
+                        Yangın Sınıfı & Kompartıman
+                        <input
+                          type="text"
+                          value={specsDraft.fireClass}
+                          onChange={(event) =>
+                            setSpecsDraft({
+                              ...specsDraft,
+                              fireClass: event.target.value,
+                            })
+                          }
+                          className="mt-1 h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571]"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={handleApplyProfileDefaultsToDraft}
+                        className="h-8 border-[#d2ddda] bg-white text-[11px] text-[#3a5d52]"
+                      >
+                        Profil varsayılanlarını doldur
+                      </Button>
+                      <div className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setEditingSpecsRoomCode(null);
+                            setSpecsDraft(null);
+                          }}
+                          className="h-8 border-[#cadad3] bg-white text-xs text-[#415f55]"
+                        >
+                          İptal
+                        </Button>
+                        <Button
+                          type="submit"
+                          size="sm"
+                          className="h-8 bg-[#236b58] text-xs text-white hover:bg-[#1d594a]"
+                        >
+                          <Check className="h-3.5 w-3.5" /> Teknik Özellikleri
+                          Kaydet
+                        </Button>
+                      </div>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
+                        Zemin Kaplaması
+                      </span>
+                      <p className="mt-0.5 text-xs font-medium text-[#223834]">
+                        {activeSpecs.floorFinish}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
+                        Duvar Kaplaması
+                      </span>
+                      <p className="mt-0.5 text-xs font-medium text-[#223834]">
+                        {activeSpecs.wallFinish}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
+                        Tavan Kaplaması
+                      </span>
+                      <p className="mt-0.5 text-xs font-medium text-[#223834]">
+                        {activeSpecs.ceilingFinish}
+                      </p>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
+                        MEP, FCU, DKP & Ekipman Koordinasyonu
+                      </span>
+                      <p className="mt-0.5 text-xs font-medium text-[#223834]">
+                        {activeSpecs.mepSummary}
+                      </p>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.08em] text-[#6f857e]">
+                        Yangın Sınıfı & Kompartıman
+                      </span>
+                      <p className="mt-0.5 text-xs font-medium text-[#223834]">
+                        {activeSpecs.fireClass}
+                      </p>
+                    </div>
+                  </div>
+                )}
               </div>
             </CardContent>
           </Card>
@@ -2605,8 +3203,9 @@ export function RoomHandoverView({
               Henüz mahal kaydı yok
             </p>
             <p className="mt-1 text-xs text-[#7c8e87]">
-              Yukarıdaki <strong>Yeni mahal</strong> düğmesiyle 5 fazlı kalite
-              kontrol kartı oluşturabilirsiniz.
+              Yukarıdaki <strong>Katalog JSON İçe Aktar</strong> veya{' '}
+              <strong>Yeni mahal</strong> düğmesiyle 5 fazlı kalite kontrol
+              kartları oluşturabilirsiniz.
             </p>
           </CardContent>
         </Card>

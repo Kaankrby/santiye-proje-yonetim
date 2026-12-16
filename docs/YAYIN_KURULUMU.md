@@ -5,7 +5,7 @@ Bu mimaride statik web uygulaması Hostinger VPS üzerinde Docker/Nginx ile sunu
 ## 1. Supabase şeması ve ilk yönetici
 
 1. Supabase projesinde `SQL Editor` ekranını açın.
-2. `supabase/schema.sql` dosyasının tamamını çalıştırın.
+2. `supabase/schema.sql` dosyasının tamamını çalıştırın. Mevcut canlı bir veritabanını güncelliyorsanız `room_handovers.specs` kolonu için [`supabase/migrations/20261216_add_room_specs.sql`](../supabase/migrations/20261216_add_room_specs.sql) migrasyonunu çalıştırın (idempotenttir, mevcut veriyi korur).
 3. `Table Editor` içinde `projects`, `phases`, `tasks`, `room_handovers`, `audit_logs` ve diğer tabloların oluştuğunu kontrol edin.
 4. `PROJE-001` örnek projesi ve başlangıç görevleri ilk kurulumda otomatik eklenir; tekrar çalıştırıldığında mevcut kayıtları silmez (`on conflict do nothing`).
 
@@ -60,12 +60,14 @@ docker compose up -d --build
 
 Uygulama `APP_PORT` (varsayılan `8080`) üzerinden yayına alınır ve önüne Nginx/Traefik/Hostinger reverse proxy bağlanabilir.
 
-### Yöntem B — GitHub Actions GHCR + Traefik (`docker-compose.vps.yml`)
+### Yöntem B — Open-Core / GitHub Actions Private GHCR + Traefik (`docker-compose.vps.yml`)
 
-1. GitHub repository **Settings → Secrets and variables → Actions** altında:
+> **Güvenlik uyarısı:** `VITE_DRIVE_BRIDGE_SECRET` ve özel Supabase bağlantı değerlerini **asla** herkese açık (public) bir GHCR imajına gömmeyin. Gerçek şantiyeler için motor deposunu sürüm etiketiyle çeken **private** bir dağıtım deposu kullanın; tam kurulum ve hazır iş akışı için [`docs/OPEN_CORE_DAGITIM.md`](OPEN_CORE_DAGITIM.md) rehberine bakın.
+
+1. Özel dağıtım deponuzda **Settings → Secrets and variables → Actions** altında:
    - Secrets: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_DRIVE_BRIDGE_URL`, `VITE_DRIVE_BRIDGE_SECRET`
-   - Variables (isteğe bağlı): `VITE_PROJECT_CODE`, `VITE_APP_NAME`, `VITE_APP_SHORT_NAME`, `VITE_APP_URL`, `VITE_DRIVE_ROOT_URL`, `VITE_DRIVE_ROOMS_URL`, `VITE_DRIVE_KANBAN_URL`, `VITE_DRIVE_REPORTS_URL`, `VITE_DRIVE_DOCUMENTS_URL`
-2. VPS üzerinde `.env` içine `CONTAINER_IMAGE=ghcr.io/<kullanici>/santiye-proje-yonetim:latest` ve `APP_HOST=proje.example.com` yazın.
+   - Variables (isteğe bağlı): `VITE_PROJECT_CODE`, `VITE_PROJECT_NAME`, `VITE_PROJECT_LOCATION`, `VITE_APP_NAME`, `VITE_APP_SHORT_NAME`, `VITE_APP_SUBTITLE`, `VITE_APP_URL`, `VITE_BASE_PATH`, `VITE_DRIVE_ROOT_URL`, `VITE_DRIVE_ROOMS_URL`, `VITE_DRIVE_KANBAN_URL`, `VITE_DRIVE_REPORTS_URL`, `VITE_DRIVE_DOCUMENTS_URL`
+2. VPS üzerinde `.env` içine `CONTAINER_IMAGE=ghcr.io/<kullanici>/<ozel-depo>:latest` ve `APP_HOST=proje.example.com` yazın.
 3. Konteyneri başlatın:
 
 ```bash
@@ -75,10 +77,11 @@ docker compose -f docker-compose.vps.yml up -d
 
 Compose tanımı mevcut Traefik ağı üzerinden alan adını bağlar ve Let’s Encrypt sertifikası ister.
 
-## 5. İlk canlı kontrol
+## 5. İlk canlı kontrol ve katalog aktarımı
 
 1. Canlı adresi giriş yapmadan açın; kapalı devre erişim kapısı (Google ile Giriş) görünmelidir.
 2. `allowed_editors` listesine eklenmiş Google hesabıyla giriş yapın; görev ilerlemesi veya durumunu değiştirin.
 3. Sayfayı başka cihazda açarak Realtime güncellemeyi kontrol edin.
 4. `Geçmiş` ekranında kullanıcı, tarih ve eski/yeni sürüm kaydını doğrulayın.
 5. Excel şablonunu yalnız yeni proje veya revizyon başlangıcında içe aktarın.
+6. Mahal listenizi ve teknik özelliklerini (`specs`) **Mahal QA/QC → Katalog JSON Dışa / İçe Aktar** aracıyla, Revit/PDF çizim paketlerinizi ise **Paftalar → Paket JSON Dışa / İçe Aktar** aracıyla kaynak koda dokunmadan içeri alın veya yedekleyin.

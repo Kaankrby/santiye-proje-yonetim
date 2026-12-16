@@ -26,9 +26,9 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 ## Öne Çıkan Özellikler
 
 - **Ana İş Planı & Gantt:** Sabit plan vs. güncel tahmin karşılaştırması, bağımlılık çizgileri, faz bazlı filtreleme ve Excel/CSV/JSON içe aktarma.
-- **Mahal QA/QC & Dijital İkiz:** Kat ve mahal bazlı disiplin kontrolleri, QR kod ile sahadan hızlı erişim, fotoğraf ekleme ve teslim yüzdesi hesaplama.
+- **Mahal QA/QC & Dijital İkiz:** Kat ve mahal bazlı disiplin kontrolleri, arayüzden düzenlenebilir teknik mahal özellikleri (`specs`), **Mahal Kataloğu JSON** dışa/içe aktarma, QR kod ile sahadan hızlı erişim, fotoğraf ekleme ve teslim yüzdesi hesaplama.
 - **Saha Kanban & Tedarik/İhale Takibi:** Acil/kritik eksik listeleri, sorumlu ve son tarih takibi, keşif/metraj (BOQ) ilerleme analizi.
-- **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı ve zumlu inceleme.
+- **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı, **Pafta Paketi JSON** dışa/içe aktarma ve zumlu inceleme.
 - **Günlük Saha Raporu, Puantaj & Yönetici Özeti:** WhatsApp özet metni, 4 sekmeli `.xlsx` yönetici raporu ve Markdown arşiv dışa aktarımı.
 - **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
 - **Çevrimdışı Kuyruk & PWA:** Şantiye interneti kesildiğinde fotoğrafları ve değişiklikleri yerel kuyrukta tutup bağlantı gelince eşitleme.
@@ -65,7 +65,7 @@ npm run dev
 ## 2. Supabase Kurulumu (Canlı Veritabanı & Google OAuth)
 
 1. [Supabase](https://supabase.com) üzerinde ücretsiz yeni bir proje oluşturun.
-2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir).
+2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını güncelliyorsanız mahal teknik özellikleri (`specs`) kolonu için [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql) migrasyonunu çalıştırın.
 3. İlk yönetici hesabınızı SQL Editor üzerinden ekleyin:
 
 ```sql
@@ -120,9 +120,9 @@ docker compose up -d --build
 
 Uygulama `APP_PORT` (varsayılan `8080`) üzerinden Nginx ile sunulur; Hostinger paneli veya mevcut Nginx/Caddy/Traefik ters vekilinizle alan adınıza bağlayabilirsiniz.
 
-### Seçenek B — GitHub Actions (GHCR) + Traefik (`docker-compose.vps.yml`)
+### Seçenek B — Open-Core Özel Proje Dağıtımı (Private GHCR + Traefik)
 
-Ayrıntılı adımlar için [`docs/YAYIN_KURULUMU.md`](docs/YAYIN_KURULUMU.md) rehberine bakabilirsiniz.
+Gerçek şantiye veya kurumsal kurulumlar için bu açık kaynak motor deposunu sürüm etiketiyle (`v1.x.x` / `main`) takip eden, yalnızca `docker-compose.vps.yml` ve özel GitHub Secrets/Variables içeren **özel (private)** bir dağıtım deposu kullanmanız önerilir. Ayrıntılı mimari, güvenlik kuralları ve hazır iş akışı için [`docs/OPEN_CORE_DAGITIM.md`](docs/OPEN_CORE_DAGITIM.md) ve [`docs/YAYIN_KURULUMU.md`](docs/YAYIN_KURULUMU.md) rehberlerine bakın.
 
 ### Seçenek C — GitHub Pages (Ücretsiz Canlı Demo)
 
@@ -130,10 +130,17 @@ Depoyu fork’ladıktan veya yayınladıktan sonra **Settings → Pages → Sour
 
 ---
 
-## 5. Excel / CSV İş Planı Şablonu
+## 5. Veri İçe/Dışa Aktarma Şablonları ve Rehberler
 
-Kendi gerçek projenizi tek seferde yüklemek için uygulama içindeki **Şablon indir** düğmesini veya [`public/IS_PLANI_SABLONU_V1.xlsx`](public/IS_PLANI_SABLONU_V1.xlsx) dosyasını kullanabilirsiniz.
+Kendi gerçek projenizi kaynak koda dokunmadan yüklemek için:
 
+- **Ana İş Planı (Excel / CSV):** Uygulama içindeki **Şablon indir** düğmesini veya [`public/IS_PLANI_SABLONU_V1.xlsx`](public/IS_PLANI_SABLONU_V1.xlsx) dosyasını kullanın.
+- **Mahal Kataloğu JSON (`specs` dâhil):** **Mahal QA/QC** ekranındaki **Katalog JSON Dışa / İçe Aktar** aracıyla 50–300+ mahallik listeyi mevcut kontrol listelerini ve teslim imzalarını koruyarak yükleyin/yedekleyin.
+- **Pafta Paketi JSON:** **Paftalar** ekranındaki **Paket JSON Dışa / İçe Aktar** aracıyla çizim paketlerini, revizyonları ve mahal hotspotlarını kayıpsız aktarın.
+
+İlgili belgeler:
+- Open-Core özel proje dağıtım rehberi: [`docs/OPEN_CORE_DAGITIM.md`](docs/OPEN_CORE_DAGITIM.md)
+- Hostinger + Supabase + Drive yayın kurulumu: [`docs/YAYIN_KURULUMU.md`](docs/YAYIN_KURULUMU.md)
 - Şablon sözleşmesi: [`docs/IS_PLANI_SABLONU_V1.md`](docs/IS_PLANI_SABLONU_V1.md)
 - Proje kurulum rehberi: [`docs/PROJE_KURULUMU.md`](docs/PROJE_KURULUMU.md)
 - Saha raporu CSV aktarımı: [`docs/SAHA_RAPORU_AKTARIMI.md`](docs/SAHA_RAPORU_AKTARIMI.md)

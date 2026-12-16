@@ -11,7 +11,7 @@ import {
   resolveEditorRole,
   type AllowedEditorRecord,
   type MyEditorProfile,
-} from './editor-access';
+} from './editor-access.ts';
 import {
   CONFIRMATION_STATUSES,
   PLAN_STATUSES,
@@ -22,21 +22,24 @@ import {
   type PlanStatus,
   type ReportImport,
   type TaskImport,
-} from './plan-import';
+} from './plan-import.ts';
 import {
   ROOM_REGIMES,
   defaultRoomSpecs,
   inferProfileFromRegime,
   normalizeRoomChecklistWithTemplate,
+  parseRoomSpecs,
   type ApprovalRoleId,
   type PhaseHandover,
   type PunchItem,
   type RoomCheckItem,
   type RoomHandover,
   type RoomRegime,
-} from './room-handover';
-import { DEFAULT_PROJECT_CODE, readEnv } from './app-config';
-import { findSampleRoomSpecs } from './sample-rooms-catalog';
+  type RoomSpecs,
+} from './room-handover.ts';
+import { DEFAULT_PROJECT_CODE, readEnv } from './app-config.ts';
+import { findSampleRoomSpecs } from './sample-rooms-catalog.ts';
+import { mergeRoomHandoverConflict } from './state-merge.ts';
 
 const supabaseUrl = readEnv('VITE_SUPABASE_URL');
 const supabaseAnonKey = readEnv('VITE_SUPABASE_ANON_KEY');
@@ -612,6 +615,10 @@ function parseRoomHandoverRow(row: Row): RoomHandover {
   const code = text(row.code);
   const floor = text(row.floor);
   const regime = roomRegime(row.regime);
+  const specs =
+    parseRoomSpecs(row.specs, { regime, floor }) ??
+    findSampleRoomSpecs(code) ??
+    defaultRoomSpecs(inferProfileFromRegime(regime), floor);
   return normalizeRoomChecklistWithTemplate({
     id: text(row.id),
     code,
@@ -632,14 +639,68 @@ function parseRoomHandoverRow(row: Row): RoomHandover {
       : [],
     version: numberOr(row.version, 1),
     updatedAt: text(row.updated_at),
-    specs:
-      findSampleRoomSpecs(code) ??
-      defaultRoomSpecs(inferProfileFromRegime(regime), floor),
+    specs,
   });
 }
 
+type SupabaseLikeError = {
+  code?: string;
+  message?: string;
+  details?: string | null;
+  hint?: string | null;
+} | null;
+
 function isMissingTableError(error: { code?: string } | null): boolean {
   return error?.code === '42P01' || error?.code === 'PGRST205';
+}
+
+function isMissingSpecsColumnError(error: SupabaseLikeError): boolean {
+  if (!error) return false;
+  if (error.code !== '42703' && error.code !== 'PGRST204') return false;
+  const combined =
+    `${error.message ?? ''} ${error.details ?? ''} ${error.hint ?? ''}`.toLowerCase();
+  return combined.includes('specs');
+}
+
+function buildRoomWritePayload(
+  room: RoomHandover,
+  options: { includeSpecs: boolean; projectId?: string },
+): Row {
+  const payload: Row = {
+    ...(options.projectId
+      ? { project_id: options.projectId, code: room.code }
+      : {}),
+    name: room.name,
+    floor: room.floor || null,
+    area_sqm: room.areaSqm,
+    regime: room.regime,
+    record_no: room.recordNo || null,
+    checklist: room.checklist,
+    handovers: room.handovers,
+    punch_list: room.punchList,
+  };
+  if (options.includeSpecs) {
+    payload.specs = room.specs ?? null;
+  }
+  return payload;
+}
+
+async function runWithSpecsColumnFallback<T>(
+  operation: (includeSpecs: boolean) => Promise<{
+    data: T;
+    error: SupabaseLikeError;
+  }>,
+): Promise<{
+  data: T;
+  error: SupabaseLikeError;
+  specsPersisted: boolean;
+}> {
+  const first = await operation(true);
+  if (!isMissingSpecsColumnError(first.error)) {
+    return { ...first, specsPersisted: !first.error };
+  }
+  const fallback = await operation(false);
+  return { ...fallback, specsPersisted: false };
 }
 
 async function optionalRoomRows(
@@ -665,22 +726,16 @@ export async function createLiveRoomHandover(
   if (!(await hasLiveEditorAccess())) {
     throw new Error('Mahal kaydı eklemek için düzenleyici yetkisi gerekir.');
   }
-  const { data, error } = await client()
-    .from('room_handovers')
-    .insert({
-      project_id: projectId,
-      code: room.code,
-      name: room.name,
-      floor: room.floor || null,
-      area_sqm: room.areaSqm,
-      regime: room.regime,
-      record_no: room.recordNo || null,
-      checklist: room.checklist,
-      handovers: room.handovers,
-      punch_list: room.punchList,
-    })
-    .select('*')
-    .single();
+  const { data, error, specsPersisted } = await runWithSpecsColumnFallback(
+    async (includeSpecs) => {
+      const result = await client()
+        .from('room_handovers')
+        .insert(buildRoomWritePayload(room, { includeSpecs, projectId }))
+        .select('*')
+        .single();
+      return { data: result.data as Row | null, error: result.error };
+    },
+  );
   if (error?.code === '23505') {
     throw new Error(
       'Bu mahal kodu zaten kayıtlı. Farklı bir mahal kodu kullanın.',
@@ -693,7 +748,9 @@ export async function createLiveRoomHandover(
   }
   if (error) throw error;
   const parsed = parseRoomHandoverRow(data as Row);
-  return room.specs ? { ...parsed, specs: room.specs } : parsed;
+  return !specsPersisted && room.specs
+    ? { ...parsed, specs: room.specs }
+    : parsed;
 }
 
 export async function bulkSeedLiveRoomHandovers(
@@ -731,28 +788,176 @@ export async function bulkSeedLiveRoomHandovers(
     return { inserted: 0, skipped };
   }
 
+  let includeSpecs = true;
   const chunkSize = 50;
   for (let offset = 0; offset < missingRooms.length; offset += chunkSize) {
     const chunk = missingRooms.slice(offset, offset + chunkSize);
-    const { error } = await database.from('room_handovers').upsert(
-      chunk.map((room) => ({
-        project_id: projectId,
-        code: room.code,
-        name: room.name,
-        floor: room.floor || null,
-        area_sqm: room.areaSqm,
-        regime: room.regime,
-        record_no: room.recordNo || null,
-        checklist: room.checklist,
-        handovers: room.handovers,
-        punch_list: room.punchList,
-      })),
-      { onConflict: 'project_id,code', ignoreDuplicates: true },
-    );
-    if (error) throw error;
+    const executeChunk = async (withSpecs: boolean) => {
+      const result = await database.from('room_handovers').upsert(
+        chunk.map((room) =>
+          buildRoomWritePayload(room, { includeSpecs: withSpecs, projectId }),
+        ),
+        { onConflict: 'project_id,code', ignoreDuplicates: true },
+      );
+      return { data: result.data, error: result.error };
+    };
+    if (includeSpecs) {
+      const result = await runWithSpecsColumnFallback(executeChunk);
+      if (!result.specsPersisted && !result.error) {
+        includeSpecs = false;
+      }
+      if (result.error) throw result.error;
+    } else {
+      const { error } = await executeChunk(false);
+      if (error) throw error;
+    }
   }
 
   return { inserted: missingRooms.length, skipped };
+}
+
+export async function bulkUpsertLiveRoomHandovers(
+  projectId: string,
+  incomingRooms: readonly RoomHandover[],
+): Promise<{ created: number; updated: number; rooms: RoomHandover[] }> {
+  if (!(await hasLiveEditorAccess())) {
+    throw new Error(
+      'Mahal kataloğunu canlıya aktarmak için düzenleyici yetkisi gerekir.',
+    );
+  }
+  const database = client();
+  const { rows: existingRows, tableReady } = await optionalRoomRows(projectId);
+  if (!tableReady) {
+    throw new Error(
+      'Canlı veritabanında room_handovers tablosu henüz oluşturulmamış. Supabase SQL Editor’de güncel supabase/schema.sql dosyasını çalıştırın.',
+    );
+  }
+
+  const existingRooms = existingRows.map(parseRoomHandoverRow);
+  const existingByCode = new Map<string, RoomHandover>(
+    existingRooms.map((room) => [room.code.trim().toUpperCase(), room]),
+  );
+
+  // Deduplicate incoming rooms by uppercase code (keeping the latest entry)
+  const orderedKeys: string[] = [];
+  const incomingByKey = new Map<string, RoomHandover>();
+  for (const room of incomingRooms) {
+    const cleanCode = room.code.trim();
+    if (!cleanCode) continue;
+    const key = cleanCode.toUpperCase();
+    if (!incomingByKey.has(key)) {
+      orderedKeys.push(key);
+    }
+    incomingByKey.set(key, { ...room, code: cleanCode });
+  }
+
+  if (orderedKeys.length === 0) {
+    return { created: 0, updated: 0, rooms: existingRooms };
+  }
+
+  const toCreate: RoomHandover[] = [];
+  const toUpdate: Array<{ existing: RoomHandover; merged: RoomHandover }> = [];
+  const fallbackSpecsByKey = new Map<string, RoomSpecs>();
+
+  for (const key of orderedKeys) {
+    const incoming = incomingByKey.get(key);
+    if (!incoming) continue;
+    const existing = existingByCode.get(key);
+    if (!existing) {
+      toCreate.push(incoming);
+      if (incoming.specs) {
+        fallbackSpecsByKey.set(key, incoming.specs);
+      }
+      continue;
+    }
+
+    const merged = normalizeRoomChecklistWithTemplate(
+      mergeRoomHandoverConflict(existing, {
+        ...incoming,
+        code: existing.code,
+        recordNo: existing.recordNo?.trim() || incoming.recordNo,
+      }),
+    );
+    toUpdate.push({ existing, merged });
+    if (merged.specs) {
+      fallbackSpecsByKey.set(key, merged.specs);
+    }
+  }
+
+  let includeSpecs = true;
+
+  // Insert missing rooms in chunks
+  const chunkSize = 50;
+  for (let offset = 0; offset < toCreate.length; offset += chunkSize) {
+    const chunk = toCreate.slice(offset, offset + chunkSize);
+    const executeChunk = async (withSpecs: boolean) => {
+      const result = await database.from('room_handovers').upsert(
+        chunk.map((room) =>
+          buildRoomWritePayload(room, { includeSpecs: withSpecs, projectId }),
+        ),
+        { onConflict: 'project_id,code', ignoreDuplicates: true },
+      );
+      return { data: result.data, error: result.error };
+    };
+    if (includeSpecs) {
+      const result = await runWithSpecsColumnFallback(executeChunk);
+      if (!result.specsPersisted && !result.error) {
+        includeSpecs = false;
+      }
+      if (result.error) throw result.error;
+    } else {
+      const { error } = await executeChunk(false);
+      if (error) throw error;
+    }
+  }
+
+  // Update existing rooms losslessly in small batches
+  const updateBatchSize = 10;
+  for (let offset = 0; offset < toUpdate.length; offset += updateBatchSize) {
+    const batch = toUpdate.slice(offset, offset + updateBatchSize);
+    await Promise.all(
+      batch.map(async ({ existing, merged }) => {
+        const executeUpdate = async (withSpecs: boolean) => {
+          const result = await database
+            .from('room_handovers')
+            .update(buildRoomWritePayload(merged, { includeSpecs: withSpecs }))
+            .eq('project_id', projectId)
+            .eq('id', existing.id);
+          return { data: result.data, error: result.error };
+        };
+        if (includeSpecs) {
+          const result = await runWithSpecsColumnFallback(executeUpdate);
+          if (!result.specsPersisted && !result.error) {
+            includeSpecs = false;
+          }
+          if (result.error) throw result.error;
+        } else {
+          const { error } = await executeUpdate(false);
+          if (error) throw error;
+        }
+      }),
+    );
+  }
+
+  const finalResult = await optionalRoomRows(projectId);
+  const finalRooms = finalResult.rows.map((row) => {
+    const parsed = parseRoomHandoverRow(row);
+    if (!includeSpecs) {
+      const fallbackSpecs = fallbackSpecsByKey.get(
+        parsed.code.trim().toUpperCase(),
+      );
+      if (fallbackSpecs) {
+        return { ...parsed, specs: fallbackSpecs };
+      }
+    }
+    return parsed;
+  });
+
+  return {
+    created: toCreate.length,
+    updated: toUpdate.length,
+    rooms: finalRooms,
+  };
 }
 
 export async function saveLiveRoomHandover(
@@ -764,23 +969,19 @@ export async function saveLiveRoomHandover(
       'Mahal tutanağını güncellemek için düzenleyici yetkisi gerekir.',
     );
   }
-  const { data, error } = await client()
-    .from('room_handovers')
-    .update({
-      name: room.name,
-      floor: room.floor || null,
-      area_sqm: room.areaSqm,
-      regime: room.regime,
-      record_no: room.recordNo || null,
-      checklist: room.checklist,
-      handovers: room.handovers,
-      punch_list: room.punchList,
-    })
-    .eq('project_id', projectId)
-    .eq('code', room.code)
-    .eq('version', room.version)
-    .select('*')
-    .maybeSingle();
+  const { data, error, specsPersisted } = await runWithSpecsColumnFallback(
+    async (includeSpecs) => {
+      const result = await client()
+        .from('room_handovers')
+        .update(buildRoomWritePayload(room, { includeSpecs }))
+        .eq('project_id', projectId)
+        .eq('code', room.code)
+        .eq('version', room.version)
+        .select('*')
+        .maybeSingle();
+      return { data: result.data as Row | null, error: result.error };
+    },
+  );
   if (isMissingTableError(error)) {
     throw new Error(
       'Canlı veritabanında room_handovers tablosu henüz oluşturulmamış. Supabase SQL Editor’de güncel supabase/schema.sql dosyasını çalıştırın.',
@@ -792,7 +993,10 @@ export async function saveLiveRoomHandover(
       'Bu mahal kaydı başka bir kullanıcı tarafından güncellendi; güncel sürüm yenileniyor.',
     );
   }
-  return parseRoomHandoverRow(data as Row);
+  const parsed = parseRoomHandoverRow(data as Row);
+  return !specsPersisted && room.specs
+    ? { ...parsed, specs: room.specs }
+    : parsed;
 }
 
 export async function fetchLiveRoomHandoverByCode(
@@ -1306,6 +1510,7 @@ const RESTORE_FIELDS: Record<string, string[]> = {
     'area_sqm',
     'regime',
     'record_no',
+    'specs',
     'checklist',
     'handovers',
     'punch_list',
@@ -1325,12 +1530,23 @@ export async function restoreLiveAudit(audit: LiveAuditLog): Promise<void> {
   );
   const database = client();
   if (audit.action === 'DELETE') {
-    const result = await database.from(audit.entityType).insert({
-      id: audit.entityId,
-      project_id: audit.projectId,
-      ...payload,
-      version: numberOr(audit.oldValues.version, 0) + 1,
-    });
+    const insertRow = (values: Row) =>
+      database.from(audit.entityType).insert({
+        id: audit.entityId,
+        project_id: audit.projectId,
+        ...values,
+        version: numberOr(audit.oldValues?.version, 0) + 1,
+      });
+    const result = await insertRow(payload);
+    if (
+      audit.entityType === 'room_handovers' &&
+      isMissingSpecsColumnError(result.error)
+    ) {
+      const { specs: _omitted, ...withoutSpecs } = payload;
+      const retry = await insertRow(withoutSpecs);
+      if (retry.error) throw retry.error;
+      return;
+    }
     if (result.error) throw result.error;
     return;
   }
@@ -1338,6 +1554,18 @@ export async function restoreLiveAudit(audit: LiveAuditLog): Promise<void> {
     .from(audit.entityType)
     .update(payload)
     .eq('id', audit.entityId);
+  if (
+    audit.entityType === 'room_handovers' &&
+    isMissingSpecsColumnError(result.error)
+  ) {
+    const { specs: _omitted, ...withoutSpecs } = payload;
+    const retry = await database
+      .from(audit.entityType)
+      .update(withoutSpecs)
+      .eq('id', audit.entityId);
+    if (retry.error) throw retry.error;
+    return;
+  }
   if (result.error) throw result.error;
 }
 

@@ -96,24 +96,28 @@ export function totalHeadcount(entry: DailyManpowerEntry): number {
   );
 }
 
-export function loadManpowerLog(): DailyManpowerEntry[] {
+export function loadManpowerLog(options?: {
+  useDefaults?: boolean;
+}): DailyManpowerEntry[] {
+  const useDefaults = options?.useDefaults ?? true;
+  const fallback = () =>
+    useDefaults
+      ? DEFAULT_MANPOWER_LOG.map((e) => ({ ...e, trades: { ...e.trades } }))
+      : [];
   if (typeof window === 'undefined') {
-    return DEFAULT_MANPOWER_LOG.map((e) => ({ ...e, trades: { ...e.trades } }));
+    return fallback();
   }
   try {
     const raw = window.localStorage.getItem(MANPOWER_KEY);
     if (!raw) {
-      return DEFAULT_MANPOWER_LOG.map((e) => ({
-        ...e,
-        trades: { ...e.trades },
-      }));
+      return fallback();
     }
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) && parsed.length
       ? (parsed as DailyManpowerEntry[])
-      : DEFAULT_MANPOWER_LOG.map((e) => ({ ...e, trades: { ...e.trades } }));
+      : fallback();
   } catch {
-    return DEFAULT_MANPOWER_LOG.map((e) => ({ ...e, trades: { ...e.trades } }));
+    return fallback();
   }
 }
 

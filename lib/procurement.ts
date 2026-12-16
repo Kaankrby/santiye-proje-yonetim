@@ -110,22 +110,32 @@ export const DEFAULT_PROCUREMENT_PACKAGES: readonly ProcurementPackage[] = [
   },
 ];
 
-export function loadProcurementPackages(): ProcurementPackage[] {
+export function loadProcurementPackages(options?: {
+  useDefaults?: boolean;
+}): ProcurementPackage[] {
+  const useDefaults = options?.useDefaults ?? true;
+  const fallback = () =>
+    useDefaults
+      ? DEFAULT_PROCUREMENT_PACKAGES.map((item) => ({
+          ...item,
+          linkedTaskCodes: [...item.linkedTaskCodes],
+        }))
+      : [];
   if (typeof window === 'undefined') {
-    return DEFAULT_PROCUREMENT_PACKAGES.map((item) => ({ ...item }));
+    return fallback();
   }
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      return DEFAULT_PROCUREMENT_PACKAGES.map((item) => ({ ...item }));
+      return fallback();
     }
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || parsed.length === 0) {
-      return DEFAULT_PROCUREMENT_PACKAGES.map((item) => ({ ...item }));
+      return fallback();
     }
     return parsed as ProcurementPackage[];
   } catch {
-    return DEFAULT_PROCUREMENT_PACKAGES.map((item) => ({ ...item }));
+    return fallback();
   }
 }
 

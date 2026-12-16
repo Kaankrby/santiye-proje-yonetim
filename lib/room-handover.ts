@@ -2213,3 +2213,606 @@ export function buildRoomCatalogFromSeeds(
     }),
   );
 }
+
+const VALID_ROOM_PROFILES = new Set<string>(ROOM_PROFILES);
+const VALID_ROOM_FLOOR_KEYS = new Set<string>(ROOM_FLOOR_KEYS);
+const VALID_ROOM_REGIMES = new Set<string>(ROOM_REGIMES);
+const VALID_CHECK_STATUSES = new Set<string>(CHECK_STATUSES);
+const VALID_HANDOVER_DECISIONS = new Set<string>(HANDOVER_DECISIONS);
+const VALID_PUNCH_STATUSES = new Set<string>(PUNCH_STATUSES);
+const VALID_APPROVAL_ROLES = new Set<string>(
+  APPROVAL_ROLES.map((role) => role.id),
+);
+const VALID_DISCIPLINE_DECISIONS = new Set<string>(
+  DISCIPLINE_APPROVAL_DECISIONS,
+);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readTrimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function readNullableString(value: unknown): string | null {
+  const clean = readTrimmedString(value);
+  return clean || null;
+}
+
+function readRoomPhase(
+  value: unknown,
+  fallback: RoomPhaseNumber = 1,
+): RoomPhaseNumber {
+  const numeric =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number.parseInt(value.trim(), 10)
+        : Number.NaN;
+  if (
+    numeric === 1 ||
+    numeric === 2 ||
+    numeric === 3 ||
+    numeric === 4 ||
+    numeric === 5
+  ) {
+    return numeric;
+  }
+  return fallback;
+}
+
+function parseValidRoomProfile(value: unknown): RoomProfile | null {
+  const clean = readTrimmedString(value);
+  return VALID_ROOM_PROFILES.has(clean) ? (clean as RoomProfile) : null;
+}
+
+function parseValidFloorKey(value: unknown): RoomFloorKey {
+  const clean = readTrimmedString(value);
+  if (!clean) return '';
+  if (VALID_ROOM_FLOOR_KEYS.has(clean)) {
+    return clean as Exclude<RoomFloorKey, ''>;
+  }
+  return inferFloorKey(clean);
+}
+
+function sanitizeFieldPhotos(raw: unknown): FieldPhotoAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const photos: FieldPhotoAttachment[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isPlainRecord(item)) continue;
+    const id = readTrimmedString(item.id) || `photo-${i + 1}`;
+    const dataUrl = typeof item.dataUrl === 'string' ? item.dataUrl : '';
+    const driveUrl = readTrimmedString(item.driveUrl);
+    if (!dataUrl && !driveUrl) continue;
+    const driveStatusRaw = readTrimmedString(item.driveStatus);
+    const driveStatus =
+      driveStatusRaw === 'synced' ||
+      driveStatusRaw === 'local' ||
+      driveStatusRaw === 'failed'
+        ? driveStatusRaw
+        : undefined;
+    const driveFileId = readTrimmedString(item.driveFileId);
+    const driveFolderUrl = readTrimmedString(item.driveFolderUrl);
+    const driveError = readTrimmedString(item.driveError);
+    photos.push({
+      id,
+      dataUrl,
+      caption: readTrimmedString(item.caption),
+      addedBy: readTrimmedString(item.addedBy),
+      addedAt: readTrimmedString(item.addedAt) || new Date().toISOString(),
+      ...(driveFileId ? { driveFileId } : {}),
+      ...(driveUrl ? { driveUrl } : {}),
+      ...(driveFolderUrl ? { driveFolderUrl } : {}),
+      ...(driveStatus ? { driveStatus } : {}),
+      ...(driveError ? { driveError } : {}),
+    });
+  }
+  return photos.length > 0 ? photos : undefined;
+}
+
+function sanitizeDisciplineApprovals(
+  raw: unknown,
+): DisciplineApprovalEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const entries: DisciplineApprovalEntry[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const roleRaw = readTrimmedString(item.role);
+    if (!VALID_APPROVAL_ROLES.has(roleRaw)) continue;
+    const decisionRaw = readTrimmedString(item.decision);
+    const decision: DisciplineApprovalDecision = VALID_DISCIPLINE_DECISIONS.has(
+      decisionRaw,
+    )
+      ? (decisionRaw as DisciplineApprovalDecision)
+      : 'Bekliyor';
+    entries.push({
+      role: roleRaw as ApprovalRoleId,
+      decision,
+      approverName: readTrimmedString(item.approverName),
+      approverEmail: readTrimmedString(item.approverEmail),
+      updatedAt: readNullableString(item.updatedAt),
+      note: typeof item.note === 'string' ? item.note : '',
+      photos: sanitizeFieldPhotos(item.photos) ?? [],
+    });
+  }
+  return entries.length > 0 ? entries : undefined;
+}
+
+function sanitizeApprovalNotes(
+  raw: unknown,
+): DisciplineApprovalNote[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const notes: DisciplineApprovalNote[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!isPlainRecord(item)) continue;
+    const roleRaw = readTrimmedString(item.role);
+    const role: ApprovalRoleId = VALID_APPROVAL_ROLES.has(roleRaw)
+      ? (roleRaw as ApprovalRoleId)
+      : 'site_coordinator';
+    const text = readTrimmedString(item.text);
+    const photos = sanitizeFieldPhotos(item.photos) ?? [];
+    if (!text && photos.length === 0) continue;
+    notes.push({
+      id: readTrimmedString(item.id) || `note-${i + 1}`,
+      role,
+      authorName: readTrimmedString(item.authorName),
+      authorEmail: readTrimmedString(item.authorEmail),
+      text,
+      createdAt: readTrimmedString(item.createdAt) || new Date().toISOString(),
+      photos,
+    });
+  }
+  return notes.length > 0 ? notes : undefined;
+}
+
+/**
+ * Validates and normalizes a RoomSpecs object from Supabase JSONB or JSON catalog import.
+ * Partial objects are safely completed via defaultRoomSpecs(). Returns null when raw is
+ * not an object or contains no recognized technical spec fields.
+ */
+export function parseRoomSpecs(
+  raw: unknown,
+  fallback?: { profile?: RoomProfile; regime?: RoomRegime; floor?: string },
+): RoomSpecs | null {
+  if (!isPlainRecord(raw)) return null;
+
+  const validProfile = parseValidRoomProfile(raw.profile);
+  const validFloorKey = parseValidFloorKey(raw.floorKey);
+  const floorFinish = readTrimmedString(raw.floorFinish);
+  const wallFinish = readTrimmedString(raw.wallFinish);
+  const ceilingFinish = readTrimmedString(raw.ceilingFinish);
+  const climateTarget = readTrimmedString(raw.climateTarget);
+  const humidityTarget = readTrimmedString(raw.humidityTarget);
+  const beamClearHeight = readTrimmedString(raw.beamClearHeight);
+  const mepSummary = readTrimmedString(raw.mepSummary);
+  const fireClass = readTrimmedString(raw.fireClass);
+
+  const hasAnyRecognizedField = Boolean(
+    validProfile ||
+    validFloorKey ||
+    floorFinish ||
+    wallFinish ||
+    ceilingFinish ||
+    climateTarget ||
+    humidityTarget ||
+    beamClearHeight ||
+    mepSummary ||
+    fireClass,
+  );
+  if (!hasAnyRecognizedField) return null;
+
+  const profile: RoomProfile =
+    validProfile ??
+    fallback?.profile ??
+    (fallback?.regime
+      ? inferProfileFromRegime(fallback.regime)
+      : 'wet-production');
+  const floorKey: RoomFloorKey =
+    validFloorKey || inferFloorKey(fallback?.floor ?? '');
+  const defaults = defaultRoomSpecs(profile, floorKey || fallback?.floor || '');
+
+  return {
+    profile,
+    floorKey,
+    floorFinish: floorFinish || defaults.floorFinish,
+    wallFinish: wallFinish || defaults.wallFinish,
+    ceilingFinish: ceilingFinish || defaults.ceilingFinish,
+    climateTarget: climateTarget || defaults.climateTarget,
+    humidityTarget: humidityTarget || defaults.humidityTarget,
+    beamClearHeight: beamClearHeight || defaults.beamClearHeight,
+    mepSummary: mepSummary || defaults.mepSummary,
+    fireClass: fireClass || defaults.fireClass,
+  };
+}
+
+export const ROOM_CATALOG_SCHEMA_VERSION = 1;
+
+export type RoomCatalogManifest = {
+  schemaVersion: number;
+  projectCode?: string;
+  exportedAt: string;
+  rooms: RoomHandover[];
+};
+
+export function serializeRoomCatalogManifest(
+  rooms: readonly RoomHandover[],
+  projectCode?: string,
+): string {
+  const normalizedRooms: RoomHandover[] = rooms.map((room) => {
+    const specs =
+      parseRoomSpecs(room.specs, {
+        regime: room.regime,
+        floor: room.floor,
+      }) ?? defaultRoomSpecs(inferProfileFromRegime(room.regime), room.floor);
+    return {
+      ...room,
+      specs,
+    };
+  });
+  const cleanProjectCode = projectCode?.trim();
+  const manifest: RoomCatalogManifest = {
+    schemaVersion: ROOM_CATALOG_SCHEMA_VERSION,
+    ...(cleanProjectCode ? { projectCode: cleanProjectCode } : {}),
+    exportedAt: new Date().toISOString(),
+    rooms: normalizedRooms,
+  };
+  return JSON.stringify(manifest, null, 2);
+}
+
+const FLAT_SPEC_KEYS = [
+  'profile',
+  'floorKey',
+  'floorFinish',
+  'wallFinish',
+  'ceilingFinish',
+  'climateTarget',
+  'humidityTarget',
+  'beamClearHeight',
+  'mepSummary',
+  'fireClass',
+] as const;
+
+export function parseRoomCatalogManifest(rawJson: string): {
+  rooms: RoomHandover[];
+  errors: string[];
+  warnings: string[];
+} {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+
+  if (typeof rawJson !== 'string' || !rawJson.trim()) {
+    return {
+      rooms: [],
+      errors: ['JSON içeriği boş. Geçerli bir mahal kataloğu dosyası seçin.'],
+      warnings,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return {
+      rooms: [],
+      errors: ['Geçersiz JSON formatı: dosya ayrıştırılamadı.'],
+      warnings,
+    };
+  }
+
+  let rawItems: unknown[];
+  if (Array.isArray(parsed)) {
+    rawItems = parsed;
+  } else if (isPlainRecord(parsed) && Array.isArray(parsed.rooms)) {
+    if (
+      typeof parsed.schemaVersion === 'number' &&
+      Number.isFinite(parsed.schemaVersion) &&
+      parsed.schemaVersion > ROOM_CATALOG_SCHEMA_VERSION
+    ) {
+      warnings.push(
+        `Katalog şema sürümü (v${parsed.schemaVersion}) desteklenen sürümden (v${ROOM_CATALOG_SCHEMA_VERSION}) yeni; uyumlu alanlar okundu.`,
+      );
+    }
+    rawItems = parsed.rooms;
+  } else {
+    return {
+      rooms: [],
+      errors: [
+        'JSON kökü bir mahal dizisi veya { rooms: [...] } manifest nesnesi olmalıdır.',
+      ],
+      warnings,
+    };
+  }
+
+  if (rawItems.length === 0) {
+    return {
+      rooms: [],
+      errors: ['Katalog dosyasında içe aktarılacak mahal kaydı bulunamadı.'],
+      warnings,
+    };
+  }
+
+  const orderedCodes: string[] = [];
+  const roomsByKey = new Map<string, RoomHandover>();
+
+  for (let index = 0; index < rawItems.length; index += 1) {
+    const rowLabel = `Satır #${index + 1}`;
+    const item = rawItems[index];
+    if (!isPlainRecord(item)) {
+      errors.push(`${rowLabel}: Geçersiz kayıt (JSON nesnesi bekleniyor).`);
+      continue;
+    }
+
+    const code = readTrimmedString(item.code);
+    const name = readTrimmedString(item.name);
+    if (!code) {
+      errors.push(`${rowLabel}: Zorunlu 'code' (mahal kodu) alanı eksik.`);
+      continue;
+    }
+    if (!name) {
+      errors.push(
+        `${rowLabel} (${code}): Zorunlu 'name' (mahal adı) alanı eksik.`,
+      );
+      continue;
+    }
+
+    // Parse areaSqm (accepts numeric or Turkish comma decimal string)
+    let areaSqm: number | null = null;
+    if (
+      item.areaSqm !== undefined &&
+      item.areaSqm !== null &&
+      item.areaSqm !== ''
+    ) {
+      const numeric =
+        typeof item.areaSqm === 'number'
+          ? item.areaSqm
+          : typeof item.areaSqm === 'string'
+            ? Number(item.areaSqm.trim().replace(',', '.'))
+            : Number.NaN;
+      if (Number.isFinite(numeric) && numeric >= 0) {
+        areaSqm = numeric;
+      } else {
+        warnings.push(`${code}: Geçersiz alan değeri ('areaSqm') yok sayıldı.`);
+      }
+    }
+
+    // Merge flat seed spec properties with nested `specs` object (nested wins on conflict)
+    const nestedSpecs = isPlainRecord(item.specs) ? item.specs : null;
+    const combinedSpecsRaw: Record<string, unknown> = {};
+    for (const key of FLAT_SPEC_KEYS) {
+      if (item[key] !== undefined && item[key] !== null) {
+        combinedSpecsRaw[key] = item[key];
+      }
+    }
+    if (nestedSpecs) {
+      for (const key of FLAT_SPEC_KEYS) {
+        if (nestedSpecs[key] !== undefined && nestedSpecs[key] !== null) {
+          combinedSpecsRaw[key] = nestedSpecs[key];
+        }
+      }
+    }
+
+    const rawProfileCandidate = combinedSpecsRaw.profile;
+    const validProfile = parseValidRoomProfile(rawProfileCandidate);
+    if (
+      typeof rawProfileCandidate === 'string' &&
+      rawProfileCandidate.trim() &&
+      !validProfile
+    ) {
+      warnings.push(
+        `${code}: Bilinmeyen mahal profili '${rawProfileCandidate.trim()}' yerine varsayılan profil atandı.`,
+      );
+    }
+
+    const rawRegime = readTrimmedString(item.regime);
+    let regime: RoomRegime;
+    if (VALID_ROOM_REGIMES.has(rawRegime)) {
+      regime = rawRegime as RoomRegime;
+    } else {
+      if (rawRegime) {
+        warnings.push(
+          `${code}: Bilinmeyen rejim '${rawRegime}' yerine profil/varsayılan rejim atandı.`,
+        );
+      }
+      regime = validProfile
+        ? ROOM_PROFILE_META[validProfile].regime
+        : 'Islak Üretim';
+    }
+
+    const initialFloor = readTrimmedString(item.floor);
+    const resolvedProfile: RoomProfile =
+      validProfile ?? inferProfileFromRegime(regime);
+    const parsedSpecs =
+      parseRoomSpecs(combinedSpecsRaw, {
+        profile: resolvedProfile,
+        regime,
+        floor: initialFloor,
+      }) ?? defaultRoomSpecs(resolvedProfile, initialFloor);
+
+    const floor =
+      initialFloor ||
+      (parsedSpecs.floorKey ? ROOM_FLOOR_LABELS[parsedSpecs.floorKey] : '');
+    const finalSpecs: RoomSpecs = {
+      ...parsedSpecs,
+      floorKey: parsedSpecs.floorKey || inferFloorKey(floor),
+    };
+
+    const rawId = readTrimmedString(item.id);
+    const rawRecordNo = readTrimmedString(item.recordNo);
+    const baseRoom = createDefaultRoomHandover({
+      ...(rawId ? { id: rawId } : {}),
+      code,
+      name,
+      floor,
+      areaSqm,
+      regime,
+      ...(rawRecordNo ? { recordNo: rawRecordNo } : {}),
+      profile: finalSpecs.profile,
+      specs: finalSpecs,
+    });
+
+    const normalizedCode = code
+      .replace(/[^a-zA-Z0-9-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+      .toUpperCase();
+
+    // Preserve valid checklist items if provided
+    let checklist = baseRoom.checklist;
+    if (Array.isArray(item.checklist) && item.checklist.length > 0) {
+      const sanitizedChecklist: RoomCheckItem[] = [];
+      for (let ci = 0; ci < item.checklist.length; ci += 1) {
+        const entry = item.checklist[ci];
+        if (!isPlainRecord(entry)) continue;
+        const entryCode = readTrimmedString(entry.code);
+        const entryTitle = readTrimmedString(entry.title);
+        if (!entryCode || !entryTitle) continue;
+        const statusRaw = readTrimmedString(entry.status);
+        const status: CheckStatus = VALID_CHECK_STATUSES.has(statusRaw)
+          ? (statusRaw as CheckStatus)
+          : 'Bekliyor';
+        const photos = sanitizeFieldPhotos(entry.photos);
+        sanitizedChecklist.push({
+          id: readTrimmedString(entry.id) || `${normalizedCode}-${entryCode}`,
+          code: entryCode,
+          phase: readRoomPhase(entry.phase, 1),
+          title: entryTitle,
+          criteria: readTrimmedString(entry.criteria),
+          status,
+          note: typeof entry.note === 'string' ? entry.note : '',
+          checkedBy: readTrimmedString(entry.checkedBy),
+          checkedAt: readNullableString(entry.checkedAt),
+          ...(photos ? { photos } : {}),
+        });
+      }
+      if (sanitizedChecklist.length > 0) {
+        checklist = sanitizedChecklist;
+      }
+    }
+
+    // Preserve valid handovers if provided
+    let handovers = baseRoom.handovers;
+    if (Array.isArray(item.handovers) && item.handovers.length > 0) {
+      const incomingByCode = new Map<string, Record<string, unknown>>();
+      for (const stage of item.handovers) {
+        if (!isPlainRecord(stage)) continue;
+        const stageCode = readTrimmedString(stage.code);
+        if (stageCode) incomingByCode.set(stageCode, stage);
+      }
+      if (incomingByCode.size > 0) {
+        handovers = baseRoom.handovers.map((templateStage) => {
+          const incoming = incomingByCode.get(templateStage.code);
+          if (!incoming) return templateStage;
+          const decisionRaw = readTrimmedString(incoming.decision);
+          const decision: HandoverDecision = VALID_HANDOVER_DECISIONS.has(
+            decisionRaw,
+          )
+            ? (decisionRaw as HandoverDecision)
+            : 'Bekliyor';
+          const disciplineApprovals = sanitizeDisciplineApprovals(
+            incoming.disciplineApprovals,
+          );
+          const approvalNotes = sanitizeApprovalNotes(incoming.approvalNotes);
+          const hasFastTrack =
+            typeof incoming.pmFastTrack === 'boolean' ||
+            Boolean(readTrimmedString(incoming.pmFastTrackAt));
+          return {
+            ...templateStage,
+            label: readTrimmedString(incoming.label) || templateStage.label,
+            fromTeam:
+              readTrimmedString(incoming.fromTeam) || templateStage.fromTeam,
+            toTeam: readTrimmedString(incoming.toTeam) || templateStage.toTeam,
+            checkDate: readNullableString(incoming.checkDate),
+            decision,
+            approver: readTrimmedString(incoming.approver),
+            note: typeof incoming.note === 'string' ? incoming.note : '',
+            ...(disciplineApprovals ? { disciplineApprovals } : {}),
+            ...(approvalNotes ? { approvalNotes } : {}),
+            ...(hasFastTrack
+              ? {
+                  pmFastTrack: Boolean(incoming.pmFastTrack),
+                  pmFastTrackBy: readTrimmedString(incoming.pmFastTrackBy),
+                  pmFastTrackEmail: readTrimmedString(
+                    incoming.pmFastTrackEmail,
+                  ),
+                  pmFastTrackAt: readNullableString(incoming.pmFastTrackAt),
+                  pmFastTrackNote: readTrimmedString(incoming.pmFastTrackNote),
+                }
+              : {}),
+          };
+        });
+      }
+    }
+
+    // Preserve valid punchList items if provided
+    let punchList: PunchItem[] = [];
+    if (Array.isArray(item.punchList) && item.punchList.length > 0) {
+      const sanitizedPunches: PunchItem[] = [];
+      for (let pi = 0; pi < item.punchList.length; pi += 1) {
+        const punch = item.punchList[pi];
+        if (!isPlainRecord(punch)) continue;
+        const description = readTrimmedString(punch.description);
+        if (!description) continue;
+        const statusRaw = readTrimmedString(punch.status);
+        const status: PunchStatus = VALID_PUNCH_STATUSES.has(statusRaw)
+          ? (statusRaw as PunchStatus)
+          : 'Açık';
+        const photos = sanitizeFieldPhotos(punch.photos);
+        const linkedKanbanCode = readTrimmedString(punch.linkedKanbanCode);
+        sanitizedPunches.push({
+          id:
+            readTrimmedString(punch.id) || `punch-${normalizedCode}-${pi + 1}`,
+          phase: readRoomPhase(punch.phase, 1),
+          description,
+          owner: readTrimmedString(punch.owner) || 'İlgili taşeron',
+          dueDate: readNullableString(punch.dueDate),
+          status,
+          closingNote:
+            typeof punch.closingNote === 'string' ? punch.closingNote : '',
+          createdAt:
+            readTrimmedString(punch.createdAt) ||
+            new Date().toISOString().slice(0, 10),
+          ...(photos ? { photos } : {}),
+          ...(linkedKanbanCode ? { linkedKanbanCode } : {}),
+        });
+      }
+      punchList = sanitizedPunches;
+    }
+
+    const version =
+      typeof item.version === 'number' &&
+      Number.isInteger(item.version) &&
+      item.version > 0
+        ? item.version
+        : 1;
+    const updatedAt = readTrimmedString(item.updatedAt) || baseRoom.updatedAt;
+
+    const builtRoom = normalizeRoomChecklistWithTemplate({
+      ...baseRoom,
+      checklist,
+      handovers,
+      punchList,
+      version,
+      updatedAt,
+      specs: finalSpecs,
+    });
+
+    const dedupeKey = code.toUpperCase();
+    if (roomsByKey.has(dedupeKey)) {
+      warnings.push(
+        `Yinelenen mahal kodu (${code}) tespit edildi; dosyadaki son kayıt esas alındı.`,
+      );
+    } else {
+      orderedCodes.push(dedupeKey);
+    }
+    roomsByKey.set(dedupeKey, builtRoom);
+  }
+
+  const rooms = orderedCodes
+    .map((key) => roomsByKey.get(key))
+    .filter((room): room is RoomHandover => Boolean(room));
+
+  return { rooms, errors, warnings };
+}

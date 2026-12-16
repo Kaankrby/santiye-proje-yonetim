@@ -162,6 +162,7 @@ create table if not exists public.room_handovers (
   area_sqm numeric(10,2),
   regime text not null default 'Islak Üretim' check (regime in ('Islak Üretim','Kuru Alan','Soğuk Oda','İdari / Sosyal')),
   record_no text,
+  specs jsonb,
   checklist jsonb not null default '[]'::jsonb,
   handovers jsonb not null default '[]'::jsonb,
   punch_list jsonb not null default '[]'::jsonb,
@@ -170,6 +171,9 @@ create table if not exists public.room_handovers (
   updated_at timestamptz not null default now(),
   unique(project_id, code)
 );
+
+alter table public.room_handovers
+  add column if not exists specs jsonb;
 
 create table if not exists public.project_app_state (
   id uuid primary key default gen_random_uuid(),

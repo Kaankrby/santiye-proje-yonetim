@@ -9,13 +9,17 @@ function safeRead(getter: () => string | undefined): string {
 
 const STATIC_ENV: Record<string, string> = {
   BASE_URL: safeRead(() => import.meta.env.BASE_URL),
+  VITE_BASE_PATH: safeRead(() => import.meta.env.VITE_BASE_PATH),
   VITE_SUPABASE_URL: safeRead(() => import.meta.env.VITE_SUPABASE_URL),
   VITE_SUPABASE_ANON_KEY: safeRead(
     () => import.meta.env.VITE_SUPABASE_ANON_KEY,
   ),
   VITE_PROJECT_CODE: safeRead(() => import.meta.env.VITE_PROJECT_CODE),
+  VITE_PROJECT_NAME: safeRead(() => import.meta.env.VITE_PROJECT_NAME),
+  VITE_PROJECT_LOCATION: safeRead(() => import.meta.env.VITE_PROJECT_LOCATION),
   VITE_APP_NAME: safeRead(() => import.meta.env.VITE_APP_NAME),
   VITE_APP_SHORT_NAME: safeRead(() => import.meta.env.VITE_APP_SHORT_NAME),
+  VITE_APP_SUBTITLE: safeRead(() => import.meta.env.VITE_APP_SUBTITLE),
   VITE_APP_URL: safeRead(() => import.meta.env.VITE_APP_URL),
   VITE_DRIVE_BRIDGE_URL: safeRead(() => import.meta.env.VITE_DRIVE_BRIDGE_URL),
   VITE_DRIVE_BRIDGE_SECRET: safeRead(
@@ -57,11 +61,17 @@ export function resolvePublicAssetUrl(
 export const APP_NAME =
   readEnv('VITE_APP_NAME') || 'Şantiye Proje Yönetim Merkezi';
 
-export const APP_SHORT_NAME =
-  readEnv('VITE_APP_SHORT_NAME') || 'Şantiye Proje';
+export const APP_SHORT_NAME = readEnv('VITE_APP_SHORT_NAME') || 'Şantiye Proje';
 
-export const DEFAULT_PROJECT_CODE =
-  readEnv('VITE_PROJECT_CODE') || 'PROJE-001';
+export const APP_SUBTITLE = readEnv('VITE_APP_SUBTITLE') || 'YÖNETİM MERKEZİ';
+
+export const DEFAULT_PROJECT_CODE = readEnv('VITE_PROJECT_CODE') || 'PROJE-001';
+
+export const DEFAULT_PROJECT_NAME =
+  readEnv('VITE_PROJECT_NAME') || 'Örnek Şantiye — Ticari Tesis Projesi';
+
+export const DEFAULT_PROJECT_LOCATION =
+  readEnv('VITE_PROJECT_LOCATION') || 'İstanbul · Merkez Şantiye';
 
 export function getPortalUrl(): string {
   const configured = readEnv('VITE_APP_URL');

@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-import { resolvePublicAssetUrl } from '../lib/app-config.ts';
+import {
+  APP_SUBTITLE,
+  DEFAULT_PROJECT_LOCATION,
+  DEFAULT_PROJECT_NAME,
+  resolvePublicAssetUrl,
+} from '../lib/app-config.ts';
 
 import {
   buildBoqWorkbookSheets,
@@ -55,9 +60,11 @@ import {
 import { CONFIRMATION_STATUSES, parsePlanFile } from '../lib/plan-import.ts';
 import {
   DEFAULT_PROCUREMENT_PACKAGES,
+  loadProcurementPackages,
   procurementProgressPercent,
 } from '../lib/procurement.ts';
 import {
+  DRAWING_CATALOG_SCHEMA_VERSION,
   DRAWING_FLOORS,
   REVIT_MAIN_CATEGORIES,
   clampHotspotPercent,
@@ -65,10 +72,14 @@ import {
   extractMetadataAndHotspotsFromPdfTextItems,
   findNearestRoomHotspot,
   inferRevitSheetGrouping,
+  isDemoDrawingSheet,
   isLegacyDriveSeedSheet,
   isLocalPublicDrawingPath,
   mergeProjectDrawings,
+  parseDrawingCatalogManifest,
   resolveDrawingAssetUrl,
+  serializeDrawingCatalogManifest,
+  stripDemoDrawingSheets,
 } from '../lib/project-drawings.ts';
 import { buildQrMatrix, buildQrSvgDataUri } from '../lib/qr-svg.ts';
 import {
@@ -89,6 +100,7 @@ import {
 } from '../lib/role-access.ts';
 import {
   APPROVAL_ROLES,
+  ROOM_CATALOG_SCHEMA_VERSION,
   analyzeRoomApprovals,
   analyzeStageApprovals,
   buildRoomCatalogFromSeeds,
@@ -96,8 +108,12 @@ import {
   canApproveHandover,
   computeRoomProgress,
   createDefaultRoomHandover,
+  defaultRoomSpecs,
   nextRoomCode,
   normalizeRoomChecklistWithTemplate,
+  parseRoomCatalogManifest,
+  parseRoomSpecs,
+  serializeRoomCatalogManifest,
 } from '../lib/room-handover.ts';
 import {
   addBusinessDays,
@@ -113,7 +129,11 @@ import {
   mergeProjectDrawings as mergeProjectDrawingsFromStateMerge,
   mergeRoomHandoverConflict,
 } from '../lib/state-merge.ts';
-import { DEFAULT_MANPOWER_LOG, totalHeadcount } from '../lib/site-ops.ts';
+import {
+  DEFAULT_MANPOWER_LOG,
+  loadManpowerLog,
+  totalHeadcount,
+} from '../lib/site-ops.ts';
 import { DEFAULT_DRAWING_SHEETS } from '../lib/sample-drawings-catalog.ts';
 import { SAMPLE_ROOM_SEEDS } from '../lib/sample-rooms-catalog.ts';
 import {
@@ -706,8 +726,7 @@ const delayedTaskB = delayedSchedule.tasks.find(
 );
 assert.ok(delayedTaskB);
 assert.ok(
-  delayedTaskB.forecastStart &&
-    delayedTaskB.forecastStart >= '2026-09-10',
+  delayedTaskB.forecastStart && delayedTaskB.forecastStart >= '2026-09-10',
   `Expected TASK-B forecastStart to shift after delayed TASK-A, got ${delayedTaskB.forecastStart}`,
 );
 assert.ok(
@@ -908,8 +927,11 @@ assert.equal(
   true,
 );
 assert.equal(
-  canActorSignDiscipline('saha@example.com', 'mechanical_coordinator', roleConfig)
-    .allowed,
+  canActorSignDiscipline(
+    'saha@example.com',
+    'mechanical_coordinator',
+    roleConfig,
+  ).allowed,
   false,
 );
 assert.equal(
@@ -1281,10 +1303,7 @@ const kanbanBundle = buildKanbanArchiveBundle({
 });
 assert.equal(kanbanBundle.monthFolder, '2026-12');
 assert.equal(kanbanBundle.mdFileName, '2026-12-14_Saha_Kanban_Ozeti.md');
-assert.equal(
-  kanbanBundle.xlsxFileName,
-  '2026-12-14_Saha_Kanban_Raporu.xlsx',
-);
+assert.equal(kanbanBundle.xlsxFileName, '2026-12-14_Saha_Kanban_Raporu.xlsx');
 assert.equal(kanbanBundle.xlsxSheets.length, 3);
 const kanbanXlsx = buildXlsxBytes(kanbanBundle.xlsxSheets);
 assert.equal(kanbanXlsx[0], 0x50);
@@ -1308,10 +1327,7 @@ const docsBundle = buildDocumentsRegisterBundle({
   ]),
   dateStamp: '2026-12-14',
 });
-assert.equal(
-  docsBundle.mdFileName,
-  '2026-12-14_Belge_ve_Revizyon_Listesi.md',
-);
+assert.equal(docsBundle.mdFileName, '2026-12-14_Belge_ve_Revizyon_Listesi.md');
 assert.equal(
   docsBundle.xlsxFileName,
   '2026-12-14_Belge_ve_Revizyon_Listesi.xlsx',
@@ -1833,7 +1849,9 @@ assert.equal(extractedFenced.ok, true);
 assert.equal(extractJsonFromAiText('geçersiz metin yok json').ok, false);
 
 const targetRoomBefore = roomsWithRichState[0];
-const acl001Before = SAMPLE_FIELD_ISSUES_CATALOG.find((c) => c.code === 'ACL-001');
+const acl001Before = SAMPLE_FIELD_ISSUES_CATALOG.find(
+  (c) => c.code === 'ACL-001',
+);
 assert.ok(acl001Before);
 
 const mergePlan = planAiMasterMerge(extractedFenced.data, {
@@ -1984,7 +2002,10 @@ const sampleRoomCodes = new Set(SAMPLE_ROOM_SEEDS.map((room) => room.code));
 for (const sheet of DEFAULT_DRAWING_SHEETS) {
   assert.equal(isLocalPublicDrawingPath(sheet.storagePath), true);
   await fs.access(path.join(repoRootDir, 'public', sheet.storagePath));
-  assert.equal(Array.isArray(sheet.roomHotspots) && sheet.roomHotspots.length > 0, true);
+  assert.equal(
+    Array.isArray(sheet.roomHotspots) && sheet.roomHotspots.length > 0,
+    true,
+  );
   for (const hotspot of sheet.roomHotspots ?? []) {
     assert.equal(hotspot.xPercent >= 0 && hotspot.xPercent <= 100, true);
     assert.equal(hotspot.yPercent >= 0 && hotspot.yPercent <= 100, true);
@@ -2001,7 +2022,11 @@ assert.equal(
   '/santiye-proje-yonetim/vendor/pdfjs/pdf.min.mjs',
 );
 assert.equal(
-  resolveDrawingAssetUrl('demo-drawings/101-02_zemin_kat_plani.svg', {}, '/santiye-proje-yonetim/'),
+  resolveDrawingAssetUrl(
+    'demo-drawings/101-02_zemin_kat_plani.svg',
+    {},
+    '/santiye-proje-yonetim/',
+  ),
   '/santiye-proje-yonetim/demo-drawings/101-02_zemin_kat_plani.svg',
 );
 assert.equal(
@@ -2352,7 +2377,10 @@ const boqXlsxAscii = Buffer.from(boqXlsxBytes).toString('utf8');
 assert.ok(boqXlsxAscii.includes('Hakedis_Ozeti'));
 assert.ok(boqXlsxAscii.includes('Taseron_Is_Paketleri'));
 assert.ok(boqXlsxAscii.includes('Kat_Bazli_Metraj'));
-const boqWhatsApp = formatBoqWhatsAppSummary(boqCatalogSummary, 'Örnek Şantiye');
+const boqWhatsApp = formatBoqWhatsAppSummary(
+  boqCatalogSummary,
+  'Örnek Şantiye',
+);
 assert.ok(boqWhatsApp.includes('Örnek Şantiye'));
 assert.ok(boqWhatsApp.includes('9 İş Paketi Hakediş Durumu'));
 
@@ -2730,7 +2758,9 @@ for (const tedCode of ['TED-001', 'TED-002']) {
     assert.ok(procItem.targetRoleKeys.includes('isveren'));
   }
 }
-const ted003Item = digestResult.items.find((item) => item.id === 'proc-TED-003');
+const ted003Item = digestResult.items.find(
+  (item) => item.id === 'proc-TED-003',
+);
 assert.ok(ted003Item);
 assert.equal(ted003Item.category, 'procurement_risk');
 assert.equal(ted003Item.severity, 'warning');
@@ -2831,9 +2861,7 @@ assert.ok(
 assert.ok(
   pdfExtraction.extractedHotspots.some((h) => h.roomCode === 'PRJ/201/001'),
 );
-assert.ok(
-  pdfExtraction.extractedHotspots.some((h) => h.roomCode === 'M-101'),
-);
+assert.ok(pdfExtraction.extractedHotspots.some((h) => h.roomCode === 'M-101'));
 assert.equal(pdfExtraction.detectedSheetCode, 'HVAC-201-02');
 assert.equal(pdfExtraction.detectedRevision, 'Rev.03');
 assert.equal(pdfExtraction.detectedFloor, '02 FFL');
@@ -3477,6 +3505,417 @@ assert.equal(
   expectedFirstSyncCode,
 );
 
+// 26. Open-Core White-Label Config Exports
+assert.equal(APP_SUBTITLE, 'YÖNETİM MERKEZİ');
+assert.equal(DEFAULT_PROJECT_NAME, 'Örnek Şantiye — Ticari Tesis Projesi');
+assert.equal(DEFAULT_PROJECT_LOCATION, 'İstanbul · Merkez Şantiye');
+
+// 27. Room Technical Specs Parser, Room Catalog Manifest & Specs Conflict Merge
+assert.equal(parseRoomSpecs(null), null);
+assert.equal(parseRoomSpecs('invalid'), null);
+assert.equal(parseRoomSpecs({}), null);
+assert.equal(parseRoomSpecs({ unknownField: 'abc' }), null);
+
+const partialParsedSpecs = parseRoomSpecs(
+  {
+    profile: 'cold-room',
+    floorFinish: 'Özel poliüretan beton (8 mm)',
+    climateTarget: '+2 °C / +4 °C sabit',
+  },
+  { floor: '1. Kat (01 FFL · +4,16 m)' },
+);
+assert.ok(partialParsedSpecs);
+assert.equal(partialParsedSpecs.profile, 'cold-room');
+assert.equal(partialParsedSpecs.floorKey, '01 FFL');
+assert.equal(partialParsedSpecs.floorFinish, 'Özel poliüretan beton (8 mm)');
+assert.equal(partialParsedSpecs.climateTarget, '+2 °C / +4 °C sabit');
+const coldRoomFallback = defaultRoomSpecs(
+  'cold-room',
+  '1. Kat (01 FFL · +4,16 m)',
+);
+assert.equal(partialParsedSpecs.wallFinish, coldRoomFallback.wallFinish);
+assert.equal(partialParsedSpecs.fireClass, coldRoomFallback.fireClass);
+
+// Wrapped RoomCatalogManifest serialize + parse round-trip
+const customCatalogRoom = createDefaultRoomHandover({
+  code: 'ORNEK/201/010',
+  name: 'Örnek Soğuk Paketleme Odası',
+  floor: '2. Kat (02 FFL · +7,62 m)',
+  areaSqm: 148.5,
+  regime: 'Soğuk Oda',
+  profile: 'cold-room',
+  recordNo: 'TUT-ORNEK-201',
+  specs: {
+    ...defaultRoomSpecs('cold-room', '2. Kat (02 FFL · +7,62 m)'),
+    floorFinish: 'Kaymaz antibakteriyel poliüretan şap',
+    beamClearHeight: '3,95 m net kiriş altı',
+    fireClass: 'EI-120 PIR sandviç panel',
+  },
+});
+customCatalogRoom.checklist[0].status = 'Uygun';
+customCatalogRoom.checklist[0].checkedBy = 'Kalite Mühendisi';
+customCatalogRoom.punchList.push({
+  id: 'punch-catalog-1',
+  phase: 2,
+  description: 'Kapı rezistans kablosu etiketi eksik',
+  owner: 'Elektrik Ekibi',
+  dueDate: '2026-10-28',
+  status: 'Açık',
+  closingNote: '',
+  createdAt: '2026-10-15',
+  photos: [],
+});
+
+const serializedRoomManifest = serializeRoomCatalogManifest(
+  [customCatalogRoom],
+  'ORNEK-PRJ-01',
+);
+const parsedRawRoomManifest = JSON.parse(serializedRoomManifest);
+assert.equal(parsedRawRoomManifest.schemaVersion, ROOM_CATALOG_SCHEMA_VERSION);
+assert.equal(parsedRawRoomManifest.projectCode, 'ORNEK-PRJ-01');
+assert.ok(typeof parsedRawRoomManifest.exportedAt === 'string');
+
+const roundTripRooms = parseRoomCatalogManifest(serializedRoomManifest);
+assert.equal(roundTripRooms.errors.length, 0);
+assert.equal(roundTripRooms.warnings.length, 0);
+assert.equal(roundTripRooms.rooms.length, 1);
+assert.equal(roundTripRooms.rooms[0].code, 'ORNEK/201/010');
+assert.equal(roundTripRooms.rooms[0].recordNo, 'TUT-ORNEK-201');
+assert.equal(
+  roundTripRooms.rooms[0].specs?.floorFinish,
+  'Kaymaz antibakteriyel poliüretan şap',
+);
+assert.equal(
+  roundTripRooms.rooms[0].specs?.beamClearHeight,
+  '3,95 m net kiriş altı',
+);
+assert.equal(
+  roundTripRooms.rooms[0].specs?.fireClass,
+  'EI-120 PIR sandviç panel',
+);
+assert.equal(roundTripRooms.rooms[0].checklist[0].status, 'Uygun');
+assert.equal(roundTripRooms.rooms[0].punchList.length, 1);
+
+// Plain seed array format (flat seed fields + nested specs override + dedupe + validation error)
+const seedArrayJson = JSON.stringify([
+  {
+    code: 'ORNEK/101/005',
+    name: 'Kuru Depo Bölümü',
+    floor: '1. Kat (01 FFL · +4,16 m)',
+    areaSqm: '210,5',
+    regime: 'Kuru Alan',
+    profile: 'dry-production',
+    floorFinish: 'Yüzey sertleştiricili beton (düz)',
+    mepSummary: 'Yüksek raf aydınlatması + duman dedektörü',
+  },
+  {
+    code: 'ORNEK/101/006',
+    name: 'Örnek Laboratuvar',
+    floor: '1. Kat (01 FFL · +4,16 m)',
+    areaSqm: '64,5',
+    profile: 'roof-office',
+    floorFinish: 'Eski düz kaplama',
+    specs: {
+      floorFinish: 'Antistatik PVC kaplama (iç içe öncelikli)',
+      humidityTarget: '%45 ±5 RH',
+    },
+  },
+  {
+    code: 'ORNEK/101/005',
+    name: 'Kuru Depo Bölümü (Güncel)',
+    floor: '1. Kat (01 FFL · +4,16 m)',
+    areaSqm: 215,
+    regime: 'Kuru Alan',
+    profile: 'dry-production',
+    floorFinish: 'Tozumaz epoksi kaplama',
+  },
+  {
+    code: '',
+    name: 'Kodsuz Hatalı Satır',
+  },
+]);
+const parsedSeedArray = parseRoomCatalogManifest(seedArrayJson);
+assert.equal(parsedSeedArray.rooms.length, 2);
+assert.equal(parsedSeedArray.errors.length, 1);
+assert.ok(parsedSeedArray.warnings.some((w) => w.includes('Yinelenen')));
+const dedupedDryRoom = parsedSeedArray.rooms.find(
+  (r) => r.code === 'ORNEK/101/005',
+);
+assert.equal(dedupedDryRoom?.name, 'Kuru Depo Bölümü (Güncel)');
+assert.equal(dedupedDryRoom?.areaSqm, 215);
+assert.equal(dedupedDryRoom?.specs?.floorFinish, 'Tozumaz epoksi kaplama');
+const nestedSpecRoom = parsedSeedArray.rooms.find(
+  (r) => r.code === 'ORNEK/101/006',
+);
+assert.equal(nestedSpecRoom?.areaSqm, 64.5);
+assert.equal(nestedSpecRoom?.regime, 'İdari / Sosyal');
+assert.equal(
+  nestedSpecRoom?.specs?.floorFinish,
+  'Antistatik PVC kaplama (iç içe öncelikli)',
+);
+assert.equal(nestedSpecRoom?.specs?.humidityTarget, '%45 ±5 RH');
+assert.ok((nestedSpecRoom?.checklist.length ?? 0) > 0);
+assert.equal(nestedSpecRoom?.handovers.length, 4);
+
+// Empty/invalid catalog JSON errors
+assert.ok(parseRoomCatalogManifest('').errors.length > 0);
+assert.ok(parseRoomCatalogManifest('{invalid').errors.length > 0);
+assert.ok(
+  parseRoomCatalogManifest(JSON.stringify({ rooms: [] })).errors.length > 0,
+);
+
+// mergeRoomHandoverConflict preserves both DB-stored and locally edited custom specs
+const baseSpecRoom = createDefaultRoomHandover({
+  code: 'ORNEK/301/001',
+  name: 'Örnek Teknik Hacim',
+  floor: '3. Kat (03 FFL · +11,085 m)',
+  areaSqm: 92,
+  regime: 'Islak Üretim',
+  profile: 'wet-production',
+});
+const serverCustomSpecRoom = {
+  ...baseSpecRoom,
+  version: 4,
+  specs: {
+    ...defaultRoomSpecs('wet-production', baseSpecRoom.floor),
+    floorFinish: 'DB özel hijyenik seramik (12 mm)',
+    fireClass: 'EI-120 yangın duvarı',
+  },
+};
+const localGenericDraft = {
+  ...baseSpecRoom,
+  version: 3,
+  specs: defaultRoomSpecs('wet-production', baseSpecRoom.floor),
+};
+const mergedKeepingServerSpecs = mergeRoomHandoverConflict(
+  serverCustomSpecRoom,
+  localGenericDraft,
+);
+assert.equal(
+  mergedKeepingServerSpecs.specs?.floorFinish,
+  'DB özel hijyenik seramik (12 mm)',
+);
+assert.equal(mergedKeepingServerSpecs.specs?.fireClass, 'EI-120 yangın duvarı');
+
+const localEditedSpecDraft = {
+  ...baseSpecRoom,
+  version: 3,
+  specs: {
+    ...defaultRoomSpecs('wet-production', baseSpecRoom.floor),
+    climateTarget: '+14 °C pozitif basınç',
+    mepSummary: 'Özel paslanmaz sifon + çift drenaj hattı',
+  },
+};
+const mergedCombinedSpecs = mergeRoomHandoverConflict(
+  serverCustomSpecRoom,
+  localEditedSpecDraft,
+);
+assert.equal(
+  mergedCombinedSpecs.specs?.floorFinish,
+  'DB özel hijyenik seramik (12 mm)',
+);
+assert.equal(mergedCombinedSpecs.specs?.fireClass, 'EI-120 yangın duvarı');
+assert.equal(mergedCombinedSpecs.specs?.climateTarget, '+14 °C pozitif basınç');
+assert.equal(
+  mergedCombinedSpecs.specs?.mepSummary,
+  'Özel paslanmaz sifon + çift drenaj hattı',
+);
+
+// 28. Drawing Catalog Manifest, Demo Sheet Detection & Live Isolation
+assert.equal(
+  isDemoDrawingSheet({
+    id: 'demo-sheet-101',
+    storagePath: 'projects/ORNEK/drawings/A-101.webp',
+  }),
+  true,
+);
+assert.equal(
+  isDemoDrawingSheet({
+    id: 'sheet-custom-01',
+    storagePath: 'demo-drawings/sample-plan.svg',
+  }),
+  true,
+);
+assert.equal(
+  isDemoDrawingSheet({
+    id: 'sheet-custom-02',
+    storagePath: '/demo-drawings/sample-plan.svg',
+  }),
+  true,
+);
+assert.equal(
+  isDemoDrawingSheet({
+    id: 'sheet-a-101',
+    storagePath: 'projects/ORNEK-PRJ/drawings/A-101-rev02.webp',
+  }),
+  false,
+);
+assert.equal(stripDemoDrawingSheets(DEFAULT_DRAWING_SHEETS).length, 0);
+
+const realDrawingSheet = {
+  id: 'sheet-m-201',
+  code: 'M-201',
+  title: '2. Kat Mekanik Tesisat Planı',
+  floor: '02-KAT',
+  discipline: 'Mekanik',
+  revision: 'Rev.03',
+  updatedAt: '2026-10-20T09:30:00.000Z',
+  storagePath: 'projects/ORNEK-PRJ/drawings/M-201-rev03.webp',
+  thumbStoragePath: 'projects/ORNEK-PRJ/drawings/thumbs/M-201-rev03.webp',
+  width: 3200,
+  height: 2200,
+  fileSizeKb: 480,
+  sourcePdfName: 'ORNEK_M-201_REV03.pdf',
+  sourcePageNumber: 1,
+  mainCategory: 'Mekanik',
+  subCategory: '02 Kat HVAC',
+  sourceTag: 'Revit Paket R03',
+  isArchived: false,
+  roomHotspots: [
+    {
+      roomCode: 'ORNEK/201/010',
+      label: 'Soğuk Paketleme',
+      roomName: 'Örnek Soğuk Paketleme Odası',
+      xPercent: 42.5,
+      yPercent: 120, // should clamp cleanly to 99.5
+    },
+  ],
+  pins: [
+    {
+      id: 'pin-m201-1',
+      xPercent: -5, // should clamp cleanly to 0.5
+      yPercent: 61.2,
+      title: 'Hava kanalı askı revizyonu',
+      note: 'Kiriş altı geçiş kotu kontrol edilecek.',
+      category: 'Çakışma',
+      roomCode: 'ORNEK/201/010',
+      author: 'Mekanik Şefi',
+      createdAt: '2026-10-20T10:00:00.000Z',
+      resolved: false,
+    },
+  ],
+  revisions: [
+    {
+      revision: 'Rev.02',
+      storagePath: 'projects/ORNEK-PRJ/drawings/M-201-rev02.webp',
+      width: 3200,
+      height: 2200,
+      fileSizeKb: 460,
+      sourcePdfName: 'ORNEK_M-201_REV02.pdf',
+      sourcePageNumber: 1,
+      uploadedAt: '2026-10-10T08:00:00.000Z',
+    },
+    {
+      revision: 'Rev.03',
+      storagePath: 'projects/ORNEK-PRJ/drawings/M-201-rev03.webp',
+      thumbStoragePath: 'projects/ORNEK-PRJ/drawings/thumbs/M-201-rev03.webp',
+      width: 3200,
+      height: 2200,
+      fileSizeKb: 480,
+      sourcePdfName: 'ORNEK_M-201_REV03.pdf',
+      sourcePageNumber: 1,
+      uploadedAt: '2026-10-20T09:30:00.000Z',
+    },
+  ],
+};
+
+const demoDrawingSheet = {
+  ...DEFAULT_DRAWING_SHEETS[0],
+  code: 'DEMO-101',
+};
+
+const strippedMixedSheets = stripDemoDrawingSheets([
+  demoDrawingSheet,
+  realDrawingSheet,
+]);
+assert.equal(strippedMixedSheets.length, 1);
+assert.equal(strippedMixedSheets[0].code, 'M-201');
+
+// Serialize & parse wrapped DrawingCatalogManifest with rejectDemoPaths: true
+const mixedDrawingManifestJson = serializeDrawingCatalogManifest(
+  [demoDrawingSheet, realDrawingSheet],
+  'ORNEK-PRJ-01',
+);
+const parsedRawDrawingManifest = JSON.parse(mixedDrawingManifestJson);
+assert.equal(
+  parsedRawDrawingManifest.schemaVersion,
+  DRAWING_CATALOG_SCHEMA_VERSION,
+);
+assert.equal(parsedRawDrawingManifest.projectCode, 'ORNEK-PRJ-01');
+
+const parsedLiveDrawings = parseDrawingCatalogManifest(
+  mixedDrawingManifestJson,
+  { rejectDemoPaths: true },
+);
+assert.equal(parsedLiveDrawings.errors.length, 0);
+assert.equal(parsedLiveDrawings.sheets.length, 1);
+assert.ok(parsedLiveDrawings.warnings.some((w) => w.includes('DEMO-101')));
+const importedRealSheet = parsedLiveDrawings.sheets[0];
+assert.equal(importedRealSheet.code, 'M-201');
+assert.equal(importedRealSheet.mainCategory, 'Mekanik');
+assert.equal(importedRealSheet.subCategory, '02 Kat HVAC');
+assert.equal(importedRealSheet.sourceTag, 'Revit Paket R03');
+assert.equal(importedRealSheet.isArchived, false);
+assert.equal(importedRealSheet.revisions.length, 2);
+assert.equal(importedRealSheet.roomHotspots.length, 1);
+assert.equal(importedRealSheet.roomHotspots[0].xPercent, 42.5);
+assert.equal(importedRealSheet.roomHotspots[0].yPercent, 99.5);
+assert.equal(importedRealSheet.pins.length, 1);
+assert.equal(importedRealSheet.pins[0].xPercent, 0.5);
+assert.equal(importedRealSheet.pins[0].yPercent, 61.2);
+assert.equal(importedRealSheet.pins[0].author, 'Mekanik Şefi');
+assert.equal(importedRealSheet.pins[0].resolved, false);
+
+// Raw array format + rejectDemoPaths: false keeps demo sheets + missing required field reports error
+const parsedRawArrayDrawings = parseDrawingCatalogManifest(
+  JSON.stringify([
+    demoDrawingSheet,
+    { code: 'INVALID-NO-PATH', title: 'Eksik Yol' },
+  ]),
+  { rejectDemoPaths: false },
+);
+assert.equal(parsedRawArrayDrawings.sheets.length, 1);
+assert.equal(parsedRawArrayDrawings.sheets[0].code, 'DEMO-101');
+assert.equal(parsedRawArrayDrawings.errors.length, 1);
+
+// 29. Live-Mode Isolation for Manpower Log & Procurement Packages
+assert.deepEqual(loadManpowerLog({ useDefaults: false }), []);
+assert.equal(loadManpowerLog().length, DEFAULT_MANPOWER_LOG.length);
+assert.deepEqual(loadProcurementPackages({ useDefaults: false }), []);
+assert.equal(
+  loadProcurementPackages().length,
+  DEFAULT_PROCUREMENT_PACKAGES.length,
+);
+
+// Verify browser localStorage behavior (empty storage -> [] when useDefaults: false; real data preserved)
+const originalWindow = globalThis.window;
+try {
+  const storageMap = new Map();
+  globalThis.window = {
+    localStorage: {
+      getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
+      setItem: (key, value) => storageMap.set(key, String(value)),
+      removeItem: (key) => storageMap.delete(key),
+    },
+  };
+  assert.deepEqual(loadManpowerLog({ useDefaults: false }), []);
+  assert.equal(
+    loadManpowerLog({ useDefaults: true }).length,
+    DEFAULT_MANPOWER_LOG.length,
+  );
+  assert.deepEqual(loadProcurementPackages({ useDefaults: false }), []);
+  assert.equal(
+    loadProcurementPackages({ useDefaults: true }).length,
+    DEFAULT_PROCUREMENT_PACKAGES.length,
+  );
+} finally {
+  if (originalWindow === undefined) {
+    delete globalThis.window;
+  } else {
+    globalThis.window = originalWindow;
+  }
+}
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track & bidirectional Punch<->Kanban sync tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync & Open-Core (config, room specs/catalog, drawing manifest, live isolation) tests passed.',
 );

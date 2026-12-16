@@ -1,3 +1,8 @@
+import {
+  DEFAULT_PROJECT_CODE,
+  DEFAULT_PROJECT_LOCATION,
+  DEFAULT_PROJECT_NAME,
+} from './app-config.ts';
 import type {
   ConfirmationImport,
   DocumentImport,
@@ -7,9 +12,9 @@ import type {
 } from './plan-import';
 
 export const demoProject: ProjectImport = {
-  code: 'PROJE-001',
-  name: 'Örnek Şantiye — Ticari Tesis Projesi',
-  location: 'İstanbul · Merkez Şantiye',
+  code: DEFAULT_PROJECT_CODE,
+  name: DEFAULT_PROJECT_NAME,
+  location: DEFAULT_PROJECT_LOCATION,
   client: 'Örnek İşveren',
   manager: 'Proje Yönetim Ekibi',
   startDate: '2026-09-01',

@@ -52,7 +52,7 @@ import {
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { APP_SHORT_NAME } from '@/lib/app-config';
+import { APP_SHORT_NAME, DEFAULT_PROJECT_CODE } from '@/lib/app-config';
 import {
   DRIVE_DOCUMENTS_ROOT_FOLDER_URL,
   buildRoomDriveFloorFolder,
@@ -80,7 +80,9 @@ import {
   isLocalPublicDrawingPath,
   mergeProjectDrawings,
   normalizeDrawingCode,
+  parseDrawingCatalogManifest,
   resolveDrawingAssetUrl,
+  serializeDrawingCatalogManifest,
   type DrawingDiscipline,
   type DrawingFieldPin,
   type DrawingFloor,
@@ -94,6 +96,13 @@ import {
   type RoomHandover,
 } from '@/lib/room-handover';
 import { cn } from '@/lib/utils';
+
+type PendingManifestImport = {
+  fileName: string;
+  sheets: ProjectDrawingSheet[];
+  errors: string[];
+  warnings: string[];
+};
 
 type ViewportState = {
   scale: number | null;
@@ -792,8 +801,12 @@ export function ProjectDrawingsView({
   const [uploadProgressPercent, setUploadProgressPercent] = useState(0);
   const [uploadError, setUploadError] = useState('');
   const [statusMessage, setStatusMessage] = useState('');
+  const [pendingManifestImport, setPendingManifestImport] =
+    useState<PendingManifestImport | null>(null);
+  const [manifestImportBusy, setManifestImportBusy] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const manifestFileInputRef = useRef<HTMLInputElement | null>(null);
   const requestedPathsRef = useRef<Set<string>>(new Set());
   const localObjectUrlsRef = useRef<string[]>([]);
   const pointersRef = useRef<Map<number, PointerPoint>>(new Map());
@@ -802,6 +815,27 @@ export function ProjectDrawingsView({
   const wasPinchRef = useRef(false);
 
   const readOnly = isLive && !canEdit;
+
+  const pendingManifestPreview = useMemo(() => {
+    if (!pendingManifestImport) return null;
+    const existingCodes = new Set(
+      sheets.map((sheet) => normalizeDrawingCode(sheet.code)),
+    );
+    let newCount = 0;
+    let updatedCount = 0;
+    for (const incoming of pendingManifestImport.sheets) {
+      if (existingCodes.has(normalizeDrawingCode(incoming.code))) {
+        updatedCount += 1;
+      } else {
+        newCount += 1;
+      }
+    }
+    return {
+      ...pendingManifestImport,
+      newCount,
+      updatedCount,
+    };
+  }, [pendingManifestImport, sheets]);
 
   const roomByCode = useMemo(() => {
     const map = new Map<string, RoomHandover>();
@@ -1153,10 +1187,7 @@ export function ProjectDrawingsView({
     Boolean(activeRevisionEntry) &&
     activeRevisionEntry?.storagePath !== activeSheet?.storagePath;
 
-  const activeImageUrl = resolveDrawingAssetUrl(
-    displayStoragePath,
-    mergedUrls,
-  );
+  const activeImageUrl = resolveDrawingAssetUrl(displayStoragePath, mergedUrls);
   const isImageBroken = Boolean(
     activeImageUrl && failedImageUrls[activeImageUrl],
   );
@@ -2525,6 +2556,152 @@ export function ProjectDrawingsView({
     }
   }
 
+  function handleExportCatalogJson() {
+    if (sheets.length === 0) return;
+    const jsonText = serializeDrawingCatalogManifest(
+      sheets,
+      DEFAULT_PROJECT_CODE,
+    );
+    const todayStamp = new Date().toISOString().slice(0, 10);
+    const fileName = `pafta-katalogu-${todayStamp}.json`;
+    const blob = new Blob([jsonText], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatusMessage(
+      `${sheets.length} pafta içeren katalog paketi (${fileName}) indirildi.`,
+    );
+  }
+
+  async function handleManifestFileChange(
+    event: ChangeEvent<HTMLInputElement>,
+  ) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || readOnly) return;
+
+    try {
+      const rawText = await file.text();
+      const parsed = parseDrawingCatalogManifest(rawText, {
+        rejectDemoPaths: isLive,
+      });
+      setPendingManifestImport({
+        fileName: file.name,
+        sheets: parsed.sheets,
+        errors: parsed.errors,
+        warnings: parsed.warnings,
+      });
+    } catch (error) {
+      setPendingManifestImport({
+        fileName: file.name,
+        sheets: [],
+        errors: [
+          error instanceof Error
+            ? `Dosya okunamadı: ${error.message}`
+            : 'JSON dosyası okunamadı.',
+        ],
+        warnings: [],
+      });
+    }
+  }
+
+  function handleCancelManifestImport() {
+    if (manifestImportBusy) return;
+    setPendingManifestImport(null);
+  }
+
+  async function handleConfirmManifestImport() {
+    if (
+      readOnly ||
+      manifestImportBusy ||
+      !pendingManifestPreview ||
+      pendingManifestPreview.sheets.length === 0
+    ) {
+      return;
+    }
+
+    setManifestImportBusy(true);
+    try {
+      const incoming = pendingManifestPreview.sheets;
+      const merged = mergeProjectDrawings(incoming, sheets);
+
+      if (onRequestSignedUrls) {
+        const pathsToSign = Array.from(
+          new Set(
+            incoming
+              .flatMap((sheet) => [
+                sheet.storagePath,
+                sheet.thumbStoragePath ?? '',
+                ...(sheet.revisions ?? []).flatMap((rev) => [
+                  rev.storagePath,
+                  rev.thumbStoragePath ?? '',
+                ]),
+              ])
+              .map((path) => path.trim())
+              .filter(
+                (path) =>
+                  Boolean(path) &&
+                  !isLocalPublicDrawingPath(path) &&
+                  !mergedUrls[path],
+              ),
+          ),
+        ).slice(0, 60);
+
+        if (pathsToSign.length > 0) {
+          try {
+            const signed = await onRequestSignedUrls(pathsToSign);
+            if (signed) {
+              setExtraSignedUrls((prev) => ({ ...prev, ...signed }));
+            }
+          } catch {
+            // Existing signed URL effect will retry on demand
+          }
+        }
+      }
+
+      await onUpdateSheets(merged);
+
+      const firstImported =
+        incoming.find((sheet) => !sheet.isArchived) ?? incoming[0];
+      if (firstImported && (!activeSheet || sheets.length === 0)) {
+        const firstGrouping = getSheetRevitGrouping(firstImported);
+        setSelectedCode(firstImported.code);
+        setSelectedRevisionPath('');
+        setViewport({ scale: null, panX: 0, panY: 0, rotation: 0 });
+        setCollapsedGroups((prev) => ({
+          ...prev,
+          [`main:${firstGrouping.mainCategory}`]: false,
+          [`sub:${firstGrouping.mainCategory}::${firstGrouping.subCategory}`]: false,
+        }));
+      }
+
+      setStatusMessage(
+        `Pafta paketi aktarıldı: ${pendingManifestPreview.newCount} yeni pafta, ${pendingManifestPreview.updatedCount} güncellenen revizyon birleştirildi (toplam ${merged.length} pafta).`,
+      );
+      setPendingManifestImport(null);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Pafta paketi kaydedilirken bir hata oluştu.';
+      setPendingManifestImport({
+        fileName: pendingManifestPreview.fileName,
+        sheets: pendingManifestPreview.sheets,
+        warnings: pendingManifestPreview.warnings,
+        errors: [...pendingManifestPreview.errors, message],
+      });
+    } finally {
+      setManifestImportBusy(false);
+    }
+  }
+
   const totalHotspots = useMemo(
     () => visiblePool.reduce((sum, s) => sum + s.roomHotspots.length, 0),
     [visiblePool],
@@ -2685,6 +2862,14 @@ export function ProjectDrawingsView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={manifestFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              onChange={(event) => void handleManifestFileChange(event)}
+              className="hidden"
+              aria-label="Pafta paketi JSON dosyası seç"
+            />
             {DRIVE_DOCUMENTS_ROOT_FOLDER_URL ? (
               <a
                 href={DRIVE_DOCUMENTS_ROOT_FOLDER_URL}
@@ -2696,6 +2881,30 @@ export function ProjectDrawingsView({
                 Drive Arşivi
               </a>
             ) : null}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={sheets.length === 0}
+              onClick={handleExportCatalogJson}
+              title="Mevcut pafta kataloğunu (revizyonlar, mahal etiketleri ve saha iğneleri dahil) JSON olarak indir"
+              className="h-8 border-[#d6e1dc] bg-white px-2.5 text-xs font-semibold text-[#355249] hover:bg-[#f2f8f5]"
+            >
+              <Download className="h-3.5 w-3.5 text-[#236b58]" />
+              JSON Dışa Aktar
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={readOnly || manifestImportBusy}
+              onClick={() => manifestFileInputRef.current?.click()}
+              title="Revit / PDF pafta paketi JSON kataloğunu mevcut paftalarla kayıpsız birleştir"
+              className="h-8 border-[#d6e1dc] bg-white px-2.5 text-xs font-semibold text-[#355249] hover:bg-[#f2f8f5]"
+            >
+              <FileText className="h-3.5 w-3.5 text-[#236b58]" />
+              Paket İçe Aktar (JSON)
+            </Button>
             <Button
               type="button"
               size="sm"
@@ -2730,6 +2939,119 @@ export function ProjectDrawingsView({
               <X className="h-3.5 w-3.5" />
             </button>
           </output>
+        ) : null}
+
+        {pendingManifestPreview ? (
+          <section
+            aria-label="Pafta paketi JSON içe aktarım önizlemesi"
+            className={cn(
+              'mt-3 rounded-xl border px-3.5 py-3 text-xs',
+              pendingManifestPreview.sheets.length > 0
+                ? 'border-[#b9dbc9] bg-[#f2faf6] text-[#1d3e35]'
+                : 'border-[#f0c7bd] bg-[#fff3f0] text-[#8d3322]',
+            )}
+          >
+            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge
+                    variant="outline"
+                    className="border-[#c5ded3] bg-white text-[10px] font-bold text-[#235446]"
+                  >
+                    {pendingManifestPreview.fileName}
+                  </Badge>
+                  {pendingManifestPreview.sheets.length > 0 ? (
+                    <span className="font-bold text-[#18352e]">
+                      {pendingManifestPreview.newCount} yeni pafta,{' '}
+                      {pendingManifestPreview.updatedCount} güncellenecek
+                      revizyon, mevcut iğneler &amp; revizyon geçmişi korunur
+                    </span>
+                  ) : (
+                    <span className="font-bold text-[#8d3322]">
+                      Aktarılacak geçerli pafta bulunamadı
+                    </span>
+                  )}
+                </div>
+
+                {pendingManifestPreview.warnings.length > 0 ? (
+                  <div className="rounded-lg border border-[#efd4a0] bg-[#fff8e9] px-2.5 py-1.5 text-[11px] text-[#7c4e12]">
+                    <p className="font-semibold">
+                      Uyarılar ({pendingManifestPreview.warnings.length}):
+                    </p>
+                    <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                      {pendingManifestPreview.warnings
+                        .slice(0, 4)
+                        .map((warning, index) => (
+                          <li key={`manifest-warn-${index}-${warning}`}>
+                            {warning}
+                          </li>
+                        ))}
+                    </ul>
+                    {pendingManifestPreview.warnings.length > 4 ? (
+                      <p className="mt-0.5 font-semibold">
+                        +{pendingManifestPreview.warnings.length - 4} diğer
+                        uyarı
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {pendingManifestPreview.errors.length > 0 ? (
+                  <div className="rounded-lg border border-[#f2c6bc] bg-[#fff2ef] px-2.5 py-1.5 text-[11px] text-[#9b3422]">
+                    <p className="font-semibold">
+                      Hatalar ({pendingManifestPreview.errors.length}):
+                    </p>
+                    <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                      {pendingManifestPreview.errors
+                        .slice(0, 4)
+                        .map((errorMsg, index) => (
+                          <li key={`manifest-err-${index}-${errorMsg}`}>
+                            {errorMsg}
+                          </li>
+                        ))}
+                    </ul>
+                    {pendingManifestPreview.errors.length > 4 ? (
+                      <p className="mt-0.5 font-semibold">
+                        +{pendingManifestPreview.errors.length - 4} diğer hata
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {pendingManifestPreview.sheets.length > 0 ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={readOnly || manifestImportBusy}
+                    onClick={() => void handleConfirmManifestImport()}
+                    className="h-8 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a]"
+                  >
+                    {manifestImportBusy ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                    )}
+                    {manifestImportBusy
+                      ? 'Aktarılıyor…'
+                      : 'İçe Aktarımı Onayla'}
+                  </Button>
+                ) : null}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={manifestImportBusy}
+                  onClick={handleCancelManifestImport}
+                  className="h-8 border-[#d0ddd8] bg-white text-xs font-semibold text-[#355249] hover:bg-[#f2f8f5]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  {pendingManifestPreview.sheets.length > 0 ? 'İptal' : 'Kapat'}
+                </Button>
+              </div>
+            </div>
+          </section>
         ) : null}
 
         {/* Search + Floor & Discipline Filters */}
@@ -4286,15 +4608,28 @@ export function ProjectDrawingsView({
                 </p>
               </div>
               {!readOnly ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={handleOpenUploadModal}
-                  className="bg-[#236b58] text-white hover:bg-[#1d594a]"
-                >
-                  <Upload className="h-3.5 w-3.5" />
-                  Yeni Proje / PDF Yükle
-                </Button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleOpenUploadModal}
+                    className="bg-[#236b58] text-white hover:bg-[#1d594a]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Yeni Proje / PDF Yükle
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={manifestImportBusy}
+                    onClick={() => manifestFileInputRef.current?.click()}
+                    className="border-[#d6e1dc] bg-white text-xs font-semibold text-[#355249] hover:bg-[#f2f8f5]"
+                  >
+                    <FileText className="h-3.5 w-3.5 text-[#236b58]" />
+                    Paket İçe Aktar (JSON)
+                  </Button>
+                </div>
               ) : null}
             </div>
           )}

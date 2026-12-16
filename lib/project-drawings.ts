@@ -610,6 +610,20 @@ export function isLocalPublicDrawingPath(
   );
 }
 
+export function isDemoDrawingSheet(
+  sheet: Pick<ProjectDrawingSheet, 'id' | 'storagePath'>,
+): boolean {
+  const id = String(sheet?.id ?? '').trim();
+  const storagePath = String(sheet?.storagePath ?? '').trim();
+  return id.startsWith('demo-sheet-') || isLocalPublicDrawingPath(storagePath);
+}
+
+export function stripDemoDrawingSheets(
+  sheets: readonly ProjectDrawingSheet[],
+): ProjectDrawingSheet[] {
+  return sheets.filter((sheet) => Boolean(sheet) && !isDemoDrawingSheet(sheet));
+}
+
 export function resolveDrawingAssetUrl(
   storagePath: string | undefined,
   signedUrls: Record<string, string>,
@@ -1589,4 +1603,673 @@ export async function convertFileToDrawingWebpPages(
   }
 
   return pages;
+}
+
+export const DRAWING_CATALOG_SCHEMA_VERSION = 1;
+
+export type DrawingCatalogManifest = {
+  schemaVersion: number;
+  projectCode?: string;
+  exportedAt: string;
+  sourceTag?: string;
+  sheets: ProjectDrawingSheet[];
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function readFiniteNumber(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function makeDeterministicDrawingSheetId(code: string): string {
+  const slug = normalizeDrawingCode(code)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return `sheet-${slug || 'pafta'}`;
+}
+
+function cloneDrawingSheetForManifest(
+  sheet: ProjectDrawingSheet,
+): ProjectDrawingSheet {
+  const cloned: ProjectDrawingSheet = {
+    id: sheet.id.trim(),
+    code: sheet.code.trim(),
+    title: sheet.title.trim(),
+    floor: sheet.floor,
+    discipline: sheet.discipline,
+    revision: sheet.revision.trim(),
+    updatedAt: sheet.updatedAt,
+    storagePath: sheet.storagePath.trim(),
+    width: sheet.width,
+    height: sheet.height,
+    fileSizeKb: sheet.fileSizeKb,
+    sourcePdfName: sheet.sourcePdfName,
+    sourcePageNumber: sheet.sourcePageNumber,
+    roomHotspots: (sheet.roomHotspots ?? []).map(cloneHotspot),
+    pins: (sheet.pins ?? []).map(clonePin),
+    revisions: (sheet.revisions ?? []).map((rev) => ({ ...rev })),
+  };
+
+  if (sheet.thumbStoragePath?.trim()) {
+    cloned.thumbStoragePath = sheet.thumbStoragePath.trim();
+  }
+  if (sheet.driveUrl?.trim()) {
+    cloned.driveUrl = sheet.driveUrl.trim();
+  }
+  if (typeof sheet.isArchived === 'boolean') {
+    cloned.isArchived = sheet.isArchived;
+  }
+  if (sheet.sourceTag?.trim()) {
+    cloned.sourceTag = sheet.sourceTag.trim();
+  }
+  if (sheet.mainCategory?.trim()) {
+    cloned.mainCategory = sheet.mainCategory.trim();
+  }
+  if (sheet.subCategory?.trim()) {
+    cloned.subCategory = sheet.subCategory.trim();
+  }
+
+  return cloned;
+}
+
+export function serializeDrawingCatalogManifest(
+  sheets: readonly ProjectDrawingSheet[],
+  projectCode?: string,
+): string {
+  const normalizedSheets = sheets.map(cloneDrawingSheetForManifest);
+  const cleanProjectCode = readNonEmptyString(projectCode);
+
+  const uniqueSourceTags = new Set(
+    normalizedSheets
+      .map((sheet) => sheet.sourceTag?.trim())
+      .filter((tag): tag is string => Boolean(tag)),
+  );
+  const sharedSourceTag =
+    uniqueSourceTags.size === 1 &&
+    normalizedSheets.every((sheet) => Boolean(sheet.sourceTag?.trim()))
+      ? Array.from(uniqueSourceTags)[0]
+      : undefined;
+
+  const manifest: DrawingCatalogManifest = {
+    schemaVersion: DRAWING_CATALOG_SCHEMA_VERSION,
+    ...(cleanProjectCode ? { projectCode: cleanProjectCode } : {}),
+    exportedAt: new Date().toISOString(),
+    ...(sharedSourceTag ? { sourceTag: sharedSourceTag } : {}),
+    sheets: normalizedSheets,
+  };
+
+  return JSON.stringify(manifest, null, 2);
+}
+
+function parseManifestPhoto(
+  raw: unknown,
+  fallbackAuthor: string,
+  fallbackAddedAt: string,
+): FieldPhotoAttachment | null {
+  if (!isRecord(raw)) return null;
+  const id = readNonEmptyString(raw.id);
+  if (!id) return null;
+
+  const dataUrl = typeof raw.dataUrl === 'string' ? raw.dataUrl.trim() : '';
+  const driveUrl = readNonEmptyString(raw.driveUrl);
+  if (!dataUrl && !driveUrl) return null;
+
+  const photo: FieldPhotoAttachment = {
+    id,
+    dataUrl,
+    caption: typeof raw.caption === 'string' ? raw.caption.trim() : '',
+    addedBy: readNonEmptyString(raw.addedBy) ?? fallbackAuthor,
+    addedAt: readNonEmptyString(raw.addedAt) ?? fallbackAddedAt,
+  };
+
+  const driveFileId = readNonEmptyString(raw.driveFileId);
+  if (driveFileId) photo.driveFileId = driveFileId;
+  if (driveUrl) photo.driveUrl = driveUrl;
+  const driveFolderUrl = readNonEmptyString(raw.driveFolderUrl);
+  if (driveFolderUrl) photo.driveFolderUrl = driveFolderUrl;
+  if (
+    raw.driveStatus === 'synced' ||
+    raw.driveStatus === 'local' ||
+    raw.driveStatus === 'failed'
+  ) {
+    photo.driveStatus = raw.driveStatus;
+  }
+  const driveError = readNonEmptyString(raw.driveError);
+  if (driveError) photo.driveError = driveError;
+
+  return photo;
+}
+
+function parseManifestHotspots(
+  raw: unknown,
+  sheetCode: string,
+  warnings: string[],
+): DrawingRoomHotspot[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    warnings.push(
+      `${sheetCode}: roomHotspots alanı dizi olmadığı için yok sayıldı.`,
+    );
+    return [];
+  }
+
+  const byRoom = new Map<string, DrawingRoomHotspot>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (!isRecord(entry)) {
+      warnings.push(
+        `${sheetCode}: Geçersiz mahal etiketi (#${i + 1}) atlandı.`,
+      );
+      continue;
+    }
+    const rawRoomCode = readNonEmptyString(entry.roomCode);
+    if (!rawRoomCode) {
+      warnings.push(
+        `${sheetCode}: roomCode eksik mahal etiketi (#${i + 1}) atlandı.`,
+      );
+      continue;
+    }
+
+    const roomCode = rawRoomCode.toUpperCase();
+    const xRaw = readFiniteNumber(entry.xPercent);
+    const yRaw = readFiniteNumber(entry.yPercent);
+    const hotspot: DrawingRoomHotspot = {
+      roomCode,
+      xPercent: clampHotspotPercent(xRaw ?? Number.NaN),
+      yPercent: clampHotspotPercent(yRaw ?? Number.NaN),
+    };
+
+    const label = readNonEmptyString(entry.label);
+    if (label) hotspot.label = label;
+    const roomName = readNonEmptyString(entry.roomName);
+    if (roomName) hotspot.roomName = roomName;
+
+    byRoom.set(roomCode, hotspot);
+  }
+
+  return Array.from(byRoom.values());
+}
+
+function parseManifestPins(
+  raw: unknown,
+  sheetCode: string,
+  fallbackDate: string,
+  warnings: string[],
+): DrawingFieldPin[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    warnings.push(`${sheetCode}: pins alanı dizi olmadığı için yok sayıldı.`);
+    return [];
+  }
+
+  const byId = new Map<string, DrawingFieldPin>();
+  const codeSlug = normalizeDrawingCode(sheetCode)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-');
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (!isRecord(entry)) {
+      warnings.push(`${sheetCode}: Geçersiz saha iğnesi (#${i + 1}) atlandı.`);
+      continue;
+    }
+
+    const title = readNonEmptyString(entry.title);
+    if (!title) {
+      warnings.push(
+        `${sheetCode}: Başlığı eksik saha iğnesi (#${i + 1}) atlandı.`,
+      );
+      continue;
+    }
+
+    const id = readNonEmptyString(entry.id) ?? `pin-${codeSlug}-${i + 1}`;
+    const xRaw = readFiniteNumber(entry.xPercent);
+    const yRaw = readFiniteNumber(entry.yPercent);
+    const author = readNonEmptyString(entry.author) ?? 'İçe Aktarım';
+    const createdAt = readNonEmptyString(entry.createdAt) ?? fallbackDate;
+
+    const pin: DrawingFieldPin = {
+      id,
+      xPercent: clampHotspotPercent(xRaw ?? Number.NaN),
+      yPercent: clampHotspotPercent(yRaw ?? Number.NaN),
+      title,
+      author,
+      createdAt,
+      resolved: Boolean(entry.resolved),
+    };
+
+    const note = readNonEmptyString(entry.note);
+    if (note) pin.note = note;
+    const category = readNonEmptyString(entry.category);
+    if (category) pin.category = category;
+    const roomCode = readNonEmptyString(entry.roomCode);
+    if (roomCode) pin.roomCode = roomCode.toUpperCase();
+    const updatedAt = readNonEmptyString(entry.updatedAt);
+    if (updatedAt) pin.updatedAt = updatedAt;
+    const resolvedBy = readNonEmptyString(entry.resolvedBy);
+    if (resolvedBy) pin.resolvedBy = resolvedBy;
+    if (entry.resolvedAt === null) {
+      pin.resolvedAt = null;
+    } else {
+      const resolvedAt = readNonEmptyString(entry.resolvedAt);
+      if (resolvedAt) pin.resolvedAt = resolvedAt;
+    }
+    const linkedKanbanCode = readNonEmptyString(entry.linkedKanbanCode);
+    if (linkedKanbanCode) pin.linkedKanbanCode = linkedKanbanCode;
+    const linkedPunchId = readNonEmptyString(entry.linkedPunchId);
+    if (linkedPunchId) pin.linkedPunchId = linkedPunchId;
+
+    if (Array.isArray(entry.photos)) {
+      const photos = entry.photos
+        .map((photo) => parseManifestPhoto(photo, author, createdAt))
+        .filter((photo): photo is FieldPhotoAttachment => Boolean(photo));
+      if (photos.length > 0) {
+        pin.photos = photos;
+      }
+    }
+
+    byId.set(id, pin);
+  }
+
+  return Array.from(byId.values());
+}
+
+function parseManifestRevisions(
+  raw: unknown,
+  sheetContext: {
+    code: string;
+    revision: string;
+    storagePath: string;
+    thumbStoragePath?: string;
+    width: number;
+    height: number;
+    fileSizeKb: number;
+    sourcePdfName: string;
+    sourcePageNumber: number;
+    driveUrl?: string;
+    updatedAt: string;
+    sourceTag?: string;
+  },
+  rejectDemoPaths: boolean,
+  warnings: string[],
+): DrawingRevisionEntry[] {
+  const byPath = new Map<string, DrawingRevisionEntry>();
+
+  if (Array.isArray(raw)) {
+    for (let i = 0; i < raw.length; i += 1) {
+      const entry = raw[i];
+      if (!isRecord(entry)) {
+        warnings.push(
+          `${sheetContext.code}: Geçersiz revizyon kaydı (#${i + 1}) atlandı.`,
+        );
+        continue;
+      }
+
+      const revStoragePath = readNonEmptyString(entry.storagePath);
+      if (!revStoragePath) {
+        warnings.push(
+          `${sheetContext.code}: storagePath eksik revizyon (#${i + 1}) atlandı.`,
+        );
+        continue;
+      }
+
+      if (rejectDemoPaths && isLocalPublicDrawingPath(revStoragePath)) {
+        warnings.push(
+          `${sheetContext.code}: Demo/yerel revizyon yolu (${revStoragePath}) canlı projede atlandı.`,
+        );
+        continue;
+      }
+
+      const revEntry: DrawingRevisionEntry = {
+        revision: readNonEmptyString(entry.revision) ?? sheetContext.revision,
+        storagePath: revStoragePath,
+        uploadedBy:
+          readNonEmptyString(entry.uploadedBy) ??
+          sheetContext.sourceTag ??
+          'Katalog İçe Aktarım',
+        uploadedAt:
+          readNonEmptyString(entry.uploadedAt) ?? sheetContext.updatedAt,
+      };
+
+      const revThumb = readNonEmptyString(entry.thumbStoragePath);
+      if (revThumb) {
+        if (rejectDemoPaths && isLocalPublicDrawingPath(revThumb)) {
+          warnings.push(
+            `${sheetContext.code}: Demo/yerel küçük önizleme yolu (${revThumb}) kaldırıldı.`,
+          );
+        } else {
+          revEntry.thumbStoragePath = revThumb;
+        }
+      }
+
+      const width = readFiniteNumber(entry.width);
+      if (width !== undefined && width > 0) revEntry.width = Math.round(width);
+      const height = readFiniteNumber(entry.height);
+      if (height !== undefined && height > 0) {
+        revEntry.height = Math.round(height);
+      }
+      const fileSizeKb = readFiniteNumber(entry.fileSizeKb);
+      if (fileSizeKb !== undefined && fileSizeKb >= 0) {
+        revEntry.fileSizeKb = Math.round(fileSizeKb);
+      }
+      const sourcePdfName = readNonEmptyString(entry.sourcePdfName);
+      if (sourcePdfName) revEntry.sourcePdfName = sourcePdfName;
+      const sourcePageNumber = readFiniteNumber(entry.sourcePageNumber);
+      if (sourcePageNumber !== undefined && sourcePageNumber >= 1) {
+        revEntry.sourcePageNumber = Math.round(sourcePageNumber);
+      }
+      const driveUrl = readNonEmptyString(entry.driveUrl);
+      if (driveUrl) revEntry.driveUrl = driveUrl;
+      const note = readNonEmptyString(entry.note);
+      if (note) revEntry.note = note;
+
+      byPath.set(revStoragePath, revEntry);
+    }
+  } else if (raw !== undefined && raw !== null) {
+    warnings.push(
+      `${sheetContext.code}: revisions alanı dizi olmadığı için mevcut pafta yolundan oluşturuldu.`,
+    );
+  }
+
+  if (byPath.size === 0) {
+    const baseline: DrawingRevisionEntry = {
+      revision: sheetContext.revision,
+      storagePath: sheetContext.storagePath,
+      width: sheetContext.width,
+      height: sheetContext.height,
+      fileSizeKb: sheetContext.fileSizeKb,
+      sourcePdfName: sheetContext.sourcePdfName,
+      sourcePageNumber: sheetContext.sourcePageNumber,
+      uploadedBy: sheetContext.sourceTag ?? 'Katalog İçe Aktarım',
+      uploadedAt: sheetContext.updatedAt,
+    };
+    if (sheetContext.thumbStoragePath) {
+      baseline.thumbStoragePath = sheetContext.thumbStoragePath;
+    }
+    if (sheetContext.driveUrl) {
+      baseline.driveUrl = sheetContext.driveUrl;
+    }
+    byPath.set(sheetContext.storagePath, baseline);
+  }
+
+  return Array.from(byPath.values());
+}
+
+export function parseDrawingCatalogManifest(
+  rawJson: string,
+  options?: { rejectDemoPaths?: boolean },
+): {
+  sheets: ProjectDrawingSheet[];
+  errors: string[];
+  warnings: string[];
+} {
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  const rejectDemoPaths = Boolean(options?.rejectDemoPaths);
+
+  const cleaned = String(rawJson ?? '')
+    .replace(/^\uFEFF/, '')
+    .trim();
+  if (!cleaned) {
+    return {
+      sheets: [],
+      errors: ['JSON içeriği boş.'],
+      warnings,
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned) as unknown;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'Sözdizimi hatası';
+    return {
+      sheets: [],
+      errors: [`Geçersiz JSON dosyası: ${detail}`],
+      warnings,
+    };
+  }
+
+  let rawSheets: unknown[];
+  let manifestSourceTag: string | undefined;
+
+  if (Array.isArray(parsed)) {
+    rawSheets = parsed;
+  } else if (isRecord(parsed) && Array.isArray(parsed.sheets)) {
+    rawSheets = parsed.sheets;
+    manifestSourceTag = readNonEmptyString(parsed.sourceTag);
+    const schemaVersion = readFiniteNumber(parsed.schemaVersion);
+    if (
+      schemaVersion !== undefined &&
+      schemaVersion > DRAWING_CATALOG_SCHEMA_VERSION
+    ) {
+      warnings.push(
+        `Manifest şema sürümü (v${schemaVersion}) güncel sürümden (v${DRAWING_CATALOG_SCHEMA_VERSION}) yeni; uyumlu alanlar aktarılacak.`,
+      );
+    }
+  } else {
+    return {
+      sheets: [],
+      errors: [
+        'JSON dosyası bir pafta dizisi veya { sheets: [...] } manifest nesnesi olmalıdır.',
+      ],
+      warnings,
+    };
+  }
+
+  if (rawSheets.length === 0) {
+    return {
+      sheets: [],
+      errors: ['Manifest içinde pafta kaydı bulunamadı.'],
+      warnings,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const orderedKeys: string[] = [];
+  const byCode = new Map<string, ProjectDrawingSheet>();
+
+  for (let idx = 0; idx < rawSheets.length; idx += 1) {
+    const item = rawSheets[idx];
+    if (!isRecord(item)) {
+      errors.push(`Kayıt #${idx + 1}: Geçersiz pafta nesnesi.`);
+      continue;
+    }
+
+    const code = readNonEmptyString(item.code);
+    const title = readNonEmptyString(item.title);
+    const storagePath = readNonEmptyString(item.storagePath);
+
+    const missingFields: string[] = [];
+    if (!code) missingFields.push('code');
+    if (!title) missingFields.push('title');
+    if (!storagePath) missingFields.push('storagePath');
+
+    if (missingFields.length > 0 || !code || !title || !storagePath) {
+      errors.push(
+        `Kayıt #${idx + 1}${code ? ` (${code})` : ''}: Zorunlu alanlar eksik (${missingFields.join(', ')}).`,
+      );
+      continue;
+    }
+
+    const id =
+      readNonEmptyString(item.id) ?? makeDeterministicDrawingSheetId(code);
+
+    if (rejectDemoPaths && isDemoDrawingSheet({ id, storagePath })) {
+      warnings.push(
+        `${code}: Demo/yerel pafta yolu (${storagePath}) canlı projede reddedildiği için atlandı.`,
+      );
+      continue;
+    }
+
+    const rawFloor = readNonEmptyString(item.floor);
+    let floor: DrawingFloor;
+    if (rawFloor && DRAWING_FLOORS.includes(rawFloor as DrawingFloor)) {
+      floor = rawFloor as DrawingFloor;
+    } else {
+      floor = inferDrawingFloorFromText(
+        [rawFloor, code, title].filter(Boolean).join(' '),
+      );
+      if (rawFloor) {
+        warnings.push(
+          `${code}: Bilinmeyen kat "${rawFloor}", "${floor}" olarak eşleştirildi.`,
+        );
+      }
+    }
+
+    const rawDiscipline = readNonEmptyString(item.discipline);
+    let discipline: DrawingDiscipline;
+    if (
+      rawDiscipline &&
+      DRAWING_DISCIPLINES.includes(rawDiscipline as DrawingDiscipline)
+    ) {
+      discipline = rawDiscipline as DrawingDiscipline;
+    } else {
+      discipline = inferDrawingDisciplineFromText(
+        [rawDiscipline, code, title].filter(Boolean).join(' '),
+      );
+      if (rawDiscipline) {
+        warnings.push(
+          `${code}: Bilinmeyen disiplin "${rawDiscipline}", "${discipline}" olarak eşleştirildi.`,
+        );
+      }
+    }
+
+    const revision = readNonEmptyString(item.revision) ?? 'Rev.01';
+    const updatedAt = readNonEmptyString(item.updatedAt) ?? nowIso;
+
+    const rawWidth = readFiniteNumber(item.width);
+    const width =
+      rawWidth !== undefined && rawWidth > 0 ? Math.round(rawWidth) : 2400;
+    const rawHeight = readFiniteNumber(item.height);
+    const height =
+      rawHeight !== undefined && rawHeight > 0 ? Math.round(rawHeight) : 1600;
+    const rawFileSizeKb = readFiniteNumber(item.fileSizeKb);
+    const fileSizeKb =
+      rawFileSizeKb !== undefined && rawFileSizeKb >= 0
+        ? Math.round(rawFileSizeKb)
+        : 0;
+
+    const sourcePdfName =
+      readNonEmptyString(item.sourcePdfName) ?? `${code}.pdf`;
+    const rawPageNumber = readFiniteNumber(item.sourcePageNumber);
+    const sourcePageNumber =
+      rawPageNumber !== undefined && rawPageNumber >= 1
+        ? Math.round(rawPageNumber)
+        : 1;
+
+    let thumbStoragePath = readNonEmptyString(item.thumbStoragePath);
+    if (
+      thumbStoragePath &&
+      rejectDemoPaths &&
+      isLocalPublicDrawingPath(thumbStoragePath)
+    ) {
+      warnings.push(
+        `${code}: Demo/yerel küçük önizleme yolu (${thumbStoragePath}) kaldırıldı.`,
+      );
+      thumbStoragePath = undefined;
+    }
+
+    const driveUrl = readNonEmptyString(item.driveUrl);
+    const sourceTag = readNonEmptyString(item.sourceTag) ?? manifestSourceTag;
+    const mainCategory = readNonEmptyString(item.mainCategory);
+    const subCategory = readNonEmptyString(item.subCategory);
+    const isArchived =
+      typeof item.isArchived === 'boolean' ? item.isArchived : undefined;
+
+    const roomHotspots = parseManifestHotspots(
+      item.roomHotspots,
+      code,
+      warnings,
+    );
+    const pins = parseManifestPins(item.pins, code, updatedAt, warnings);
+    const revisions = parseManifestRevisions(
+      item.revisions,
+      {
+        code,
+        revision,
+        storagePath,
+        thumbStoragePath,
+        width,
+        height,
+        fileSizeKb,
+        sourcePdfName,
+        sourcePageNumber,
+        driveUrl,
+        updatedAt,
+        sourceTag,
+      },
+      rejectDemoPaths,
+      warnings,
+    );
+
+    const normalizedSheet: ProjectDrawingSheet = {
+      id,
+      code,
+      title,
+      floor,
+      discipline,
+      revision,
+      updatedAt,
+      storagePath,
+      width,
+      height,
+      fileSizeKb,
+      sourcePdfName,
+      sourcePageNumber,
+      roomHotspots,
+      pins,
+      revisions,
+    };
+
+    if (thumbStoragePath) normalizedSheet.thumbStoragePath = thumbStoragePath;
+    if (driveUrl) normalizedSheet.driveUrl = driveUrl;
+    if (typeof isArchived === 'boolean') {
+      normalizedSheet.isArchived = isArchived;
+    }
+    if (sourceTag) normalizedSheet.sourceTag = sourceTag;
+    if (mainCategory) normalizedSheet.mainCategory = mainCategory;
+    if (subCategory) normalizedSheet.subCategory = subCategory;
+
+    const key = normalizeDrawingCode(code);
+    const existing = byCode.get(key);
+    if (!existing) {
+      orderedKeys.push(key);
+      byCode.set(key, normalizedSheet);
+    } else {
+      warnings.push(
+        `${code}: Manifest içinde yinelenen pafta kodu birleştirildi.`,
+      );
+      byCode.set(key, mergeSingleDrawingSheet(existing, normalizedSheet));
+    }
+  }
+
+  const sheets = orderedKeys
+    .map((key) => byCode.get(key))
+    .filter((sheet): sheet is ProjectDrawingSheet => Boolean(sheet));
+
+  return {
+    sheets,
+    errors,
+    warnings,
+  };
 }

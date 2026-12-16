@@ -54,13 +54,19 @@ jobs:
           tags: |
             ${{ env.IMAGE_NAME }}:latest
             ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          # Güvenlik: Özel Supabase veya VITE_DRIVE_BRIDGE_SECRET değerlerini
+          # yalnızca private depo/private GHCR paketinde tanımlayın (bkz. docs/OPEN_CORE_DAGITIM.md).
           build-args: |
             VITE_SUPABASE_URL=${{ secrets.VITE_SUPABASE_URL }}
             VITE_SUPABASE_ANON_KEY=${{ secrets.VITE_SUPABASE_ANON_KEY }}
             VITE_PROJECT_CODE=${{ vars.VITE_PROJECT_CODE || 'PROJE-001' }}
+            VITE_PROJECT_NAME=${{ vars.VITE_PROJECT_NAME || 'Örnek Şantiye — Ticari Tesis Projesi' }}
+            VITE_PROJECT_LOCATION=${{ vars.VITE_PROJECT_LOCATION || 'İstanbul · Merkez Şantiye' }}
             VITE_APP_NAME=${{ vars.VITE_APP_NAME || 'Şantiye Proje Yönetim Merkezi' }}
             VITE_APP_SHORT_NAME=${{ vars.VITE_APP_SHORT_NAME || 'Şantiye Proje' }}
+            VITE_APP_SUBTITLE=${{ vars.VITE_APP_SUBTITLE || 'YÖNETİM MERKEZİ' }}
             VITE_APP_URL=${{ vars.VITE_APP_URL }}
+            VITE_BASE_PATH=${{ vars.VITE_BASE_PATH || '/' }}
             VITE_DRIVE_BRIDGE_URL=${{ secrets.VITE_DRIVE_BRIDGE_URL }}
             VITE_DRIVE_BRIDGE_SECRET=${{ secrets.VITE_DRIVE_BRIDGE_SECRET }}
             VITE_DRIVE_ROOT_URL=${{ vars.VITE_DRIVE_ROOT_URL }}

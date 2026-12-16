@@ -135,6 +135,7 @@ import {
 } from '@/lib/procurement';
 import {
   isLocalPublicDrawingPath,
+  stripDemoDrawingSheets,
   type ProjectDrawingSheet,
 } from '@/lib/project-drawings';
 import {
@@ -153,7 +154,11 @@ import {
   type DisciplineRoleAssignment,
   type RoleLockConfig,
 } from '@/lib/role-access';
-import { APP_SHORT_NAME, resolvePublicAssetUrl } from '@/lib/app-config';
+import {
+  APP_SHORT_NAME,
+  APP_SUBTITLE,
+  resolvePublicAssetUrl,
+} from '@/lib/app-config';
 import {
   buildRoomCatalogFromSeeds,
   canActorFastTrackHandover,
@@ -180,6 +185,7 @@ import {
   applyLiveAiTaskUpdates,
   bulkSeedLiveConfirmations,
   bulkSeedLiveRoomHandovers,
+  bulkUpsertLiveRoomHandovers,
   createLiveDrawingSignedUrls,
   createLiveRoomHandover,
   deleteLiveAllowedEditor,
@@ -353,6 +359,24 @@ function makePinPunchId(): string {
   return `punch-pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function isDemoManpowerEntry(entry: DailyManpowerEntry): boolean {
+  return DEFAULT_MANPOWER_LOG.some(
+    (demo) =>
+      demo.date === entry.date &&
+      demo.weather === entry.weather &&
+      demo.note === entry.note,
+  );
+}
+
+function isDemoProcurementPackage(pkg: ProcurementPackage): boolean {
+  return DEFAULT_PROCUREMENT_PACKAGES.some(
+    (demo) =>
+      demo.code === pkg.code &&
+      demo.title === pkg.title &&
+      demo.fieldNote === pkg.fieldNote,
+  );
+}
+
 export default function Home() {
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
   const [weeklyAiPanel, setWeeklyAiPanel] = useState<{
@@ -434,16 +458,16 @@ export default function Home() {
   );
   const [syncingOffline, setSyncingOffline] = useState(false);
   const [manpowerEntries, setManpowerEntries] = useState<DailyManpowerEntry[]>(
-    () => loadManpowerLog(),
+    () => loadManpowerLog({ useDefaults: !supabaseConfigured }),
   );
   const [procurementPackages, setProcurementPackages] = useState<
     ProcurementPackage[]
-  >(() => loadProcurementPackages());
+  >(() => loadProcurementPackages({ useDefaults: !supabaseConfigured }));
   const [docDriveLinks, setDocDriveLinks] = useState<Record<string, string>>(
     () => loadDocDriveLinks(),
   );
   const [drawingSheets, setDrawingSheets] = useState<ProjectDrawingSheet[]>(
-    () => [...DEFAULT_DRAWING_SHEETS],
+    () => (supabaseConfigured ? [] : [...DEFAULT_DRAWING_SHEETS]),
   );
   const [drawingSignedUrls, setDrawingSignedUrls] = useState<
     Record<string, string>
@@ -622,8 +646,17 @@ export default function Home() {
       drawingSignedUrlsRef.current = {};
       setDrawingSignedUrls({});
       attemptedDrawingPathsRef.current.clear();
-      drawingSheetsRef.current = [...DEFAULT_DRAWING_SHEETS];
-      setDrawingSheets([...DEFAULT_DRAWING_SHEETS]);
+      const emptyDrawings = supabaseConfigured
+        ? []
+        : [...DEFAULT_DRAWING_SHEETS];
+      drawingSheetsRef.current = emptyDrawings;
+      setDrawingSheets(emptyDrawings);
+      if (supabaseConfigured) {
+        manpowerEntriesRef.current = [];
+        setManpowerEntries([]);
+        procurementPackagesRef.current = [];
+        setProcurementPackages([]);
+      }
       authGateStateRef.current = nextGateState;
       setAuthGateState(nextGateState);
       setLiveStatus(nextStatus);
@@ -640,10 +673,13 @@ export default function Home() {
       const serverManpower = Array.isArray(serverManpowerRaw)
         ? (serverManpowerRaw as DailyManpowerEntry[])
         : [];
+      const localManpower = manpowerEntriesRef.current.filter(
+        (entry) => !isDemoManpowerEntry(entry),
+      );
       const mergedManpower =
         serverManpower.length > 0
-          ? mergeManpowerLogs(serverManpower, manpowerEntriesRef.current)
-          : manpowerEntriesRef.current;
+          ? mergeManpowerLogs(serverManpower, localManpower)
+          : localManpower;
       manpowerEntriesRef.current = mergedManpower;
       setManpowerEntries(mergedManpower);
       saveManpowerLog(mergedManpower);
@@ -664,10 +700,13 @@ export default function Home() {
       const serverProc = Array.isArray(serverProcRaw)
         ? (serverProcRaw as ProcurementPackage[])
         : [];
+      const localProc = procurementPackagesRef.current.filter(
+        (pkg) => !isDemoProcurementPackage(pkg),
+      );
       const mergedProc =
         serverProc.length > 0
-          ? mergeProcurementPackages(serverProc, procurementPackagesRef.current)
-          : procurementPackagesRef.current;
+          ? mergeProcurementPackages(serverProc, localProc)
+          : localProc;
       procurementPackagesRef.current = mergedProc;
       setProcurementPackages(mergedProc);
       saveProcurementPackages(mergedProc);
@@ -707,11 +746,15 @@ export default function Home() {
       }
 
       const serverDrawingsRaw = workspace.appState.project_drawings;
-      const serverDrawings = Array.isArray(serverDrawingsRaw)
+      const rawServerDrawings = Array.isArray(serverDrawingsRaw)
         ? (serverDrawingsRaw as ProjectDrawingSheet[])
         : [];
-      const localDrawings =
-        drawingSheetsRef.current.length > 0
+      const serverDrawings = supabaseConfigured
+        ? stripDemoDrawingSheets(rawServerDrawings)
+        : rawServerDrawings;
+      const localDrawings = supabaseConfigured
+        ? stripDemoDrawingSheets(drawingSheetsRef.current)
+        : drawingSheetsRef.current.length > 0
           ? drawingSheetsRef.current
           : [...DEFAULT_DRAWING_SHEETS];
       const mergedDrawings = mergeProjectDrawings(
@@ -720,10 +763,14 @@ export default function Home() {
       );
       drawingSheetsRef.current = mergedDrawings;
       setDrawingSheets(mergedDrawings);
+      const strippedDemoFromServer =
+        supabaseConfigured &&
+        rawServerDrawings.length !== serverDrawings.length;
       if (
-        mergedDrawings.length > 0 &&
-        (serverDrawings.length === 0 ||
-          mergedDrawings.length > serverDrawings.length)
+        strippedDemoFromServer ||
+        (mergedDrawings.length > 0 &&
+          (serverDrawings.length === 0 ||
+            mergedDrawings.length > serverDrawings.length))
       ) {
         void upsertLiveProjectAppState(
           workspace.projectId,
@@ -1115,44 +1162,40 @@ export default function Home() {
   }
 
   const activeProject = activePackage?.project ?? demoProject;
-  const activeTasks = activePackage?.tasks ?? demoTaskState;
+  const activeTasks = useMemo(
+    () => activePackage?.tasks ?? (supabaseConfigured ? [] : demoTaskState),
+    [activePackage, demoTaskState],
+  );
   const isCurrentProjectLive = Boolean(
     liveWorkspace && activeProject.code === liveWorkspace.package.project.code,
   );
-  const activeRooms = useMemo(
-    () =>
-      isCurrentProjectLive &&
-      liveWorkspace?.roomTableReady &&
-      (liveCanEdit || liveWorkspace.roomHandovers.length > 0)
-        ? liveWorkspace.roomHandovers
-        : demoRoomsState,
-    [demoRoomsState, isCurrentProjectLive, liveCanEdit, liveWorkspace],
-  );
-  const activeConfirmations = useMemo(() => {
-    const pkgConfirmations = activePackage?.confirmations;
-    if (
-      isCurrentProjectLive &&
-      !liveCanEdit &&
-      (!pkgConfirmations || pkgConfirmations.length === 0)
-    ) {
-      return demoConfirmationState;
+  const activeRooms = useMemo(() => {
+    if (isCurrentProjectLive) {
+      return liveWorkspace?.roomTableReady ? liveWorkspace.roomHandovers : [];
     }
-    return pkgConfirmations ?? demoConfirmationState;
-  }, [
-    activePackage?.confirmations,
-    demoConfirmationState,
-    isCurrentProjectLive,
-    liveCanEdit,
-  ]);
+    if (supabaseConfigured) {
+      return [];
+    }
+    return demoRoomsState;
+  }, [demoRoomsState, isCurrentProjectLive, liveWorkspace]);
+  const activeConfirmations = useMemo(() => {
+    if (activePackage?.confirmations) {
+      return activePackage.confirmations;
+    }
+    if (isCurrentProjectLive || supabaseConfigured) {
+      return [];
+    }
+    return demoConfirmationState;
+  }, [activePackage, demoConfirmationState, isCurrentProjectLive]);
   const rawDocuments = useMemo(() => {
     if (activePackage?.documents && activePackage.documents.length > 0) {
       return activePackage.documents;
     }
-    if (!isCurrentProjectLive || !liveCanEdit) {
-      return demoDocumentsState;
+    if (isCurrentProjectLive || supabaseConfigured) {
+      return [];
     }
-    return [];
-  }, [activePackage, demoDocumentsState, isCurrentProjectLive, liveCanEdit]);
+    return demoDocumentsState;
+  }, [activePackage, demoDocumentsState, isCurrentProjectLive]);
   const activeDocuments = useMemo(
     () => buildDocuments(rawDocuments),
     [rawDocuments],
@@ -1172,11 +1215,11 @@ export default function Home() {
     if (activePackage?.reports && activePackage.reports.length > 0) {
       return activePackage.reports;
     }
-    if (!isCurrentProjectLive || !liveCanEdit) {
-      return demoReportsState;
+    if (isCurrentProjectLive || supabaseConfigured) {
+      return [];
     }
-    return [];
-  }, [activePackage, demoReportsState, isCurrentProjectLive, liveCanEdit]);
+    return demoReportsState;
+  }, [activePackage, demoReportsState, isCurrentProjectLive]);
   const activeReport = getReportSummary(activeReports);
   const schedule = useMemo(
     () => buildScheduleForecast(activeTasks),
@@ -1556,7 +1599,14 @@ export default function Home() {
   ]);
 
   async function handleUpdateDrawingSheets(nextSheets: ProjectDrawingSheet[]) {
-    const merged = mergeProjectDrawings(nextSheets, drawingSheetsRef.current);
+    const liveOnly = isCurrentProjectLive || supabaseConfigured;
+    const sanitizedIncoming = liveOnly
+      ? stripDemoDrawingSheets(nextSheets)
+      : nextSheets;
+    const sanitizedCurrent = liveOnly
+      ? stripDemoDrawingSheets(drawingSheetsRef.current)
+      : drawingSheetsRef.current;
+    const merged = mergeProjectDrawings(sanitizedIncoming, sanitizedCurrent);
     drawingSheetsRef.current = merged;
     setDrawingSheets(merged);
     if (isCurrentProjectLive && liveWorkspace && liveCanEdit) {
@@ -2851,8 +2901,85 @@ export default function Home() {
     return result;
   }
 
+  async function handleImportRoomCatalog(
+    incomingRooms: RoomHandover[],
+  ): Promise<{ created: number; updated: number }> {
+    if (incomingRooms.length === 0) {
+      return { created: 0, updated: 0 };
+    }
+    if (isCurrentProjectLive && liveWorkspace) {
+      if (!liveCanEdit || !liveWorkspace.roomTableReady) {
+        throw new Error(
+          'Mahal kataloğunu içe aktarmak için düzenleyici girişi ve room_handovers tablosu gerekir.',
+        );
+      }
+      setLiveStatus('saving');
+      try {
+        const result = await bulkUpsertLiveRoomHandovers(
+          liveWorkspace.projectId,
+          incomingRooms,
+        );
+        const currentRef = liveWorkspaceRef.current;
+        if (currentRef) {
+          liveWorkspaceRef.current = {
+            ...currentRef,
+            roomHandovers: result.rooms,
+          };
+        }
+        setLiveWorkspace((current) =>
+          current
+            ? {
+                ...current,
+                roomHandovers: result.rooms,
+              }
+            : current,
+        );
+        setLiveStatus('connected');
+        setNotice(
+          `Mahal kataloğu Supabase’e aktarıldı: ${result.created} yeni mahal eklendi, ${result.updated} mevcut mahal güncellendi (checklist, onaylar ve eksikler korundu).`,
+        );
+        return { created: result.created, updated: result.updated };
+      } catch (error) {
+        setLiveStatus('error');
+        setNotice(
+          `Mahal kataloğu aktarılamadı: ${error instanceof Error ? error.message : 'bilinmeyen hata'}.`,
+        );
+        throw error;
+      }
+    }
+
+    const nextList = [...demoRoomsState];
+    const indexByCode = new Map<string, number>();
+    nextList.forEach((room, idx) => {
+      indexByCode.set(room.code.trim().toUpperCase(), idx);
+    });
+    let created = 0;
+    let updated = 0;
+    for (const incoming of incomingRooms) {
+      const key = incoming.code.trim().toUpperCase();
+      if (!key) continue;
+      const existingIdx = indexByCode.get(key);
+      if (existingIdx !== undefined) {
+        nextList[existingIdx] = mergeRoomHandoverConflict(
+          nextList[existingIdx],
+          incoming,
+        );
+        updated += 1;
+      } else {
+        indexByCode.set(key, nextList.length);
+        nextList.push(incoming);
+        created += 1;
+      }
+    }
+    setDemoRoomsState(nextList);
+    setNotice(
+      `Mahal kataloğu yerel önizlemeye aktarıldı: ${created} yeni mahal eklendi, ${updated} mevcut mahal güncellendi.`,
+    );
+    return { created, updated };
+  }
+
   function handleResetDemo() {
-    if (isCurrentProjectLive) return;
+    if (supabaseConfigured || isCurrentProjectLive) return;
     if (typeof window !== 'undefined') {
       try {
         const keysToClear: string[] = [];
@@ -3461,7 +3588,9 @@ export default function Home() {
         : 'Tarih teyit bekliyor';
   const packageMeta = activePackage
     ? `${isCurrentProjectLive ? 'Supabase' : activePackage.sourceFormat.toUpperCase()} · ${activePackage.tasks.length} görev`
-    : 'Soğuk hava · Rev.08 demo';
+    : supabaseConfigured
+      ? 'Supabase · plan bekleniyor'
+      : 'Örnek şablon · demo';
   const syncText =
     liveStatus === 'loading'
       ? 'Canlı veri bağlanıyor'
@@ -3508,7 +3637,7 @@ export default function Home() {
               {APP_SHORT_NAME}
             </p>
             <p className="truncate text-[10px] font-medium uppercase tracking-[0.13em] text-[#b8cdc6]">
-              Yönetim Merkezi
+              {APP_SUBTITLE}
             </p>
           </div>
           <button
@@ -3562,11 +3691,7 @@ export default function Home() {
                 </span>
               ) : id === 'rooms' ? (
                 <span className="ml-auto rounded-full bg-[#355f52] px-1.5 py-0.5 text-[9px] font-bold text-[#d7ebe2]">
-                  {isCurrentProjectLive &&
-                  liveCanEdit &&
-                  liveWorkspace?.roomTableReady
-                    ? liveWorkspace.roomHandovers.length
-                    : demoRoomsState.length}
+                  {activeRooms.length}
                 </span>
               ) : null}
             </button>
@@ -3672,9 +3797,11 @@ export default function Home() {
               <Building2 className="h-5 w-5" />
             </div>
             <div>
-              <p className="text-sm font-bold text-[#e9f0ed]">{APP_SHORT_NAME}</p>
+              <p className="text-sm font-bold text-[#e9f0ed]">
+                {APP_SHORT_NAME}
+              </p>
               <p className="text-[10px] uppercase tracking-[0.12em] text-[#b8cdc6]">
-                Saha Portalı
+                {APP_SUBTITLE}
               </p>
             </div>
           </div>
@@ -3727,11 +3854,7 @@ export default function Home() {
                 </span>
               ) : id === 'rooms' ? (
                 <span className="ml-auto rounded-full bg-[#355f52] px-1.5 py-0.5 text-[9px] font-bold text-[#d7ebe2]">
-                  {isCurrentProjectLive &&
-                  liveCanEdit &&
-                  liveWorkspace?.roomTableReady
-                    ? liveWorkspace.roomHandovers.length
-                    : demoRoomsState.length}
+                  {activeRooms.length}
                 </span>
               ) : null}
             </button>
@@ -3987,7 +4110,7 @@ export default function Home() {
         </header>
 
         <div className="page-content">
-          {!isCurrentProjectLive ? (
+          {!supabaseConfigured && !isCurrentProjectLive ? (
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#c8dfd3] bg-[#eef8f3] px-3.5 py-2.5 text-xs text-[#1d4d3f]">
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <span className="inline-flex shrink-0 items-center rounded-full bg-[#236b58] px-2.5 py-0.5 text-[10px] font-bold tracking-[0.08em] text-white">
@@ -4194,7 +4317,7 @@ export default function Home() {
               loadingUrls={drawingUrlsLoading}
               actorLabel={currentActorName}
               canEdit={!isCurrentProjectLive || liveCanEdit}
-              isLive={isCurrentProjectLive}
+              isLive={isCurrentProjectLive || supabaseConfigured}
               onRequestSignedUrls={
                 isCurrentProjectLive && liveCanEdit
                   ? handleRequestDrawingSignedUrls
@@ -4239,7 +4362,11 @@ export default function Home() {
             <RoomHandoverView
               key={deepLinkRoomCode || 'rooms'}
               rooms={activeRooms}
-              catalogRooms={demoRoomHandovers}
+              catalogRooms={
+                isCurrentProjectLive || supabaseConfigured
+                  ? []
+                  : demoRoomHandovers
+              }
               confirmations={activeConfirmations}
               initialRoomCode={deepLinkRoomCode}
               projectName={activeProject.name}
@@ -4260,6 +4387,7 @@ export default function Home() {
               }
               onCreateRoom={handleCreateRoom}
               onSeedCatalogRooms={handleSeedCatalogRooms}
+              onImportRoomCatalog={handleImportRoomCatalog}
               onUpdateRoom={handleUpdateRoom}
               onOpenKanbanIssue={handleOpenKanbanIssue}
               onCreateKanbanFromPunch={handleCreateKanbanFromPunch}
@@ -4403,7 +4531,11 @@ export default function Home() {
             <CoordinationView
               key={deepLinkKanbanCode || 'coordination'}
               confirmations={activeConfirmations}
-              catalogIssues={initialDemoConfirmations}
+              catalogIssues={
+                isCurrentProjectLive || supabaseConfigured
+                  ? []
+                  : initialDemoConfirmations
+              }
               rooms={activeRooms}
               projectName={activeProject.name}
               projectCode={activeProject.code}
@@ -4444,12 +4576,7 @@ export default function Home() {
               id: 'rooms',
               label: 'Mahaller',
               icon: ShieldCheck,
-              badge:
-                isCurrentProjectLive &&
-                liveCanEdit &&
-                liveWorkspace?.roomTableReady
-                  ? liveWorkspace.roomHandovers.length
-                  : demoRoomsState.length,
+              badge: activeRooms.length,
               badgeClass: 'bg-[#236b58] text-white',
             },
             {

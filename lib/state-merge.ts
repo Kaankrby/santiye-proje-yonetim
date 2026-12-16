@@ -1,13 +1,19 @@
 import type { ProcurementPackage } from './procurement.ts';
-import type {
-  ApprovalRoleId,
-  DisciplineApprovalEntry,
-  DisciplineApprovalNote,
-  FieldPhotoAttachment,
-  PhaseHandover,
-  PunchItem,
-  RoomCheckItem,
-  RoomHandover,
+import {
+  defaultRoomSpecs,
+  inferFloorKey,
+  inferProfileFromRegime,
+  parseRoomSpecs,
+  type ApprovalRoleId,
+  type DisciplineApprovalEntry,
+  type DisciplineApprovalNote,
+  type FieldPhotoAttachment,
+  type PhaseHandover,
+  type PunchItem,
+  type RoomCheckItem,
+  type RoomHandover,
+  type RoomProfile,
+  type RoomSpecs,
 } from './room-handover.ts';
 import type { DailyManpowerEntry } from './site-ops.ts';
 
@@ -256,6 +262,9 @@ function mergeHandoverPhases(
   serverHandovers: PhaseHandover[],
   localHandovers: PhaseHandover[],
 ): PhaseHandover[] {
+  if (serverHandovers.length === 0) {
+    return localHandovers.map((stage) => ({ ...stage }));
+  }
   const localByCode = new Map(localHandovers.map((h) => [h.code, h]));
   return serverHandovers.map((serverHo) => {
     const localHo = localByCode.get(serverHo.code);
@@ -355,14 +364,110 @@ function mergePunchLists(
   return Array.from(byId.values());
 }
 
+const SPEC_TEXT_KEYS = [
+  'floorFinish',
+  'wallFinish',
+  'ceilingFinish',
+  'climateTarget',
+  'humidityTarget',
+  'beamClearHeight',
+  'mepSummary',
+  'fireClass',
+] as const;
+
+function countCustomSpecFields(specs: RoomSpecs, floor: string): number {
+  const defaults = defaultRoomSpecs(specs.profile, specs.floorKey || floor);
+  let customCount = 0;
+  for (const key of SPEC_TEXT_KEYS) {
+    const value = specs[key]?.trim() ?? '';
+    if (value && value !== defaults[key]) {
+      customCount += 1;
+    }
+  }
+  return customCount;
+}
+
+function mergeRoomSpecs(
+  serverRoom: RoomHandover,
+  localDraft: RoomHandover,
+): RoomSpecs | undefined {
+  const serverSpecs = parseRoomSpecs(serverRoom.specs, {
+    regime: serverRoom.regime,
+    floor: serverRoom.floor,
+  });
+  const localSpecs = parseRoomSpecs(localDraft.specs, {
+    regime: localDraft.regime,
+    floor: localDraft.floor,
+  });
+
+  if (!serverSpecs && !localSpecs) return undefined;
+  if (!serverSpecs) return localSpecs ?? undefined;
+  if (!localSpecs) return serverSpecs;
+
+  const serverInferredProfile = inferProfileFromRegime(serverRoom.regime);
+  const localInferredProfile = inferProfileFromRegime(localDraft.regime);
+  const localLooksGeneric =
+    localDraft.regime === serverRoom.regime &&
+    localSpecs.profile === localInferredProfile &&
+    serverSpecs.profile !== serverInferredProfile &&
+    countCustomSpecFields(localSpecs, localDraft.floor) === 0;
+
+  const mergedProfile: RoomProfile = localLooksGeneric
+    ? serverSpecs.profile
+    : localSpecs.profile;
+  const mergedFloor = localDraft.floor?.trim() || serverRoom.floor;
+  const mergedFloorKey =
+    localSpecs.floorKey || serverSpecs.floorKey || inferFloorKey(mergedFloor);
+
+  const serverDefaults = defaultRoomSpecs(
+    serverSpecs.profile,
+    serverSpecs.floorKey || serverRoom.floor,
+  );
+  const localDefaults = defaultRoomSpecs(
+    localSpecs.profile,
+    localSpecs.floorKey || localDraft.floor,
+  );
+  const mergedDefaults = defaultRoomSpecs(
+    mergedProfile,
+    mergedFloorKey || mergedFloor,
+  );
+
+  const pickSpecField = (key: (typeof SPEC_TEXT_KEYS)[number]): string => {
+    const serverValue = serverSpecs[key]?.trim() ?? '';
+    const localValue = localSpecs[key]?.trim() ?? '';
+    const serverIsCustom =
+      Boolean(serverValue) && serverValue !== serverDefaults[key];
+    const localIsCustom =
+      Boolean(localValue) && localValue !== localDefaults[key];
+
+    if (localIsCustom) return localValue;
+    if (serverIsCustom) return serverValue;
+    return localValue || serverValue || mergedDefaults[key];
+  };
+
+  return {
+    profile: mergedProfile,
+    floorKey: mergedFloorKey,
+    floorFinish: pickSpecField('floorFinish'),
+    wallFinish: pickSpecField('wallFinish'),
+    ceilingFinish: pickSpecField('ceilingFinish'),
+    climateTarget: pickSpecField('climateTarget'),
+    humidityTarget: pickSpecField('humidityTarget'),
+    beamClearHeight: pickSpecField('beamClearHeight'),
+    mepSummary: pickSpecField('mepSummary'),
+    fireClass: pickSpecField('fireClass'),
+  };
+}
+
 /**
  * Losslessly merges a server RoomHandover (on optimistic-lock conflict) with a local draft,
- * ensuring no photos, notes, discipline approvals, or punch items are ever lost.
+ * ensuring no photos, notes, discipline approvals, punch items, or technical specs are ever lost.
  */
 export function mergeRoomHandoverConflict(
   serverRoom: RoomHandover,
   localDraft: RoomHandover,
 ): RoomHandover {
+  const mergedSpecs = mergeRoomSpecs(serverRoom, localDraft);
   return {
     ...serverRoom,
     name: localDraft.name?.trim() || serverRoom.name,
@@ -374,6 +479,6 @@ export function mergeRoomHandoverConflict(
     handovers: mergeHandoverPhases(serverRoom.handovers, localDraft.handovers),
     punchList: mergePunchLists(serverRoom.punchList, localDraft.punchList),
     version: serverRoom.version,
-    specs: localDraft.specs ?? serverRoom.specs,
+    ...(mergedSpecs ? { specs: mergedSpecs } : {}),
   };
 }

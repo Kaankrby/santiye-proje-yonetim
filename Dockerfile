@@ -1,4 +1,7 @@
-FROM node:22-alpine AS build
+ARG NODE_IMAGE=mirror.gcr.io/library/node:22-alpine
+ARG NGINX_IMAGE=mirror.gcr.io/library/nginx:1.27-alpine
+
+FROM ${NODE_IMAGE} AS build
 
 WORKDIR /app
 
@@ -44,7 +47,7 @@ RUN npm ci
 COPY . .
 RUN npm run build:hostinger
 
-FROM nginx:1.27-alpine
+FROM ${NGINX_IMAGE}
 
 COPY deploy/security-headers.conf /etc/nginx/security-headers.inc
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf

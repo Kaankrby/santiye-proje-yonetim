@@ -184,7 +184,8 @@ create table if not exists public.project_app_state (
     'document_drive_links',
     'role_access_config',
     'webhook_config',
-    'project_drawings'
+    'project_drawings',
+    'project_profile'
   )),
   payload jsonb not null default '{}'::jsonb,
   version integer not null default 1,
@@ -219,7 +220,8 @@ begin
       'document_drive_links',
       'role_access_config',
       'webhook_config',
-      'project_drawings'
+      'project_drawings',
+      'project_profile'
     ));
 end;
 $$;

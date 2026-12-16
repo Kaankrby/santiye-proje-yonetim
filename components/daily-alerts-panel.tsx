@@ -87,6 +87,7 @@ const VIEW_DESTINATIONS: Record<View, string> = {
   reports: 'Raporlara Git',
   documents: 'Belgelere Git',
   coordination: 'Kanban Panosuna Git',
+  admin: 'Künye & Yönetime Git',
 };
 
 function severityBadge(severity: DailyAlertItem['severity']): {

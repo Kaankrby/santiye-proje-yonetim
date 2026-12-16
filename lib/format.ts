@@ -14,7 +14,8 @@ export type View =
   | 'procurement'
   | 'reports'
   | 'documents'
-  | 'coordination';
+  | 'coordination'
+  | 'admin';
 
 export type DisplayWorkstream = {
   name: string;

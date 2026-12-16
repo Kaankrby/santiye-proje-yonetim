@@ -62,7 +62,8 @@ export type ProjectAppStateKey =
   | 'document_drive_links'
   | 'role_access_config'
   | 'webhook_config'
-  | 'project_drawings';
+  | 'project_drawings'
+  | 'project_profile';
 
 export type LiveProjectAppState = Partial<Record<ProjectAppStateKey, unknown>>;
 
@@ -1058,6 +1059,15 @@ export async function upsertLiveProjectAppState(
     );
   if (isMissingTableError(error)) {
     return;
+  }
+  if (
+    error &&
+    stateKey === 'project_profile' &&
+    error.code === '23514'
+  ) {
+    throw new Error(
+      'Proje künyesi buluta yazılamadı: Supabase SQL Editor’de supabase/migrations/20261216_add_project_profile_state.sql dosyasını bir kez çalıştırın (yerel kopya tarayıcıda korundu).',
+    );
   }
   if (error) throw error;
 }

@@ -29,6 +29,7 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 - **Mahal QA/QC & Dijital İkiz:** Kat ve mahal bazlı disiplin kontrolleri, arayüzden düzenlenebilir teknik mahal özellikleri (`specs`), **Mahal Kataloğu JSON** dışa/içe aktarma, QR kod ile sahadan hızlı erişim, fotoğraf ekleme ve teslim yüzdesi hesaplama.
 - **Saha Kanban & Tedarik/İhale Takibi:** Acil/kritik eksik listeleri, sorumlu ve son tarih takibi, keşif/metraj (BOQ) ilerleme analizi.
 - **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı, **Pafta Paketi JSON** dışa/içe aktarma ve zumlu inceleme.
+- **Proje Künyesi & Yönetim Merkezi:** İşveren/müellif/ruhsat künyesi, alt yüklenici (taşeron) rehberi, yetkili ekip & görevli/4-disiplin atama, webhook bildirimleri, Google Drive köprüsü ve tüm portal ayarları tek ekranda.
 - **Günlük Saha Raporu, Puantaj & Yönetici Özeti:** WhatsApp özet metni, 4 sekmeli `.xlsx` yönetici raporu ve Markdown arşiv dışa aktarımı.
 - **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
 - **Çevrimdışı Kuyruk & PWA:** Şantiye interneti kesildiğinde fotoğrafları ve değişiklikleri yerel kuyrukta tutup bağlantı gelince eşitleme.

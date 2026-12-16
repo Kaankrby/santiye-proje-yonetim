@@ -81,6 +81,16 @@ import {
   serializeDrawingCatalogManifest,
   stripDemoDrawingSheets,
 } from '../lib/project-drawings.ts';
+import {
+  DEMO_PROJECT_PROFILE,
+  PROJECT_PROFILE_SCHEMA_VERSION,
+  createEmptyProjectProfile,
+  loadLocalProjectProfile,
+  mergeProjectProfile,
+  normalizeProjectProfile,
+  parseProjectProfileJson,
+  serializeProjectProfileJson,
+} from '../lib/project-profile.ts';
 import { buildQrMatrix, buildQrSvgDataUri } from '../lib/qr-svg.ts';
 import {
   buildBulkKanbanSyncFromRooms,
@@ -3908,6 +3918,23 @@ try {
     loadProcurementPackages({ useDefaults: true }).length,
     DEFAULT_PROCUREMENT_PACKAGES.length,
   );
+  // Project Profile live-mode isolation (no demo subcontractors leaked when useDefaults: false)
+  const liveEmptyProfile = loadLocalProjectProfile({
+    projectCode: 'LIVE-PRJ-01',
+    useDefaults: false,
+  });
+  assert.equal(liveEmptyProfile.projectCode, 'LIVE-PRJ-01');
+  assert.equal(liveEmptyProfile.subcontractors.length, 0);
+  assert.equal(liveEmptyProfile.clientCompany, '');
+
+  const demoLoadedProfile = loadLocalProjectProfile({
+    projectCode: 'DEMO-PRJ-01',
+    useDefaults: true,
+  });
+  assert.equal(
+    demoLoadedProfile.subcontractors.length,
+    DEMO_PROJECT_PROFILE.subcontractors.length,
+  );
 } finally {
   if (originalWindow === undefined) {
     delete globalThis.window;
@@ -3916,6 +3943,84 @@ try {
   }
 }
 
+// Project Profile normalization, merge, and JSON manifest export/import
+const emptyProfileFallback = createEmptyProjectProfile({
+  projectCode: 'PRJ-TEST',
+  projectName: 'Test Şantiyesi',
+});
+const normalizedProfile = normalizeProjectProfile(
+  {
+    projectName: '  Yeni Ticari Proje  ',
+    totalAreaSqm: '3200.5',
+    clientCompany: 'Test Yatırım A.Ş.',
+    subcontractors: [
+      {
+        companyName: 'Alfa Mekanik',
+        discipline: 'Mekanik & HVAC',
+        contactName: 'Saha Şefi',
+        phone: '+90 500 000 00 00',
+        email: 'alfa@example.com',
+        scopeSummary: 'HVAC ve yangın tesisatı',
+        status: 'Aktif',
+      },
+      { companyName: '   ' }, // invalid empty company must be filtered
+    ],
+  },
+  emptyProfileFallback,
+);
+assert.equal(normalizedProfile.projectName, 'Yeni Ticari Proje');
+assert.equal(normalizedProfile.totalAreaSqm, 3200.5);
+assert.equal(normalizedProfile.subcontractors.length, 1);
+assert.equal(normalizedProfile.subcontractors[0].companyName, 'Alfa Mekanik');
+
+const serializedProfile = serializeProjectProfileJson(normalizedProfile);
+const parsedManifestObj = JSON.parse(serializedProfile);
+assert.equal(parsedManifestObj.schemaVersion, PROJECT_PROFILE_SCHEMA_VERSION);
+const parsedProfileResult = parseProjectProfileJson(
+  serializedProfile,
+  emptyProfileFallback,
+);
+assert.equal(parsedProfileResult.errors.length, 0);
+assert.equal(parsedProfileResult.profile?.clientCompany, 'Test Yatırım A.Ş.');
+assert.equal(parsedProfileResult.profile?.subcontractors.length, 1);
+
+const invalidProfileResult = parseProjectProfileJson(
+  '{invalid json',
+  emptyProfileFallback,
+);
+assert.equal(invalidProfileResult.profile, null);
+assert.ok(invalidProfileResult.errors.length > 0);
+
+const mergedProfilePreferServer = mergeProjectProfile(
+  {
+    ...normalizedProfile,
+    clientCompany: 'Sunucu İşveren A.Ş.',
+    updatedAt: '2026-12-16T12:00:00Z',
+  },
+  {
+    ...normalizedProfile,
+    clientCompany: 'Eski Yerel A.Ş.',
+    updatedAt: '2026-12-15T12:00:00Z',
+  },
+  emptyProfileFallback,
+);
+assert.equal(mergedProfilePreferServer.clientCompany, 'Sunucu İşveren A.Ş.');
+
+const mergedProfilePreferNewerLocal = mergeProjectProfile(
+  {
+    ...normalizedProfile,
+    clientCompany: 'Eski Sunucu A.Ş.',
+    updatedAt: '2026-12-15T12:00:00Z',
+  },
+  {
+    ...normalizedProfile,
+    clientCompany: 'Yeni Yerel A.Ş.',
+    updatedAt: '2026-12-16T15:00:00Z',
+  },
+  emptyProfileFallback,
+);
+assert.equal(mergedProfilePreferNewerLocal.clientCompany, 'Yeni Yerel A.Ş.');
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync & Open-Core (config, room specs/catalog, drawing manifest, live isolation) tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core & Project Profile/Admin tests passed.',
 );

@@ -31,6 +31,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Settings2,
   ShieldCheck,
   Truck,
   Upload,
@@ -45,6 +46,10 @@ import { EditorsDrawer } from '@/components/editors-drawer';
 import { HistoryDrawer } from '@/components/history-drawer';
 import { MyFieldDesk } from '@/components/my-field-desk';
 import { ProcurementView } from '@/components/procurement-view';
+import {
+  ProjectAdminView,
+  type AdminTab,
+} from '@/components/project-admin-view';
 import { ProjectDrawingsView } from '@/components/project-drawings-view';
 import { ReportImportWizard } from '@/components/report-import-wizard';
 import { RoomHandoverView } from '@/components/room-handover-view';
@@ -139,6 +144,14 @@ import {
   type ProjectDrawingSheet,
 } from '@/lib/project-drawings';
 import {
+  DEMO_PROJECT_PROFILE,
+  createEmptyProjectProfile,
+  loadLocalProjectProfile,
+  mergeProjectProfile,
+  saveLocalProjectProfile,
+  type ProjectProfile,
+} from '@/lib/project-profile';
+import {
   buildBulkKanbanSyncFromRooms,
   buildConfirmationPatchFromPunchUpdate,
   buildKanbanConfirmationFromPunch,
@@ -149,6 +162,7 @@ import {
   formatPunchLinkTag,
 } from '@/lib/punch-kanban-sync';
 import {
+  DEFAULT_ROLE_LOCK_CONFIG,
   loadRoleLockConfig,
   saveRoleLockConfig,
   type DisciplineRoleAssignment,
@@ -247,6 +261,7 @@ const VALID_VIEWS = new Set<View>([
   'reports',
   'documents',
   'coordination',
+  'admin',
 ]);
 
 const navItems: Array<{
@@ -262,6 +277,7 @@ const navItems: Array<{
   { id: 'reports', label: 'Saha Raporları', icon: FileText },
   { id: 'documents', label: 'Belgeler & Revizyonlar', icon: FileStack },
   { id: 'coordination', label: 'Teyit & Koordinasyon', icon: ClipboardCheck },
+  { id: 'admin', label: 'Künye & Yönetim', icon: Settings2 },
 ];
 
 function normalizeRoleLockConfig(
@@ -477,6 +493,17 @@ export default function Home() {
   const [clientExecutiveMode, setClientExecutiveMode] = useState(false);
   const autoClientModeAppliedRef = useRef(false);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [adminTab, setAdminTab] = useState<AdminTab>('identity');
+  const [projectProfile, setProjectProfile] = useState<ProjectProfile>(() =>
+    loadLocalProjectProfile({
+      projectCode: liveProjectCode,
+      useDefaults: !supabaseConfigured,
+    }),
+  );
+  const projectProfileRef = useRef(projectProfile);
+  const [roleLockConfig, setRoleLockConfig] = useState<RoleLockConfig>(() =>
+    loadRoleLockConfig(),
+  );
   const [webhookConfig, setWebhookConfig] = useState<DailyWebhookConfig>(() =>
     loadLocalWebhookConfig(),
   );
@@ -507,6 +534,18 @@ export default function Home() {
   );
   const pendingRoomSaves = useRef(new Map<string, RoomHandover>());
   const inFlightRoomSaves = useRef(new Set<string>());
+
+  function setDesktopSidebarCollapsed(next: boolean) {
+    setSidebarCollapsed(next);
+    try {
+      window.localStorage.setItem(
+        'santiye_desktop_sidebar_collapsed_v1',
+        next ? '1' : '0',
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   function toggleDesktopSidebar() {
     setSidebarCollapsed((current) => {
@@ -656,6 +695,11 @@ export default function Home() {
         setManpowerEntries([]);
         procurementPackagesRef.current = [];
         setProcurementPackages([]);
+        const emptyProfile = createEmptyProjectProfile({
+          projectCode: liveProjectCode,
+        });
+        projectProfileRef.current = emptyProfile;
+        setProjectProfile(emptyProfile);
       }
       authGateStateRef.current = nextGateState;
       setAuthGateState(nextGateState);
@@ -784,6 +828,7 @@ export default function Home() {
         workspace.appState.role_access_config,
         loadRoleLockConfig(),
       );
+      setRoleLockConfig(mergedRoleConfig);
       saveRoleLockConfig(mergedRoleConfig);
 
       const mergedWebhook = normalizeWebhookConfig(
@@ -792,6 +837,26 @@ export default function Home() {
       webhookConfigRef.current = mergedWebhook;
       setWebhookConfig(mergedWebhook);
       saveLocalWebhookConfig(mergedWebhook);
+
+      const profileFallback = createEmptyProjectProfile({
+        projectCode: workspace.package.project.code,
+        projectName: workspace.package.project.name,
+        location: workspace.package.project.location,
+        contractStart: workspace.package.project.startDate ?? '',
+        contractEnd: workspace.package.project.targetDate ?? '',
+      });
+      const mergedProfile = mergeProjectProfile(
+        workspace.appState.project_profile,
+        loadLocalProjectProfile({
+          projectCode: workspace.package.project.code,
+          useDefaults: false,
+          fallback: profileFallback,
+        }),
+        profileFallback,
+      );
+      projectProfileRef.current = mergedProfile;
+      setProjectProfile(mergedProfile);
+      saveLocalProjectProfile(mergedProfile, workspace.package.project.code);
     },
     [],
   );
@@ -1320,6 +1385,149 @@ export default function Home() {
       lastSentAt: now.toISOString(),
     });
     setNotice('Günlük saha uyarı özeti webhook adresine gönderildi.');
+  }
+
+  async function handleSendDailyWebhookFromAdmin(
+    urlOverride?: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    const current = webhookConfigRef.current;
+    const targetUrl = (urlOverride ?? current.webhookUrl).trim();
+    if (!targetUrl) {
+      return { ok: false, message: 'Önce geçerli bir Webhook URL girin.' };
+    }
+    try {
+      await sendDailyDigestWebhook(targetUrl, dailyDigest, activeProject.name);
+      const now = new Date();
+      await handleSaveWebhookConfig({
+        ...current,
+        webhookUrl: targetUrl,
+        lastSentDate: now.toISOString().slice(0, 10),
+        lastSentAt: now.toISOString(),
+      });
+      return {
+        ok: true,
+        message: 'Günlük saha uyarı özeti webhook adresine gönderildi.',
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        message:
+          error instanceof Error
+            ? error.message
+            : 'Webhook gönderimi başarısız oldu.',
+      };
+    }
+  }
+
+  async function handleSaveProjectProfile(next: ProjectProfile) {
+    const stamped: ProjectProfile = {
+      ...next,
+      updatedAt: next.updatedAt || new Date().toISOString(),
+    };
+    projectProfileRef.current = stamped;
+    setProjectProfile(stamped);
+    saveLocalProjectProfile(stamped, activeProject.code);
+    if (isCurrentProjectLive && liveWorkspace && liveCanEdit && isOnline) {
+      setLiveStatus('saving');
+      try {
+        await upsertLiveProjectAppState(
+          liveWorkspace.projectId,
+          'project_profile',
+          stamped,
+          liveSession?.user.email,
+        );
+        setLiveWorkspace((current) =>
+          current
+            ? {
+                ...current,
+                appState: {
+                  ...current.appState,
+                  project_profile: stamped,
+                },
+              }
+            : current,
+        );
+        if (liveWorkspaceRef.current) {
+          liveWorkspaceRef.current = {
+            ...liveWorkspaceRef.current,
+            appState: {
+              ...liveWorkspaceRef.current.appState,
+              project_profile: stamped,
+            },
+          };
+        }
+        setLiveStatus('connected');
+        setNotice('Proje künyesi ve alt yüklenici bilgileri Supabase’e kaydedildi.');
+      } catch (error) {
+        setLiveStatus('error');
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'Proje künyesi buluta kaydedilemedi.';
+        setNotice(msg);
+        throw error;
+      }
+      return;
+    }
+    setNotice('Proje künyesi yerel olarak kaydedildi.');
+  }
+
+  async function handleSaveRoleLockConfig(next: RoleLockConfig) {
+    setRoleLockConfig(next);
+    saveRoleLockConfig(next);
+    if (isCurrentProjectLive && liveWorkspace && liveCanEdit && isOnline) {
+      await upsertLiveProjectAppState(
+        liveWorkspace.projectId,
+        'role_access_config',
+        next,
+        liveSession?.user.email,
+      );
+      setLiveWorkspace((current) =>
+        current
+          ? {
+              ...current,
+              appState: {
+                ...current.appState,
+                role_access_config: next,
+              },
+            }
+          : current,
+      );
+      if (liveWorkspaceRef.current) {
+        liveWorkspaceRef.current = {
+          ...liveWorkspaceRef.current,
+          appState: {
+            ...liveWorkspaceRef.current.appState,
+            role_access_config: next,
+          },
+        };
+      }
+      setNotice('4-Disiplin onay kilidi ayarları Supabase’e kaydedildi.');
+      return;
+    }
+    setNotice('4-Disiplin onay kilidi ayarları yerel olarak kaydedildi.');
+  }
+
+  async function refreshAllowedEditorsList() {
+    if (!liveIsAdmin || !liveWorkspace) return;
+    setEditorsLoading(true);
+    try {
+      setAllowedEditors(await fetchLiveAllowedEditors());
+    } catch (error) {
+      setNotice(
+        `Yetkili listesi okunamadı: ${error instanceof Error ? error.message : 'bilinmeyen okuma hatası'}.`,
+      );
+    } finally {
+      setEditorsLoading(false);
+    }
+  }
+
+  function openAdminSection(tab: AdminTab = 'identity') {
+    setAdminTab(tab);
+    navigate('admin');
+    if (tab === 'team' && liveIsAdmin && liveWorkspace) {
+      void refreshAllowedEditorsList();
+    }
   }
 
   useEffect(() => {
@@ -3022,6 +3230,15 @@ export default function Home() {
     setManpowerEntries(defaultManpower);
     procurementPackagesRef.current = defaultProcurement;
     setProcurementPackages(defaultProcurement);
+    const defaultProfile: ProjectProfile = {
+      ...DEMO_PROJECT_PROFILE,
+      subcontractors: DEMO_PROJECT_PROFILE.subcontractors.map((item) => ({
+        ...item,
+      })),
+    };
+    projectProfileRef.current = defaultProfile;
+    setProjectProfile(defaultProfile);
+    setRoleLockConfig(DEFAULT_ROLE_LOCK_CONFIG);
     docDriveLinksRef.current = {};
     setDocDriveLinks({});
     setOfflineQueue([]);
@@ -3413,17 +3630,7 @@ export default function Home() {
       setNotice('Yetkili ekip yönetimi yalnızca yöneticilere açıktır.');
       return;
     }
-    setEditorsOpen(true);
-    setEditorsLoading(true);
-    try {
-      setAllowedEditors(await fetchLiveAllowedEditors());
-    } catch (error) {
-      setNotice(
-        `Yetkili listesi okunamadı: ${error instanceof Error ? error.message : 'bilinmeyen okuma hatası'}.`,
-      );
-    } finally {
-      setEditorsLoading(false);
-    }
+    openAdminSection('team');
   }
 
   async function syncRoleAccessConfigAfterEditorMutation(
@@ -3440,6 +3647,7 @@ export default function Home() {
       updatedEditors,
       removedEmail,
     );
+    setRoleLockConfig(nextConfig);
     saveRoleLockConfig(nextConfig);
     if (ws && liveCanEditRef.current) {
       const updatedWs: LiveWorkspace = {
@@ -4555,6 +4763,61 @@ export default function Home() {
               onArchiveKanbanToDrive={() =>
                 archiveKanbanToDrive(activeConfirmations, true)
               }
+            />
+          ) : null}
+          {activeView === 'admin' ? (
+            <ProjectAdminView
+              activeTab={adminTab}
+              onTabChange={setAdminTab}
+              profile={projectProfile}
+              stats={{
+                taskCount: activeTasks.length,
+                roomCount: activeRooms.length,
+                drawingCount: drawingSheets.length,
+                openKanbanCount: openCoordinationCount,
+                procurementCount: procurementPackages.length,
+                reportCount: activeReports.length,
+                overallProgress: schedule.overallProgress ?? 0,
+              }}
+              isLive={isCurrentProjectLive}
+              isAdmin={liveIsAdmin}
+              canEdit={!isCurrentProjectLive || liveCanEdit}
+              supabaseConfigured={supabaseConfigured}
+              driveBridgeConfigured={isDriveBridgeConfigured()}
+              currentUserEmail={liveSession?.user.email ?? ''}
+              myRoleTitle={myEditorProfile?.roleTitle}
+              allowedEditors={allowedEditors}
+              editorsLoading={editorsLoading}
+              roleLockConfig={roleLockConfig}
+              dailyWebhookConfig={webhookConfig}
+              clientExecutiveMode={clientExecutiveMode}
+              sidebarCollapsed={sidebarCollapsed}
+              isOnline={isOnline}
+              offlineQueueCount={offlineQueue.length}
+              syncingOffline={syncingOffline}
+              archiveBusy={archiveBusy}
+              onSaveProfile={handleSaveProjectProfile}
+              onRefreshEditors={refreshAllowedEditorsList}
+              onAddEditor={handleAddAllowedEditor}
+              onUpdateEditorRole={handleUpdateAllowedEditorRole}
+              onToggleAdmin={handleToggleAllowedEditorAdmin}
+              onRemoveEditor={handleRemoveAllowedEditor}
+              onSaveRoleLockConfig={handleSaveRoleLockConfig}
+              onSaveDailyWebhookConfig={handleSaveWebhookConfig}
+              onSendDailyWebhookNow={handleSendDailyWebhookFromAdmin}
+              onToggleClientExecutiveMode={setClientExecutiveMode}
+              onToggleSidebarCollapsed={setDesktopSidebarCollapsed}
+              onTriggerPlanUpload={() => fileInputRef.current?.click()}
+              onExportExecutiveWorkbook={handleExportExcel}
+              onOpenHistory={() => void openHistory()}
+              onSyncOfflineQueue={() => void flushOfflineQueue()}
+              onArchiveKanbanToDrive={() =>
+                void archiveKanbanToDrive(activeConfirmations, true)
+              }
+              onArchiveDocumentsToDrive={() =>
+                void archiveDocumentsRegisterToDrive(activeDocuments)
+              }
+              onResetDemo={handleResetDemo}
             />
           ) : null}
         </div>

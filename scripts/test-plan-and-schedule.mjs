@@ -8,6 +8,11 @@ import {
   DEFAULT_PROJECT_NAME,
   resolvePublicAssetUrl,
 } from '../lib/app-config.ts';
+import {
+  applyWhiteLabelToHtml,
+  applyWhiteLabelToManifestJson,
+  resolveWhiteLabelMetadata,
+} from '../lib/white-label-meta.ts';
 
 import {
   buildBoqWorkbookSheets,
@@ -4101,6 +4106,62 @@ const csvRegister = buildDocumentsRegisterCsv(sampleDocsForExport, {
 assert.ok(csvRegister.startsWith('\uFEFFBelgeKodu;BelgeAdi;'));
 assert.ok(csvRegister.includes('BLG-001;Mimari Uygulama Seti;Mimari;Rev.02'));
 
+// White-label HTML title / OpenGraph / PWA manifest branding
+const defaultWhiteLabel = resolveWhiteLabelMetadata({});
+assert.equal(defaultWhiteLabel.appName, 'Şantiye Proje Yönetim Merkezi');
+assert.equal(defaultWhiteLabel.appShortName, 'Şantiye Saha');
+assert.equal(
+  defaultWhiteLabel.manifestName,
+  'Şantiye Proje Yönetim & Saha Portalı',
+);
+
+const customWhiteLabel = resolveWhiteLabelMetadata({
+  VITE_APP_NAME: 'Örnek Tesis & Fabrika Portalı',
+  VITE_APP_SHORT_NAME: 'Örnek Saha',
+  VITE_PROJECT_NAME: 'Örnek Üretim Tesisi',
+});
+assert.equal(customWhiteLabel.appName, 'Örnek Tesis & Fabrika Portalı');
+assert.equal(customWhiteLabel.appShortName, 'Örnek Saha');
+assert.ok(customWhiteLabel.description.includes('Örnek Tesis & Fabrika Portalı'));
+
+const rawIndexHtml = await fs.readFile(
+  path.resolve(import.meta.dirname, '..', 'index.html'),
+  'utf-8',
+);
+const transformedHtml = applyWhiteLabelToHtml(rawIndexHtml, customWhiteLabel);
+assert.ok(
+  transformedHtml.includes('<title>Örnek Tesis &amp; Fabrika Portalı</title>'),
+);
+assert.ok(
+  transformedHtml.includes(
+    'property="og:title" content="Örnek Tesis &amp; Fabrika Portalı"',
+  ),
+);
+assert.ok(
+  transformedHtml.includes(
+    'name="apple-mobile-web-app-title" content="Örnek Saha"',
+  ),
+);
+assert.ok(
+  transformedHtml.includes(
+    'content="Örnek Tesis &amp; Fabrika Portalı — iş planı, Gantt',
+  ),
+);
+
+const rawManifestJson = await fs.readFile(
+  path.resolve(import.meta.dirname, '..', 'public', 'manifest.webmanifest'),
+  'utf-8',
+);
+const transformedManifest = JSON.parse(
+  applyWhiteLabelToManifestJson(rawManifestJson, customWhiteLabel),
+);
+assert.equal(transformedManifest.name, 'Örnek Tesis & Fabrika Portalı');
+assert.equal(transformedManifest.short_name, 'Örnek Saha');
+assert.ok(
+  transformedManifest.description.includes('Örnek Tesis & Fabrika Portalı'),
+);
+assert.equal(transformedManifest.start_url, './');
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin & Documents v2 tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2 & white-label HTML/PWA tests passed.',
 );

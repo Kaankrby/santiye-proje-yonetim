@@ -1,5 +1,13 @@
 import type { Metadata, Viewport } from 'next';
+import { readEnv } from '@/lib/app-config';
+import { resolveWhiteLabelMetadata } from '@/lib/white-label-meta';
 import './globals.css';
+
+const whiteLabelMeta = resolveWhiteLabelMetadata({
+  VITE_APP_NAME: readEnv('VITE_APP_NAME'),
+  VITE_APP_SHORT_NAME: readEnv('VITE_APP_SHORT_NAME'),
+  VITE_PROJECT_NAME: readEnv('VITE_PROJECT_NAME'),
+});
 
 export const viewport: Viewport = {
   width: 'device-width',
@@ -9,19 +17,21 @@ export const viewport: Viewport = {
 };
 
 export const metadata: Metadata = {
-  title: 'Şantiye Proje Yönetim Merkezi',
-  description:
-    'Şantiye iş planı, Gantt, mahal QA/QC devir-teslim kartları, dijital saha Kanban ve tedarik takibi tek çalışma alanında.',
+  title: whiteLabelMeta.appName,
+  description: whiteLabelMeta.description,
   manifest: '/manifest.webmanifest',
   icons: {
     icon: '/favicon.svg',
   },
+  appleWebApp: {
+    capable: true,
+    title: whiteLabelMeta.appShortName,
+  },
   openGraph: {
     type: 'website',
     locale: 'tr_TR',
-    title: 'Şantiye Proje Yönetim Merkezi',
-    description:
-      'Şantiye iş planı, mahal teslim kartları, dijital saha Kanban ve teknik koordinasyon portalı.',
+    title: whiteLabelMeta.appName,
+    description: whiteLabelMeta.ogDescription,
   },
 };
 

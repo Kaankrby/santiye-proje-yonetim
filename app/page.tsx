@@ -169,6 +169,7 @@ import {
   type RoleLockConfig,
 } from '@/lib/role-access';
 import {
+  APP_NAME,
   APP_SHORT_NAME,
   APP_SUBTITLE,
   resolvePublicAssetUrl,
@@ -568,6 +569,10 @@ export default function Home() {
       return next;
     });
   }
+
+  useEffect(() => {
+    document.title = APP_NAME;
+  }, []);
 
   useEffect(() => {
     liveWorkspaceRef.current = liveWorkspace;

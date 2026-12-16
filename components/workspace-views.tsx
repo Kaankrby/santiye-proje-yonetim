@@ -1989,9 +1989,12 @@ export function CoordinationView({
   actorLabel,
   isLive,
   canSave,
+  initialSelectedCode,
+  onInitialSelectedHandled,
   onAddConfirmation,
   onUpdateConfirmation,
   onSeedCatalogIssues,
+  onBulkSyncRoomPunches,
   onOpenRoom,
   onArchiveKanbanToDrive,
 }: {
@@ -2003,7 +2006,16 @@ export function CoordinationView({
   actorLabel: string;
   isLive: boolean;
   canSave: boolean;
-  onAddConfirmation: (confirmation: ConfirmationImport) => Promise<void>;
+  initialSelectedCode?: string;
+  onInitialSelectedHandled?: () => void;
+  onAddConfirmation: (
+    confirmation: ConfirmationImport,
+    options?: {
+      linkedRoomCode?: string;
+      linkedPunchId?: string;
+      syncToRoomPunch?: boolean;
+    },
+  ) => Promise<void>;
   onUpdateConfirmation: (
     code: string,
     patch: LiveConfirmationPatch,
@@ -2011,6 +2023,10 @@ export function CoordinationView({
   onSeedCatalogIssues?: (
     items: ConfirmationImport[],
   ) => Promise<{ inserted: number; skipped: number }>;
+  onBulkSyncRoomPunches?: () => Promise<{
+    created: number;
+    updatedRooms: number;
+  }>;
   onOpenRoom?: (roomCode: string) => void;
   onArchiveKanbanToDrive?: () => Promise<void>;
 }) {
@@ -2024,9 +2040,12 @@ export function CoordinationView({
       actorLabel={actorLabel}
       isLive={isLive}
       canSave={canSave}
+      initialSelectedCode={initialSelectedCode}
+      onInitialSelectedHandled={onInitialSelectedHandled}
       onAddConfirmation={onAddConfirmation}
       onUpdateConfirmation={onUpdateConfirmation}
       onSeedCatalogIssues={onSeedCatalogIssues}
+      onBulkSyncRoomPunches={onBulkSyncRoomPunches}
       onOpenRoom={onOpenRoom}
       onArchiveKanbanToDrive={onArchiveKanbanToDrive}
     />

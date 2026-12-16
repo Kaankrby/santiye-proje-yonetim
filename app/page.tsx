@@ -138,6 +138,16 @@ import {
   type ProjectDrawingSheet,
 } from '@/lib/project-drawings';
 import {
+  buildBulkKanbanSyncFromRooms,
+  buildConfirmationPatchFromPunchUpdate,
+  buildKanbanConfirmationFromPunch,
+  buildPunchFromKanbanConfirmation,
+  buildPunchPatchFromConfirmationUpdate,
+  findLinkedConfirmationForPunch,
+  findLinkedPunchForConfirmation,
+  formatPunchLinkTag,
+} from '@/lib/punch-kanban-sync';
+import {
   loadRoleLockConfig,
   saveRoleLockConfig,
   type DisciplineRoleAssignment,
@@ -415,6 +425,7 @@ export default function Home() {
       new URLSearchParams(window.location.search).get('room')?.trim() ?? ''
     );
   });
+  const [deepLinkKanbanCode, setDeepLinkKanbanCode] = useState('');
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine,
   );
@@ -1849,6 +1860,11 @@ export default function Home() {
     navigate('rooms');
   }
 
+  function handleOpenKanbanIssue(issueCode?: string) {
+    setDeepLinkKanbanCode(issueCode?.trim() ?? '');
+    navigate('coordination');
+  }
+
   function navigate(view: View) {
     setActiveView(view);
     setMobileMenuOpen(false);
@@ -1961,7 +1977,67 @@ export default function Home() {
     liveSaveTimers.current.set(code, timer);
   }
 
-  async function handleAddConfirmation(confirmation: ConfirmationImport) {
+  function syncConfirmationUpdateToLinkedRoomPunch(
+    existingConfirmation: ConfirmationImport,
+    patch: LiveConfirmationPatch,
+  ): string | null {
+    const linked = findLinkedPunchForConfirmation(
+      existingConfirmation,
+      activeRooms,
+    );
+    if (!linked) return null;
+    const punchPatch = buildPunchPatchFromConfirmationUpdate({
+      existingConfirmation,
+      patch,
+      punch: linked.punch,
+    });
+    if (!punchPatch) return null;
+    const updatedRoom: RoomHandover = {
+      ...linked.room,
+      punchList: linked.room.punchList.map((punch) =>
+        punch.id === linked.punch.id
+          ? {
+              ...punch,
+              ...punchPatch,
+              linkedKanbanCode:
+                punch.linkedKanbanCode?.trim() || existingConfirmation.code,
+            }
+          : punch,
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+    handleUpdateRoom(updatedRoom);
+    return linked.room.code;
+  }
+
+  async function handleAddConfirmation(
+    confirmation: ConfirmationImport,
+    options?: {
+      linkedRoomCode?: string;
+      linkedPunchId?: string;
+      syncToRoomPunch?: boolean;
+      skipRefresh?: boolean;
+    },
+  ) {
+    const linkRoomPunch = (): string | null => {
+      if (!options?.syncToRoomPunch || !options.linkedRoomCode) return null;
+      const targetCode = options.linkedRoomCode.trim().toUpperCase();
+      const targetRoom = activeRooms.find(
+        (room) => room.code.trim().toUpperCase() === targetCode,
+      );
+      if (!targetRoom) return null;
+      const newPunch = buildPunchFromKanbanConfirmation({
+        confirmation,
+        punchId: options.linkedPunchId,
+      });
+      handleUpdateRoom({
+        ...targetRoom,
+        punchList: [...targetRoom.punchList, newPunch],
+        updatedAt: new Date().toISOString(),
+      });
+      return targetRoom.code;
+    };
+
     if (isCurrentProjectLive && liveWorkspace) {
       if (!liveCanEdit || liveStatus !== 'connected') {
         throw new Error(
@@ -1978,9 +2054,27 @@ export default function Home() {
             }
           : current,
       );
+      setLiveWorkspace((current) =>
+        current
+          ? {
+              ...current,
+              confirmationVersions: {
+                ...current.confirmationVersions,
+                [confirmation.code]: 1,
+              },
+            }
+          : current,
+      );
       scheduleKanbanDriveArchive(nextConfirmations);
-      setNotice(`${confirmation.code} konusu Supabase’e kaydedildi.`);
-      void refreshLiveWorkspace(liveWorkspace.package.project.code);
+      const syncedRoomCode = linkRoomPunch();
+      setNotice(
+        syncedRoomCode
+          ? `${confirmation.code} Supabase’e kaydedildi ve ${syncedRoomCode} mahal eksik listesine bağlandı.`
+          : `${confirmation.code} konusu Supabase’e kaydedildi.`,
+      );
+      if (!options?.skipRefresh && !syncedRoomCode) {
+        void refreshLiveWorkspace(liveWorkspace.package.project.code);
+      }
       return;
     }
 
@@ -1996,13 +2090,23 @@ export default function Home() {
     } else {
       setDemoConfirmationState((current) => [...current, confirmation]);
     }
-    setNotice(`${confirmation.code} konusu yerel önizlemeye eklendi.`);
+    const syncedRoomCode = linkRoomPunch();
+    setNotice(
+      syncedRoomCode
+        ? `${confirmation.code} eklendi ve ${syncedRoomCode} mahal eksik listesine bağlandı.`
+        : `${confirmation.code} konusu yerel önizlemeye eklendi.`,
+    );
   }
 
   async function handleUpdateConfirmation(
     code: string,
     patch: LiveConfirmationPatch,
+    options?: { skipPunchSync?: boolean },
   ) {
+    const existingConfirmation = activeConfirmations.find(
+      (item) => item.code === code,
+    );
+
     if (isCurrentProjectLive && liveWorkspace) {
       if (!liveCanEdit || (isOnline && liveStatus !== 'connected')) {
         setNotice(
@@ -2030,8 +2134,17 @@ export default function Home() {
             payload: { code, patch: patch as Record<string, unknown> },
           }),
         );
+        const syncedRoomCode =
+          !options?.skipPunchSync && existingConfirmation
+            ? syncConfirmationUpdateToLinkedRoomPunch(
+                existingConfirmation,
+                patch,
+              )
+            : null;
         setNotice(
-          `${code} çevrimdışı kuyruğa kaydedildi; internet gelince Supabase’e eşitlenecek.`,
+          syncedRoomCode
+            ? `${code} ve bağlı ${syncedRoomCode} mahal eksiği çevrimdışı kuyruğa kaydedildi.`
+            : `${code} çevrimdışı kuyruğa kaydedildi; internet gelince Supabase’e eşitlenecek.`,
         );
         return;
       }
@@ -2066,7 +2179,18 @@ export default function Home() {
         );
         scheduleKanbanDriveArchive(nextConfirmations);
         setLiveStatus('connected');
-        setNotice(`${code} güncellendi ve Supabase audit geçmişine işlendi.`);
+        const syncedRoomCode =
+          !options?.skipPunchSync && existingConfirmation
+            ? syncConfirmationUpdateToLinkedRoomPunch(
+                existingConfirmation,
+                patch,
+              )
+            : null;
+        setNotice(
+          syncedRoomCode
+            ? `${code} güncellendi ve bağlı ${syncedRoomCode} mahal eksik kartı senkronize edildi.`
+            : `${code} güncellendi ve Supabase audit geçmişine işlendi.`,
+        );
       } catch (error: unknown) {
         setLiveStatus('error');
         setNotice(
@@ -2090,7 +2214,15 @@ export default function Home() {
     } else {
       setDemoConfirmationState(replaceItems);
     }
-    setNotice(`${code} değişikliği yerel önizlemeye uygulandı.`);
+    const syncedRoomCode =
+      !options?.skipPunchSync && existingConfirmation
+        ? syncConfirmationUpdateToLinkedRoomPunch(existingConfirmation, patch)
+        : null;
+    setNotice(
+      syncedRoomCode
+        ? `${code} güncellendi ve bağlı ${syncedRoomCode} mahal eksik kartı senkronize edildi.`
+        : `${code} değişikliği yerel önizlemeye uygulandı.`,
+    );
   }
 
   async function handleSeedFieldIssues(itemsToSeed: ConfirmationImport[]) {
@@ -2751,6 +2883,7 @@ export default function Home() {
     setPendingImport(null);
     setFilter('Tümü');
     setDeepLinkRoomCode('');
+    setDeepLinkKanbanCode('');
     setDemoTaskState(demoTasks);
     setDemoConfirmationState(initialDemoConfirmations);
     setDemoRoomsState(demoRoomHandovers);
@@ -2818,6 +2951,7 @@ export default function Home() {
     pinNote: string;
     category: string;
     roomCode?: string;
+    linkedPunchId?: string;
     xPercent: number;
     yPercent: number;
     photos: FieldPhotoAttachment[];
@@ -2865,6 +2999,11 @@ export default function Home() {
         ? `${detailParts.join(' · ')}\nDrive Fotoğraflar:\n${driveLinks.map((url) => `- ${url}`).join('\n')}`
         : detailParts.join(' · ');
 
+    const pinOrigin =
+      input.roomCode?.trim() && input.linkedPunchId?.trim()
+        ? `Pafta İğnesi ${input.sheet.code} · ${formatPunchLinkTag(input.roomCode, input.linkedPunchId)}`
+        : `Pafta İğnesi ${input.sheet.code}`;
+
     const newIssue: ConfirmationImport = {
       code,
       subject: input.roomCode?.trim()
@@ -2878,13 +3017,15 @@ export default function Home() {
         floor,
         priority: input.category === 'Çakışma' ? 'Kritik' : 'Yüksek',
         stage: 'todo',
-        origin: `Pafta İğnesi ${input.sheet.code}`,
+        origin: pinOrigin,
       }),
       decision: `[${dateLabel} · ${currentActorName}]: ${decisionBody}`,
       closingDocument: '',
     };
 
-    await handleAddConfirmation(newIssue);
+    await handleAddConfirmation(newIssue, {
+      skipRefresh: Boolean(input.linkedPunchId),
+    });
     return code;
   }
 
@@ -2893,6 +3034,8 @@ export default function Home() {
     roomCode: string;
     description: string;
     photos: FieldPhotoAttachment[];
+    punchId?: string;
+    linkedKanbanCode?: string;
   }): Promise<string | undefined> {
     if (
       isCurrentProjectLive &&
@@ -2912,7 +3055,7 @@ export default function Home() {
     }
     const nowIso = new Date().toISOString();
     const punch: PunchItem = {
-      id: makePinPunchId(),
+      id: input.punchId?.trim() || makePinPunchId(),
       phase: 3,
       description: `[Pafta ${input.sheet.code}] ${input.description}`,
       owner: currentActorName,
@@ -2921,6 +3064,9 @@ export default function Home() {
       closingNote: '',
       createdAt: nowIso,
       photos: input.photos,
+      ...(input.linkedKanbanCode?.trim()
+        ? { linkedKanbanCode: input.linkedKanbanCode.trim() }
+        : {}),
     };
     handleUpdateRoom({
       ...room,
@@ -2928,6 +3074,158 @@ export default function Home() {
       updatedAt: nowIso,
     });
     return punch.id;
+  }
+
+  async function handleCreateKanbanFromPunch(
+    room: RoomHandover,
+    punch: PunchItem,
+  ): Promise<string | undefined> {
+    const existingLinked = findLinkedConfirmationForPunch(
+      room.code,
+      punch,
+      activeConfirmations,
+    );
+    if (existingLinked) {
+      return existingLinked.code;
+    }
+    const confirmation = buildKanbanConfirmationFromPunch({
+      room,
+      punch,
+      existingConfirmations: activeConfirmations,
+      actorName: currentActorName,
+    });
+    await handleAddConfirmation(confirmation, { skipRefresh: true });
+    return confirmation.code;
+  }
+
+  async function handleSyncPunchUpdateToKanban(
+    room: RoomHandover,
+    punch: PunchItem,
+    patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'photos'>>,
+  ) {
+    const linkedConfirmation = findLinkedConfirmationForPunch(
+      room.code,
+      punch,
+      activeConfirmations,
+    );
+    if (!linkedConfirmation) return;
+    const confirmationPatch = buildConfirmationPatchFromPunchUpdate({
+      existingConfirmation: linkedConfirmation,
+      roomCode: room.code,
+      punch,
+      patch,
+      actorName: currentActorName,
+    });
+    if (!confirmationPatch) return;
+    await handleUpdateConfirmation(linkedConfirmation.code, confirmationPatch, {
+      skipPunchSync: true,
+    });
+  }
+
+  async function handleBulkSyncRoomPunchesToKanban(): Promise<{
+    created: number;
+    updatedRooms: number;
+  }> {
+    const { newConfirmations, updatedRooms } = buildBulkKanbanSyncFromRooms({
+      rooms: activeRooms,
+      existingConfirmations: activeConfirmations,
+      actorName: currentActorName,
+    });
+    if (newConfirmations.length === 0) {
+      return { created: 0, updatedRooms: 0 };
+    }
+
+    if (isCurrentProjectLive && liveWorkspace) {
+      if (!liveCanEdit || liveStatus !== 'connected') {
+        throw new Error(
+          'Açık mahal eksiklerini canlı Kanban’a aktarmak için düzenleyici girişi ve aktif bağlantı gerekir.',
+        );
+      }
+      setLiveStatus('saving');
+      try {
+        await bulkSeedLiveConfirmations(
+          liveWorkspace.projectId,
+          newConfirmations,
+        );
+        const savedRooms = new Map<string, RoomHandover>();
+        for (const room of updatedRooms) {
+          const serverRoom = await fetchLiveRoomHandoverByCode(
+            liveWorkspace.projectId,
+            room.code,
+          );
+          const mergedRoom = serverRoom
+            ? mergeRoomHandoverConflict(serverRoom, room)
+            : room;
+          const persisted = await saveLiveRoomHandover(
+            liveWorkspace.projectId,
+            mergedRoom,
+          );
+          savedRooms.set(persisted.code, persisted);
+        }
+        const nextConfirmations = [...activeConfirmations, ...newConfirmations];
+        setActivePackage((current) =>
+          current
+            ? {
+                ...current,
+                confirmations: [...current.confirmations, ...newConfirmations],
+              }
+            : current,
+        );
+        setLiveWorkspace((current) => {
+          if (!current) return current;
+          const nextVersions = { ...current.confirmationVersions };
+          for (const item of newConfirmations) {
+            nextVersions[item.code] = 1;
+          }
+          return {
+            ...current,
+            confirmationVersions: nextVersions,
+            roomHandovers: current.roomHandovers.map(
+              (room) => savedRooms.get(room.code) ?? room,
+            ),
+          };
+        });
+        scheduleKanbanDriveArchive(nextConfirmations);
+        setLiveStatus('connected');
+        setNotice(
+          `${newConfirmations.length} açık mahal eksiği (${updatedRooms.length} mahal) canlı Kanban’a aktarıldı ve çift yönlü bağlandı.`,
+        );
+        return {
+          created: newConfirmations.length,
+          updatedRooms: updatedRooms.length,
+        };
+      } catch (error) {
+        setLiveStatus('error');
+        void refreshLiveWorkspace(liveWorkspace.package.project.code);
+        throw error;
+      }
+    }
+
+    if (activePackage) {
+      setActivePackage((current) =>
+        current
+          ? {
+              ...current,
+              confirmations: [...current.confirmations, ...newConfirmations],
+            }
+          : current,
+      );
+    } else {
+      setDemoConfirmationState((current) => [...current, ...newConfirmations]);
+    }
+    const updatedByCode = new Map(
+      updatedRooms.map((room) => [room.code, room]),
+    );
+    setDemoRoomsState((current) =>
+      current.map((room) => updatedByCode.get(room.code) ?? room),
+    );
+    setNotice(
+      `${newConfirmations.length} açık mahal eksiği (${updatedRooms.length} mahal) Kanban panosuna aktarıldı.`,
+    );
+    return {
+      created: newConfirmations.length,
+      updatedRooms: updatedRooms.length,
+    };
   }
 
   async function handleLogin() {
@@ -3916,7 +4214,7 @@ export default function Home() {
               onOpenRoom={handleOpenRoomFromKanban}
               onCreatePinKanbanIssue={handleCreatePinKanbanIssue}
               onCreatePinRoomPunch={handleCreatePinRoomPunch}
-              onOpenKanbanIssue={() => navigate('coordination')}
+              onOpenKanbanIssue={handleOpenKanbanIssue}
             />
           ) : null}
           {activeView === 'plan' ? (
@@ -3942,6 +4240,7 @@ export default function Home() {
               key={deepLinkRoomCode || 'rooms'}
               rooms={activeRooms}
               catalogRooms={demoRoomHandovers}
+              confirmations={activeConfirmations}
               initialRoomCode={deepLinkRoomCode}
               projectName={activeProject.name}
               actorLabel={currentActorName}
@@ -3962,6 +4261,10 @@ export default function Home() {
               onCreateRoom={handleCreateRoom}
               onSeedCatalogRooms={handleSeedCatalogRooms}
               onUpdateRoom={handleUpdateRoom}
+              onOpenKanbanIssue={handleOpenKanbanIssue}
+              onCreateKanbanFromPunch={handleCreateKanbanFromPunch}
+              onSyncPunchUpdateToKanban={handleSyncPunchUpdateToKanban}
+              onBulkSyncOpenPunchesToKanban={handleBulkSyncRoomPunchesToKanban}
             />
           ) : null}
           {activeView === 'procurement' ? (
@@ -4098,6 +4401,7 @@ export default function Home() {
           ) : null}
           {activeView === 'coordination' ? (
             <CoordinationView
+              key={deepLinkKanbanCode || 'coordination'}
               confirmations={activeConfirmations}
               catalogIssues={initialDemoConfirmations}
               rooms={activeRooms}
@@ -4109,9 +4413,12 @@ export default function Home() {
                 !isCurrentProjectLive ||
                 (liveCanEdit && (liveStatus === 'connected' || !isOnline))
               }
+              initialSelectedCode={deepLinkKanbanCode}
+              onInitialSelectedHandled={() => setDeepLinkKanbanCode('')}
               onAddConfirmation={handleAddConfirmation}
               onUpdateConfirmation={handleUpdateConfirmation}
               onSeedCatalogIssues={handleSeedFieldIssues}
+              onBulkSyncRoomPunches={handleBulkSyncRoomPunchesToKanban}
               onOpenRoom={handleOpenRoomFromKanban}
               onArchiveKanbanToDrive={() =>
                 archiveKanbanToDrive(activeConfirmations, true)

@@ -41,6 +41,7 @@ import {
   ISSUE_DISCIPLINES,
   SAMPLE_FIELD_ISSUES_CATALOG,
   appendIssueNote,
+  nextIssueCode,
   parseIssueMeta,
   serializeIssueSource,
   transitionIssueStage,
@@ -70,6 +71,18 @@ import {
   resolveDrawingAssetUrl,
 } from '../lib/project-drawings.ts';
 import { buildQrMatrix, buildQrSvgDataUri } from '../lib/qr-svg.ts';
+import {
+  buildBulkKanbanSyncFromRooms,
+  buildConfirmationPatchFromPunchUpdate,
+  buildKanbanConfirmationFromPunch,
+  buildPunchFromKanbanConfirmation,
+  buildPunchPatchFromConfirmationUpdate,
+  findLinkedConfirmationForPunch,
+  findLinkedPunchForConfirmation,
+  findUnsyncedOpenRoomPunches,
+  formatPunchLinkTag,
+  parsePunchLinkFromConfirmation,
+} from '../lib/punch-kanban-sync.ts';
 import {
   canActorSignDiscipline,
   getActorAssignedRole,
@@ -3219,6 +3232,251 @@ assert.equal(
   '2026-12-15T05:00:00Z',
 );
 
+// ---------------------------------------------------------------------------
+// Bidirectional Room Punch List <-> Kanban Synchronization tests
+// ---------------------------------------------------------------------------
+const syncTestRoom = createDefaultRoomHandover({
+  code: 'PRJ/201/001',
+  name: 'Islak Üretim Hazırlık',
+  floor: 'Zemin Kat (00 FFL · ±0,00 m)',
+  areaSqm: 125,
+  profile: 'wet-production',
+});
+const syncPunchOpen = {
+  id: 'punch-sync-001',
+  phase: 2,
+  description: 'Doğu duvarında gider eğimi ve su yalıtımı tamamlanacak',
+  owner: 'Yalıtım Ekibi',
+  dueDate: '2026-12-22',
+  status: 'Açık',
+  closingNote: '',
+  createdAt: '2026-12-16',
+  photos: [
+    {
+      id: 'photo-sync-1',
+      dataUrl: 'data:image/jpeg;base64,AA==',
+      caption: 'Doğu duvar detayı',
+      addedBy: 'Proje Yöneticisi',
+      addedAt: '2026-12-16T09:00:00Z',
+      driveUrl: 'https://drive.google.com/file/d/syncPhoto1/view',
+      driveStatus: 'synced',
+    },
+  ],
+};
+const expectedFirstSyncCode = nextIssueCode(SAMPLE_FIELD_ISSUES_CATALOG, 'SH');
+const createdKanbanFromPunch = buildKanbanConfirmationFromPunch({
+  room: syncTestRoom,
+  punch: syncPunchOpen,
+  existingConfirmations: [...SAMPLE_FIELD_ISSUES_CATALOG],
+  actorName: 'Proje Yöneticisi',
+  dateStr: '16.12.2026',
+});
+assert.equal(createdKanbanFromPunch.code, expectedFirstSyncCode);
+assert.equal(createdKanbanFromPunch.status, 'Açık');
+assert.ok(createdKanbanFromPunch.subject.includes('PRJ/201/001'));
+assert.ok(createdKanbanFromPunch.source.includes('Zemin Kat'));
+assert.ok(
+  createdKanbanFromPunch.source.includes(
+    formatPunchLinkTag('PRJ/201/001', 'punch-sync-001'),
+  ),
+);
+assert.ok(
+  createdKanbanFromPunch.decision.includes(
+    'https://drive.google.com/file/d/syncPhoto1/view',
+  ),
+);
+
+const parsedLink = parsePunchLinkFromConfirmation(createdKanbanFromPunch);
+assert.deepEqual(parsedLink, {
+  roomCode: 'PRJ/201/001',
+  punchId: 'punch-sync-001',
+});
+
+// Stage transition must preserve the Mahal Punch link tag cleanly
+const movedToInProgress = transitionIssueStage(
+  createdKanbanFromPunch,
+  'in_progress',
+);
+assert.deepEqual(parsePunchLinkFromConfirmation(movedToInProgress), {
+  roomCode: 'PRJ/201/001',
+  punchId: 'punch-sync-001',
+});
+
+const linkedPunchItem = {
+  ...syncPunchOpen,
+  linkedKanbanCode: createdKanbanFromPunch.code,
+};
+const syncRoomWithLinkedPunch = {
+  ...syncTestRoom,
+  punchList: [linkedPunchItem],
+};
+
+// Lookup helpers work in both directions
+assert.equal(
+  findLinkedConfirmationForPunch(syncTestRoom.code, linkedPunchItem, [
+    movedToInProgress,
+  ])?.code,
+  expectedFirstSyncCode,
+);
+assert.equal(
+  findLinkedPunchForConfirmation(movedToInProgress, [syncRoomWithLinkedPunch])
+    ?.punch.id,
+  'punch-sync-001',
+);
+
+// Direction 1: Closing punch in Room -> produces Kanban close patch
+const closeKanbanPatch = buildConfirmationPatchFromPunchUpdate({
+  existingConfirmation: movedToInProgress,
+  roomCode: syncTestRoom.code,
+  punch: linkedPunchItem,
+  patch: {
+    status: 'Kapatıldı',
+    closingNote: 'Lazerle eğim doğrulandı, yalıtım testi OK',
+  },
+  actorName: 'Proje Yöneticisi',
+  dateStr: '16.12.2026',
+});
+assert.ok(closeKanbanPatch);
+assert.equal(closeKanbanPatch.status, 'Kapatıldı');
+assert.equal(closeKanbanPatch.closingDocument, 'PRJ/201/001 Punch');
+assert.ok(
+  closeKanbanPatch.decision?.includes(
+    'Lazerle eğim doğrulandı, yalıtım testi OK',
+  ),
+);
+
+// Re-applying same closed status returns null (loop prevention)
+const closedKanbanCard = { ...movedToInProgress, ...closeKanbanPatch };
+assert.equal(
+  buildConfirmationPatchFromPunchUpdate({
+    existingConfirmation: closedKanbanCard,
+    roomCode: syncTestRoom.code,
+    punch: { ...linkedPunchItem, status: 'Kapatıldı' },
+    patch: { status: 'Kapatıldı' },
+    actorName: 'Proje Yöneticisi',
+  }),
+  null,
+);
+
+// Direction 2: Reopening card in Kanban -> produces Room punch reopen patch
+const reopenDecision = appendIssueNote(
+  closedKanbanCard.decision,
+  'Köşe dönüşünde tekrar rötuş gerekiyor.',
+  'Saha Mühendisi',
+  '16.12.2026',
+);
+const reopenPunchPatch = buildPunchPatchFromConfirmationUpdate({
+  existingConfirmation: closedKanbanCard,
+  patch: {
+    status: 'Açık',
+    decision: reopenDecision,
+  },
+  punch: {
+    ...linkedPunchItem,
+    status: 'Kapatıldı',
+    closingNote: 'Lazerle eğim doğrulandı',
+  },
+});
+assert.ok(reopenPunchPatch);
+assert.equal(reopenPunchPatch.status, 'Açık');
+assert.ok(
+  reopenPunchPatch.closingNote?.includes(
+    'Köşe dönüşünde tekrar rötuş gerekiyor.',
+  ),
+);
+
+// Direction 2b: Closing card in Kanban -> closes open room punch with closing doc
+const kanbanCloseDecision = appendIssueNote(
+  movedToInProgress.decision,
+  'Saha kontrolü sonrası kabul edildi.',
+  'Elektrik Sorumlusu',
+  '16.12.2026',
+);
+const closePunchPatchFromKanban = buildPunchPatchFromConfirmationUpdate({
+  existingConfirmation: movedToInProgress,
+  patch: {
+    status: 'Kapatıldı',
+    decision: kanbanCloseDecision,
+    closingDocument: 'TUT-2026-12-16',
+  },
+  punch: linkedPunchItem,
+});
+assert.ok(closePunchPatchFromKanban);
+assert.equal(closePunchPatchFromKanban.status, 'Kapatıldı');
+assert.ok(closePunchPatchFromKanban.closingNote?.includes('TUT-2026-12-16'));
+
+// Direction 3: Creating linked room punch from Kanban form
+const createdPunchFromKanban = buildPunchFromKanbanConfirmation({
+  confirmation: movedToInProgress,
+  punchId: 'punch-from-kanban-1',
+  createdAt: '2026-12-16',
+});
+assert.equal(createdPunchFromKanban.id, 'punch-from-kanban-1');
+assert.equal(createdPunchFromKanban.linkedKanbanCode, expectedFirstSyncCode);
+assert.equal(createdPunchFromKanban.status, 'Açık');
+
+// Direction 4: Bulk sync only picks up unsynced OPEN room punches
+const unlinkedOpenPunch = {
+  id: 'punch-unlinked-open',
+  phase: 3,
+  description: 'Seramik derz dolgu eksikliği',
+  owner: 'Seramik Ekibi',
+  dueDate: null,
+  status: 'Açık',
+  closingNote: '',
+  createdAt: '2026-12-16',
+  photos: [],
+};
+const unlinkedClosedPunch = {
+  id: 'punch-unlinked-closed',
+  phase: 1,
+  description: 'Kapanmış kaba imalat eksiği',
+  owner: 'Kaba Ekibi',
+  dueDate: null,
+  status: 'Kapatıldı',
+  closingNote: 'Tamamlandı',
+  createdAt: '2026-12-15',
+  photos: [],
+};
+const bulkTestRoom = {
+  ...syncTestRoom,
+  punchList: [linkedPunchItem, unlinkedOpenPunch, unlinkedClosedPunch],
+};
+const unsyncedList = findUnsyncedOpenRoomPunches(
+  [bulkTestRoom],
+  [movedToInProgress],
+);
+assert.equal(unsyncedList.length, 1);
+assert.equal(unsyncedList[0].punch.id, 'punch-unlinked-open');
+
+const expectedSecondSyncCode = nextIssueCode(
+  [...SAMPLE_FIELD_ISSUES_CATALOG, movedToInProgress],
+  'SH',
+);
+const bulkSyncPlan = buildBulkKanbanSyncFromRooms({
+  rooms: [bulkTestRoom],
+  existingConfirmations: [...SAMPLE_FIELD_ISSUES_CATALOG, movedToInProgress],
+  actorName: 'Proje Yöneticisi',
+  dateStr: '16.12.2026',
+});
+assert.equal(bulkSyncPlan.newConfirmations.length, 1);
+assert.equal(bulkSyncPlan.newConfirmations[0].code, expectedSecondSyncCode);
+assert.equal(bulkSyncPlan.updatedRooms.length, 1);
+const syncedPunchInBulk = bulkSyncPlan.updatedRooms[0].punchList.find(
+  (p) => p.id === 'punch-unlinked-open',
+);
+assert.equal(syncedPunchInBulk?.linkedKanbanCode, expectedSecondSyncCode);
+
+// Optimistic-lock conflict merge preserves linkedKanbanCode
+const conflictMergedWithLink = mergeRoomHandoverConflict(
+  { ...syncTestRoom, version: 3, punchList: [syncPunchOpen] },
+  { ...syncTestRoom, version: 2, punchList: [linkedPunchItem] },
+);
+assert.equal(
+  conflictMergedWithLink.punchList[0]?.linkedKanbanCode,
+  expectedFirstSyncCode,
+);
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest & PM fast-track tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track & bidirectional Punch<->Kanban sync tests passed.',
 );

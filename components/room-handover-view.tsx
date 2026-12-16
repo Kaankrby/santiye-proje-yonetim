@@ -3,12 +3,14 @@
 import { useState, type ChangeEvent, type SyntheticEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   Building2,
   Camera,
   CheckCircle2,
   ClipboardCheck,
   CloudUpload,
   Database,
+  ExternalLink,
   FolderOpen,
   Image as ImageIcon,
   Lock,
@@ -51,8 +53,14 @@ import {
   prepareFieldPhotoAttachment,
   retryPhotoDriveUpload,
 } from '@/lib/drive-upload';
+import { kanbanStageLabel, parseIssueMeta } from '@/lib/field-issues';
 import { formatDate } from '@/lib/format';
 import { MAX_PHOTOS_PER_ENTRY } from '@/lib/photo-utils';
+import type { ConfirmationImport } from '@/lib/plan-import';
+import {
+  findLinkedConfirmationForPunch,
+  findUnsyncedOpenRoomPunches,
+} from '@/lib/punch-kanban-sync';
 import {
   CHECK_STATUSES,
   HANDOVER_DECISIONS,
@@ -112,6 +120,7 @@ const FLOOR_PRESETS = [
 export function RoomHandoverView({
   rooms,
   catalogRooms = [],
+  confirmations = [],
   projectName,
   actorLabel,
   actorEmail = '',
@@ -123,9 +132,14 @@ export function RoomHandoverView({
   onCreateRoom,
   onSeedCatalogRooms,
   onUpdateRoom,
+  onOpenKanbanIssue,
+  onCreateKanbanFromPunch,
+  onSyncPunchUpdateToKanban,
+  onBulkSyncOpenPunchesToKanban,
 }: {
   rooms: RoomHandover[];
   catalogRooms?: RoomHandover[];
+  confirmations?: ConfirmationImport[];
   projectName: string;
   actorLabel: string;
   actorEmail?: string;
@@ -139,6 +153,20 @@ export function RoomHandoverView({
     rooms: RoomHandover[],
   ) => Promise<{ inserted: number; skipped: number }>;
   onUpdateRoom: (room: RoomHandover) => void;
+  onOpenKanbanIssue?: (code: string) => void;
+  onCreateKanbanFromPunch?: (
+    room: RoomHandover,
+    punch: PunchItem,
+  ) => Promise<string | undefined>;
+  onSyncPunchUpdateToKanban?: (
+    room: RoomHandover,
+    punch: PunchItem,
+    patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'photos'>>,
+  ) => Promise<void> | void;
+  onBulkSyncOpenPunchesToKanban?: () => Promise<{
+    created: number;
+    updatedRooms: number;
+  }>;
 }) {
   const [selectedCode, setSelectedCode] = useState<string>(initialRoomCode);
   const [qrModalRooms, setQrModalRooms] = useState<RoomHandover[]>([]);
@@ -178,9 +206,15 @@ export function RoomHandoverView({
   const [punchDescription, setPunchDescription] = useState('');
   const [punchOwner, setPunchOwner] = useState('');
   const [punchDueDate, setPunchDueDate] = useState('');
+  const [punchSyncToKanban, setPunchSyncToKanban] = useState(true);
+  const [punchSubmitBusy, setPunchSubmitBusy] = useState(false);
+  const [punchSyncBusyId, setPunchSyncBusyId] = useState<string | null>(null);
+  const [bulkPunchSyncBusy, setBulkPunchSyncBusy] = useState(false);
+  const [punchSyncNotice, setPunchSyncNotice] = useState('');
   const [punchError, setPunchError] = useState('');
 
   const readOnly = isLive && (!canEdit || !roomTableReady);
+  const unsyncedOpenPunches = findUnsyncedOpenRoomPunches(rooms, confirmations);
   const effectiveCanFastTrack =
     !readOnly &&
     (canFastTrack ??
@@ -587,15 +621,15 @@ export function RoomHandoverView({
     });
   }
 
-  function handleAddPunch(event: SyntheticEvent<HTMLFormElement>) {
+  async function handleAddPunch(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!activeRoom || readOnly) return;
+    if (!activeRoom || readOnly || punchSubmitBusy) return;
     const cleanDescription = punchDescription.trim();
     if (!cleanDescription) {
       setPunchError('Eksik / kusur açıklaması zorunludur.');
       return;
     }
-    const newPunch: PunchItem = {
+    const basePunch: PunchItem = {
       id: `punch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       phase: punchPhase,
       description: cleanDescription,
@@ -606,29 +640,144 @@ export function RoomHandoverView({
       createdAt: todayIsoDate(),
       photos: [],
     };
-    onUpdateRoom({
-      ...activeRoom,
-      punchList: [...activeRoom.punchList, newPunch],
-      updatedAt: new Date().toISOString(),
-    });
-    setPunchDescription('');
-    setPunchOwner('');
-    setPunchDueDate('');
     setPunchError('');
+    setPunchSyncNotice('');
+    setPunchSubmitBusy(true);
+    let linkedKanbanCode: string | undefined;
+    let syncWarning = '';
+    try {
+      if (punchSyncToKanban && onCreateKanbanFromPunch) {
+        try {
+          const createdCode = await onCreateKanbanFromPunch(
+            activeRoom,
+            basePunch,
+          );
+          if (createdCode?.trim()) {
+            linkedKanbanCode = createdCode.trim();
+          }
+        } catch (cause) {
+          syncWarning =
+            cause instanceof Error
+              ? cause.message
+              : 'Kanban kartı oluşturulamadı.';
+        }
+      }
+      const newPunch: PunchItem = linkedKanbanCode
+        ? { ...basePunch, linkedKanbanCode }
+        : basePunch;
+      onUpdateRoom({
+        ...activeRoom,
+        punchList: [...activeRoom.punchList, newPunch],
+        updatedAt: new Date().toISOString(),
+      });
+      setPunchDescription('');
+      setPunchOwner('');
+      setPunchDueDate('');
+      if (linkedKanbanCode) {
+        setPunchSyncNotice(
+          `Eksik mahale eklendi ve Kanban’da ${linkedKanbanCode} kartıyla çift yönlü bağlandı.`,
+        );
+      } else if (syncWarning) {
+        setPunchError(
+          `Eksik mahale kaydedildi ancak Kanban’a aktarılamadı: ${syncWarning}`,
+        );
+      }
+    } finally {
+      setPunchSubmitBusy(false);
+    }
   }
 
   function updatePunchItem(
     punchId: string,
-    patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'photos'>>,
+    patch: Partial<
+      Pick<PunchItem, 'status' | 'closingNote' | 'photos' | 'linkedKanbanCode'>
+    >,
+    options?: { syncKanban?: boolean },
   ) {
     if (!activeRoom || readOnly) return;
-    onUpdateRoom({
+    const targetPunch = activeRoom.punchList.find(
+      (punch) => punch.id === punchId,
+    );
+    const updatedRoom: RoomHandover = {
       ...activeRoom,
       punchList: activeRoom.punchList.map((punch) =>
         punch.id === punchId ? { ...punch, ...patch } : punch,
       ),
       updatedAt: new Date().toISOString(),
-    });
+    };
+    onUpdateRoom(updatedRoom);
+
+    const shouldSync =
+      options?.syncKanban ??
+      (patch.status !== undefined || patch.photos !== undefined);
+    if (shouldSync && targetPunch && onSyncPunchUpdateToKanban) {
+      const mergedPunch: PunchItem = { ...targetPunch, ...patch };
+      void onSyncPunchUpdateToKanban(updatedRoom, mergedPunch, {
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.closingNote !== undefined
+          ? { closingNote: patch.closingNote }
+          : {}),
+        ...(patch.photos !== undefined ? { photos: patch.photos } : {}),
+      });
+    }
+  }
+
+  async function handlePushSinglePunchToKanban(punch: PunchItem) {
+    if (
+      !activeRoom ||
+      readOnly ||
+      !onCreateKanbanFromPunch ||
+      punchSyncBusyId
+    ) {
+      return;
+    }
+    setPunchError('');
+    setPunchSyncNotice('');
+    setPunchSyncBusyId(punch.id);
+    try {
+      const createdCode = await onCreateKanbanFromPunch(activeRoom, punch);
+      if (createdCode?.trim()) {
+        updatePunchItem(
+          punch.id,
+          { linkedKanbanCode: createdCode.trim() },
+          { syncKanban: false },
+        );
+        setPunchSyncNotice(
+          `${activeRoom.code} eksiği Kanban’da ${createdCode.trim()} kartıyla bağlandı.`,
+        );
+      }
+    } catch (cause) {
+      setPunchError(
+        cause instanceof Error
+          ? cause.message
+          : 'Eksik Kanban panosuna aktarılamadı.',
+      );
+    } finally {
+      setPunchSyncBusyId(null);
+    }
+  }
+
+  async function handleBulkSyncOpenPunches() {
+    if (readOnly || !onBulkSyncOpenPunchesToKanban || bulkPunchSyncBusy) return;
+    setPunchError('');
+    setPunchSyncNotice('');
+    setBulkPunchSyncBusy(true);
+    try {
+      const result = await onBulkSyncOpenPunchesToKanban();
+      setPunchSyncNotice(
+        result.created > 0
+          ? `${result.created} açık mahal eksiği (${result.updatedRooms} mahal) Kanban panosuna aktarıldı ve çift yönlü bağlandı.`
+          : 'Tüm açık mahal eksikleri zaten Kanban panosuyla senkronize.',
+      );
+    } catch (cause) {
+      setPunchError(
+        cause instanceof Error
+          ? cause.message
+          : 'Açık eksikler Kanban’a aktarılamadı.',
+      );
+    } finally {
+      setBulkPunchSyncBusy(false);
+    }
   }
 
   async function handlePunchPhotoUpload(
@@ -2117,17 +2266,41 @@ export function RoomHandoverView({
           {/* 4. Tespit Edilen Eksikler (Punch List) ve Termin Takibi */}
           <Card className="print-section border-0 bg-white shadow-[0_8px_30px_rgba(36,61,54,.05)]">
             <CardHeader className="border-b border-[#edf1ef] px-5 py-4">
-              <SectionTitle
-                eyebrow="Eksik listesi & termin"
-                title={`Tespit Edilen Eksikler (Punch List · ${activeRoom.punchList.length})`}
-                detail="Uygulama kuralı: Bir önceki fazda şartlı / eksikli notu düşülen kalemler giderilmeden ilgili yüzeyde üst kaplama imalatı kapatılmaz."
-              />
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <SectionTitle
+                  eyebrow="Eksik listesi & Kanban senkronizasyonu"
+                  title={`Tespit Edilen Eksikler (Punch List · ${activeRoom.punchList.length})`}
+                  detail="Mahale eklenen eksikler Kanban panosuna otomatik bağlanır; bir tarafta kapatılan veya yeniden açılan kayıt diğer tarafa anında yansır."
+                />
+                {!readOnly &&
+                onBulkSyncOpenPunchesToKanban &&
+                unsyncedOpenPunches.length > 0 ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={bulkPunchSyncBusy}
+                    onClick={() => void handleBulkSyncOpenPunches()}
+                    className="no-print h-9 shrink-0 border-[#bcd8ca] bg-[#eff8f3] text-[#1f5c4a] hover:bg-[#e1f2e9]"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" />
+                    {bulkPunchSyncBusy
+                      ? 'Aktarılıyor…'
+                      : `Açık Eksikleri Kanban’a Aktar (${unsyncedOpenPunches.length})`}
+                  </Button>
+                ) : null}
+              </div>
             </CardHeader>
             <CardContent className="space-y-4 p-5">
+              {punchSyncNotice ? (
+                <output className="no-print block rounded-xl border border-[#b9decb] bg-[#ebf8f1] px-3.5 py-2 text-xs font-semibold text-[#1f5c4a]">
+                  {punchSyncNotice}
+                </output>
+              ) : null}
               {!readOnly ? (
                 <form
                   id="room-punch-list-form"
-                  onSubmit={handleAddPunch}
+                  onSubmit={(event) => void handleAddPunch(event)}
                   className="no-print space-y-3 rounded-xl border border-[#e3ebe7] bg-[#f8fbf9] p-4"
                 >
                   <p className="text-xs font-bold text-[#2b413d]">
@@ -2138,6 +2311,7 @@ export function RoomHandoverView({
                       Faz
                       <select
                         value={punchPhase}
+                        disabled={punchSubmitBusy}
                         onChange={(event) =>
                           setPunchPhase(
                             Number(event.target.value) as RoomPhaseNumber,
@@ -2156,6 +2330,7 @@ export function RoomHandoverView({
                       Eksik / kusur açıklaması *
                       <input
                         type="text"
+                        disabled={punchSubmitBusy}
                         value={punchDescription}
                         onChange={(event) =>
                           setPunchDescription(event.target.value)
@@ -2168,6 +2343,7 @@ export function RoomHandoverView({
                       Sorumlu ekip
                       <input
                         type="text"
+                        disabled={punchSubmitBusy}
                         value={punchOwner}
                         onChange={(event) => setPunchOwner(event.target.value)}
                         placeholder="Yalıtım ekibi"
@@ -2178,6 +2354,7 @@ export function RoomHandoverView({
                       Termin
                       <input
                         type="date"
+                        disabled={punchSubmitBusy}
                         value={punchDueDate}
                         onChange={(event) =>
                           setPunchDueDate(event.target.value)
@@ -2191,119 +2368,225 @@ export function RoomHandoverView({
                       {punchError}
                     </p>
                   ) : null}
-                  <Button
-                    type="submit"
-                    size="sm"
-                    className="bg-[#236b58] text-white hover:bg-[#1d594a]"
-                  >
-                    <Plus className="h-3.5 w-3.5" /> Eksik listesine ekle
-                  </Button>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    {onCreateKanbanFromPunch ? (
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#2d4e44]">
+                        <input
+                          type="checkbox"
+                          checked={punchSyncToKanban}
+                          disabled={punchSubmitBusy}
+                          onChange={(event) =>
+                            setPunchSyncToKanban(event.target.checked)
+                          }
+                          className="h-4 w-4 rounded border-[#b8cfc4] accent-[#236b58]"
+                        />
+                        <span>
+                          Teyit & Koordinasyon (Kanban) panosuna da ekle (çift
+                          yönlü senkronize)
+                        </span>
+                      </label>
+                    ) : (
+                      <span />
+                    )}
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={punchSubmitBusy}
+                      className="bg-[#236b58] text-white hover:bg-[#1d594a]"
+                    >
+                      <Plus className="h-3.5 w-3.5" />{' '}
+                      {punchSubmitBusy
+                        ? 'Kaydediliyor…'
+                        : 'Eksik listesine ekle'}
+                    </Button>
+                  </div>
                 </form>
               ) : null}
 
               {activeRoom.punchList.length > 0 ? (
                 <div className="space-y-2.5">
-                  {activeRoom.punchList.map((punch, index) => (
-                    <div
-                      key={punch.id}
-                      className="flex flex-col gap-3 rounded-xl border border-[#e6eeea] bg-[#fbfcfb] p-3.5 sm:flex-row sm:items-start sm:justify-between"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="rounded-md bg-[#fff3dd] px-2 py-0.5 text-[10px] font-bold text-[#9a681e]">
-                            #{index + 1} · Faz {punch.phase}
-                          </span>
-                          <StatusPill label={punch.status} />
-                          <span className="text-[10px] text-[#7c8e87]">
-                            Sorumlu: {punch.owner}
-                            {punch.dueDate
-                              ? ` · Termin: ${formatDate(punch.dueDate)}`
-                              : ''}
-                          </span>
-                        </div>
-                        <p className="mt-2 text-xs font-semibold text-[#2b413d]">
-                          {punch.description}
-                        </p>
-                        <div className="mt-2 flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            disabled={readOnly}
-                            value={punch.closingNote}
-                            onChange={(event) =>
-                              updatePunchItem(punch.id, {
-                                closingNote: event.target.value,
-                              })
-                            }
-                            placeholder="Kapanış kanıtı / notu"
-                            aria-label={`Punch ${index + 1} kapanış notu`}
-                            className="h-9 min-w-0 flex-1 rounded-md border border-[#e4ece8] bg-white px-2.5 text-xs text-[#4c645c] outline-none focus:border-[#6c9b88] disabled:bg-[#f3f6f4] sm:h-7 sm:text-[11px]"
-                          />
-                          {!readOnly ? (
-                            <label
-                              htmlFor={`punch-photo-${punch.id}`}
-                              title="Eksik kaydına fotoğraf ekle"
-                              className={cn(
-                                'no-print inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[#d4e3db] bg-white px-2 text-[10px] font-semibold text-[#2b6251] hover:bg-[#eef7f2] sm:h-7',
-                                photoBusyKey === `punch-${punch.id}` &&
-                                  'pointer-events-none opacity-60',
-                              )}
-                            >
-                              <Camera className="h-3.5 w-3.5" />
-                              <span className="hidden sm:inline">
-                                {photoBusyKey === `punch-${punch.id}`
-                                  ? 'Yükleniyor…'
-                                  : 'Foto'}
-                              </span>
-                              <input
-                                id={`punch-photo-${punch.id}`}
-                                type="file"
-                                accept="image/*"
-                                capture="environment"
-                                multiple
-                                className="sr-only"
-                                onChange={(event) =>
-                                  void handlePunchPhotoUpload(punch, event)
+                  {activeRoom.punchList.map((punch, index) => {
+                    const linkedConfirmation = findLinkedConfirmationForPunch(
+                      activeRoom.code,
+                      punch,
+                      confirmations,
+                    );
+                    const linkedCode =
+                      linkedConfirmation?.code ??
+                      punch.linkedKanbanCode?.trim() ??
+                      '';
+                    const linkedStageText = linkedConfirmation
+                      ? kanbanStageLabel(
+                          parseIssueMeta(linkedConfirmation).stage,
+                        )
+                      : '';
+                    return (
+                      <div
+                        key={punch.id}
+                        className="flex flex-col gap-3 rounded-xl border border-[#e6eeea] bg-[#fbfcfb] p-3.5 sm:flex-row sm:items-start sm:justify-between"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-[#fff3dd] px-2 py-0.5 text-[10px] font-bold text-[#9a681e]">
+                              #{index + 1} · Faz {punch.phase}
+                            </span>
+                            <StatusPill label={punch.status} />
+                            {linkedCode ? (
+                              onOpenKanbanIssue ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenKanbanIssue(linkedCode)}
+                                  title="Kanban kartını aç"
+                                  className="no-print inline-flex items-center gap-1 rounded-full border border-[#b9decb] bg-[#eef8f2] px-2 py-0.5 text-[10px] font-bold text-[#1f5c4a] transition hover:border-[#236b58] hover:bg-[#dff1e8]"
+                                >
+                                  <ArrowLeftRight className="h-2.5 w-2.5" />
+                                  <span className="font-mono">
+                                    {linkedCode}
+                                  </span>
+                                  {linkedStageText ? (
+                                    <span className="font-semibold text-[#3a6c5c]">
+                                      · {linkedStageText}
+                                    </span>
+                                  ) : null}
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-[#b9decb] bg-[#eef8f2] px-2 py-0.5 text-[10px] font-bold text-[#1f5c4a]">
+                                  <ArrowLeftRight className="h-2.5 w-2.5" />
+                                  <span className="font-mono">
+                                    {linkedCode}
+                                  </span>
+                                </span>
+                              )
+                            ) : !readOnly && onCreateKanbanFromPunch ? (
+                              <button
+                                type="button"
+                                disabled={punchSyncBusyId === punch.id}
+                                onClick={() =>
+                                  void handlePushSinglePunchToKanban(punch)
+                                }
+                                className="no-print inline-flex items-center gap-1 rounded-full border border-[#d6e1dc] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#2d5e4e] transition hover:border-[#8bbba7] hover:bg-[#eff8f3] disabled:opacity-60"
+                              >
+                                <ArrowLeftRight className="h-2.5 w-2.5" />
+                                {punchSyncBusyId === punch.id
+                                  ? 'Aktarılıyor…'
+                                  : 'Kanban’a Aktar'}
+                              </button>
+                            ) : null}
+                            <span className="text-[10px] text-[#7c8e87]">
+                              Sorumlu: {punch.owner}
+                              {punch.dueDate
+                                ? ` · Termin: ${formatDate(punch.dueDate)}`
+                                : ''}
+                            </span>
+                          </div>
+                          <p className="mt-2 text-xs font-semibold text-[#2b413d]">
+                            {punch.description}
+                          </p>
+                          <div className="mt-2 flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              disabled={readOnly}
+                              value={punch.closingNote}
+                              onChange={(event) =>
+                                updatePunchItem(
+                                  punch.id,
+                                  { closingNote: event.target.value },
+                                  { syncKanban: false },
+                                )
+                              }
+                              onBlur={(event) => {
+                                const trimmed = event.target.value.trim();
+                                if (
+                                  trimmed &&
+                                  linkedCode &&
+                                  onSyncPunchUpdateToKanban
+                                ) {
+                                  void onSyncPunchUpdateToKanban(
+                                    activeRoom,
+                                    { ...punch, closingNote: trimmed },
+                                    { closingNote: trimmed },
+                                  );
+                                }
+                              }}
+                              placeholder="Kapanış kanıtı / notu"
+                              aria-label={`Punch ${index + 1} kapanış notu`}
+                              className="h-9 min-w-0 flex-1 rounded-md border border-[#e4ece8] bg-white px-2.5 text-xs text-[#4c645c] outline-none focus:border-[#6c9b88] disabled:bg-[#f3f6f4] sm:h-7 sm:text-[11px]"
+                            />
+                            {!readOnly ? (
+                              <label
+                                htmlFor={`punch-photo-${punch.id}`}
+                                title="Eksik kaydına fotoğraf ekle"
+                                className={cn(
+                                  'no-print inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[#d4e3db] bg-white px-2 text-[10px] font-semibold text-[#2b6251] hover:bg-[#eef7f2] sm:h-7',
+                                  photoBusyKey === `punch-${punch.id}` &&
+                                    'pointer-events-none opacity-60',
+                                )}
+                              >
+                                <Camera className="h-3.5 w-3.5" />
+                                <span className="hidden sm:inline">
+                                  {photoBusyKey === `punch-${punch.id}`
+                                    ? 'Yükleniyor…'
+                                    : 'Foto'}
+                                </span>
+                                <input
+                                  id={`punch-photo-${punch.id}`}
+                                  type="file"
+                                  accept="image/*"
+                                  capture="environment"
+                                  multiple
+                                  className="sr-only"
+                                  onChange={(event) =>
+                                    void handlePunchPhotoUpload(punch, event)
+                                  }
+                                />
+                              </label>
+                            ) : null}
+                          </div>
+                          {Array.isArray(punch.photos) &&
+                          punch.photos.length > 0 ? (
+                            <div className="mt-2">
+                              <PhotoThumbnailStrip
+                                photos={punch.photos}
+                                readOnly={readOnly}
+                                onPreview={setPreviewPhoto}
+                                onRemove={(photoId) =>
+                                  updatePunchItem(punch.id, {
+                                    photos: (punch.photos ?? []).filter(
+                                      (p) => p.id !== photoId,
+                                    ),
+                                  })
                                 }
                               />
-                            </label>
+                            </div>
                           ) : null}
                         </div>
-                        {Array.isArray(punch.photos) &&
-                        punch.photos.length > 0 ? (
-                          <div className="mt-2">
-                            <PhotoThumbnailStrip
-                              photos={punch.photos}
-                              readOnly={readOnly}
-                              onPreview={setPreviewPhoto}
-                              onRemove={(photoId) =>
-                                updatePunchItem(punch.id, {
-                                  photos: (punch.photos ?? []).filter(
-                                    (p) => p.id !== photoId,
-                                  ),
-                                })
-                              }
-                            />
-                          </div>
+                        {!readOnly ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              updatePunchItem(
+                                punch.id,
+                                {
+                                  status:
+                                    punch.status === 'Açık'
+                                      ? 'Kapatıldı'
+                                      : 'Açık',
+                                  closingNote: punch.closingNote,
+                                },
+                                { syncKanban: true },
+                              )
+                            }
+                            className="no-print shrink-0 border-[#cfe0d7] bg-white text-[#2f6653]"
+                          >
+                            {punch.status === 'Açık' ? 'Kapat' : 'Yeniden aç'}
+                          </Button>
                         ) : null}
                       </div>
-                      {!readOnly ? (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            updatePunchItem(punch.id, {
-                              status:
-                                punch.status === 'Açık' ? 'Kapatıldı' : 'Açık',
-                            })
-                          }
-                          className="no-print shrink-0 border-[#cfe0d7] bg-white text-[#2f6653]"
-                        >
-                          {punch.status === 'Açık' ? 'Kapat' : 'Yeniden aç'}
-                        </Button>
-                      ) : null}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="flex items-center gap-2 rounded-xl border border-dashed border-[#d8e4de] bg-[#fbfdfb] p-5 text-xs text-[#6f837b]">

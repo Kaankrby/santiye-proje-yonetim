@@ -8,6 +8,7 @@ import {
 } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Calendar,
   Camera,
   CheckCircle2,
@@ -66,6 +67,11 @@ import {
   type KanbanStageId,
 } from '@/lib/field-issues';
 import type { ConfirmationImport } from '@/lib/plan-import';
+import {
+  findLinkedPunchForConfirmation,
+  findUnsyncedOpenRoomPunches,
+  parsePunchLinkFromConfirmation,
+} from '@/lib/punch-kanban-sync';
 import type { RoomHandover } from '@/lib/room-handover';
 import type { LiveConfirmationPatch } from '@/lib/supabase-live';
 import { cn } from '@/lib/utils';
@@ -160,9 +166,12 @@ export function CoordinationBoard({
   actorLabel,
   isLive,
   canSave,
+  initialSelectedCode = '',
+  onInitialSelectedHandled,
   onAddConfirmation,
   onUpdateConfirmation,
   onSeedCatalogIssues,
+  onBulkSyncRoomPunches,
   onOpenRoom,
   onArchiveKanbanToDrive,
 }: {
@@ -174,7 +183,16 @@ export function CoordinationBoard({
   actorLabel: string;
   isLive: boolean;
   canSave: boolean;
-  onAddConfirmation: (confirmation: ConfirmationImport) => Promise<void>;
+  initialSelectedCode?: string;
+  onInitialSelectedHandled?: () => void;
+  onAddConfirmation: (
+    confirmation: ConfirmationImport,
+    options?: {
+      linkedRoomCode?: string;
+      linkedPunchId?: string;
+      syncToRoomPunch?: boolean;
+    },
+  ) => Promise<void>;
   onUpdateConfirmation: (
     code: string,
     patch: LiveConfirmationPatch,
@@ -182,6 +200,10 @@ export function CoordinationBoard({
   onSeedCatalogIssues?: (
     items: ConfirmationImport[],
   ) => Promise<{ inserted: number; skipped: number }>;
+  onBulkSyncRoomPunches?: () => Promise<{
+    created: number;
+    updatedRooms: number;
+  }>;
   onOpenRoom?: (roomCode: string) => void;
   onArchiveKanbanToDrive?: () => Promise<void>;
 }) {
@@ -198,13 +220,16 @@ export function CoordinationBoard({
   const [formDiscipline, setFormDiscipline] = useState<IssueDiscipline>(
     ISSUE_DISCIPLINES[0],
   );
-  const [selectedCode, setSelectedCode] = useState<string>('');
+  const [selectedCode, setSelectedCode] = useState<string>(initialSelectedCode);
   const [draggedCode, setDraggedCode] = useState<string>('');
   const [dragOverStage, setDragOverStage] = useState<ActiveStageId | null>(
     null,
   );
   const [seedBusy, setSeedBusy] = useState(false);
   const [seedError, setSeedError] = useState('');
+  const [punchSyncBusy, setPunchSyncBusy] = useState(false);
+  const [punchSyncMessage, setPunchSyncMessage] = useState('');
+  const [punchSyncError, setPunchSyncError] = useState('');
   const [archiveBusy, setArchiveBusy] = useState(false);
   const [archiveMessage, setArchiveMessage] = useState('');
   const [archiveError, setArchiveError] = useState('');
@@ -215,6 +240,7 @@ export function CoordinationBoard({
   const driveReady = isDriveBridgeConfigured();
 
   const enrichedAll = confirmations.map(enrichIssue);
+  const unsyncedRoomPunches = findUnsyncedOpenRoomPunches(rooms, confirmations);
 
   const existingCodes = new Set(
     confirmations.map((item) => item.code.trim().toUpperCase()),
@@ -386,6 +412,36 @@ export function CoordinationBoard({
       );
     } finally {
       setSeedBusy(false);
+    }
+  }
+
+  async function handleBulkSyncRoomPunches() {
+    if (
+      readOnly ||
+      !onBulkSyncRoomPunches ||
+      unsyncedRoomPunches.length === 0 ||
+      punchSyncBusy
+    ) {
+      return;
+    }
+    setPunchSyncBusy(true);
+    setPunchSyncError('');
+    setPunchSyncMessage('');
+    try {
+      const result = await onBulkSyncRoomPunches();
+      setPunchSyncMessage(
+        result.created > 0
+          ? `${result.created} açık mahal eksiği (${result.updatedRooms} mahal) Kanban panosuna aktarıldı ve çift yönlü bağlandı.`
+          : 'Tüm açık mahal eksikleri zaten Kanban panosunda kayıtlı.',
+      );
+    } catch (cause) {
+      setPunchSyncError(
+        cause instanceof Error
+          ? cause.message
+          : 'Mahal eksikleri Kanban panosuna aktarılamadı.',
+      );
+    } finally {
+      setPunchSyncBusy(false);
     }
   }
 
@@ -595,10 +651,56 @@ export function CoordinationBoard({
         </section>
       ) : null}
 
+      {!readOnly && onBulkSyncRoomPunches && unsyncedRoomPunches.length > 0 ? (
+        <section
+          aria-label="Açık mahal eksiklerini Kanban panosuna aktar"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#b9decb] bg-[#eef8f2] px-4 py-3"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="flex items-center gap-2 text-xs font-bold text-[#1f5c4a]">
+              <ArrowLeftRight className="h-4 w-4 shrink-0" />
+              Kanban’a Aktarılmamış {unsyncedRoomPunches.length} Açık Mahal
+              Eksiği Var
+            </p>
+            <p className="mt-0.5 text-[11px] text-[#456a5e]">
+              Mahal Teslim & QA/QC kartlarında açık duran eksikleri tek tıkla
+              Kanban panosuna aktarın; kapatma ve notlar çift yönlü senkronize
+              kalır.
+            </p>
+            {punchSyncError ? (
+              <p
+                role="alert"
+                className="mt-1 text-[11px] font-bold text-red-700"
+              >
+                {punchSyncError}
+              </p>
+            ) : null}
+          </div>
+          <Button
+            type="button"
+            disabled={punchSyncBusy}
+            onClick={() => void handleBulkSyncRoomPunches()}
+            className="h-10 shrink-0 bg-[#236b58] text-white hover:bg-[#1d594a] sm:h-9"
+          >
+            <ArrowLeftRight className="h-4 w-4" />{' '}
+            {punchSyncBusy
+              ? 'Aktarılıyor…'
+              : `${unsyncedRoomPunches.length} Mahal Eksiğini Kanban’a Aktar`}
+          </Button>
+        </section>
+      ) : null}
+
+      {punchSyncMessage ? (
+        <output className="block rounded-xl border border-[#b9decb] bg-[#ebf8f1] px-4 py-2 text-xs font-semibold text-[#1f5c4a]">
+          {punchSyncMessage}
+        </output>
+      ) : null}
+
       {formOpen ? (
         <ConfirmationForm
           key={`${projectCode}-${formDiscipline}`}
           existing={confirmations}
+          rooms={rooms}
           projectName={projectName}
           isLive={isLive}
           canSave={canSave}
@@ -1307,7 +1409,10 @@ export function CoordinationBoard({
           }
         }}
         onOpenRoom={onOpenRoom}
-        onClose={() => setSelectedCode('')}
+        onClose={() => {
+          setSelectedCode('');
+          onInitialSelectedHandled?.();
+        }}
         onUpdate={(patch) =>
           selectedEntry
             ? onUpdateConfirmation(selectedEntry.item.code, patch)
@@ -1433,6 +1538,18 @@ function KanbanIssueCard({
             <MapPin className="h-2.5 w-2.5 shrink-0 text-[#6c867d]" />
             {floor}
           </span>
+          {(() => {
+            const punchLink = parsePunchLinkFromConfirmation(item);
+            return punchLink ? (
+              <span
+                title={`Mahal eksik listesiyle çift yönlü bağlı (${punchLink.roomCode})`}
+                className="inline-flex items-center gap-1 rounded-full border border-[#b9decb] bg-[#eef8f2] px-1.5 py-0.2 font-mono text-[9px] font-bold text-[#1f5c4a]"
+              >
+                <ArrowLeftRight className="h-2.5 w-2.5 shrink-0" />
+                {punchLink.roomCode}
+              </span>
+            ) : null;
+          })()}
           {item.dueDate ? (
             <span className="inline-flex items-center gap-1">
               <Calendar className="h-2.5 w-2.5 shrink-0 text-[#6c867d]" />
@@ -1864,6 +1981,46 @@ function IssueDetailDrawer({
                     ? ` · Kapanış Kanıtı: ${entry.item.closingDocument}`
                     : ''}
                 </p>
+
+                {(() => {
+                  const linkedPunch = findLinkedPunchForConfirmation(
+                    entry.item,
+                    rooms,
+                  );
+                  if (!linkedPunch) return null;
+                  return (
+                    <div className="mt-3 rounded-xl border border-[#b9decb] bg-[#ebf8f1] p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.06em] text-[#1f5c4a]">
+                          <ArrowLeftRight className="h-3 w-3 shrink-0" />
+                          Mahal Eksik Kartıyla Çift Yönlü Senkronize
+                        </p>
+                        <StatusPill label={linkedPunch.punch.status} />
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#355a4e]">
+                        <span className="font-mono font-bold">
+                          {linkedPunch.room.code}
+                        </span>{' '}
+                        · {linkedPunch.room.name} (Faz {linkedPunch.punch.phase}
+                        ) — bu kart kapatılıp açıldığında mahal eksik kaydı da
+                        otomatik güncellenir.
+                      </p>
+                      {onOpenRoom ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onOpenRoom(linkedPunch.room.code);
+                            onClose();
+                          }}
+                          className="mt-2 inline-flex items-center gap-1 rounded-lg border border-[#a9d2be] bg-white px-2.5 py-1 text-[10px] font-bold text-[#1f5947] transition hover:border-[#236b58] hover:bg-[#f2faf6]"
+                        >
+                          Mahal Eksik Kartını Aç
+                          <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                        </button>
+                      ) : null}
+                    </div>
+                  );
+                })()}
 
                 {onOpenRoom && relatedRooms.length > 0 ? (
                   <div className="mt-3 rounded-xl border border-[#d6e6de] bg-[#f4faf7] p-2.5">

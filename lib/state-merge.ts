@@ -340,12 +340,15 @@ function mergePunchLists(
       existing.photos,
       localItem.photos,
     );
+    const linkedKanbanCode =
+      localItem.linkedKanbanCode?.trim() || existing.linkedKanbanCode?.trim();
     byId.set(localItem.id, {
       ...existing,
       ...localItem,
       closingNote: localItem.closingNote?.trim()
         ? localItem.closingNote
         : existing.closingNote,
+      ...(linkedKanbanCode ? { linkedKanbanCode } : {}),
       ...(mergedPhotos ? { photos: mergedPhotos } : {}),
     });
   }

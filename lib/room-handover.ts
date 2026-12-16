@@ -349,6 +349,7 @@ export type PunchItem = {
   closingNote: string;
   createdAt: string;
   photos?: FieldPhotoAttachment[];
+  linkedKanbanCode?: string;
 };
 
 export type RoomHandover = {

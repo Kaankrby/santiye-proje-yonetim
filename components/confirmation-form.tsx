@@ -16,9 +16,15 @@ import {
   type KanbanStageId,
 } from '@/lib/field-issues';
 import type { ConfirmationImport } from '@/lib/plan-import';
+import {
+  formatPunchLinkTag,
+  inferIssueFloorFromRoom,
+} from '@/lib/punch-kanban-sync';
+import type { RoomHandover } from '@/lib/room-handover';
 
 export function ConfirmationForm({
   existing,
+  rooms = [],
   projectName,
   isLive,
   canSave,
@@ -28,12 +34,20 @@ export function ConfirmationForm({
   onClose,
 }: {
   existing: ConfirmationImport[];
+  rooms?: RoomHandover[];
   projectName: string;
   isLive: boolean;
   canSave: boolean;
   defaultDiscipline?: IssueDiscipline;
   defaultFloor?: IssueFloor;
-  onSave: (confirmation: ConfirmationImport) => Promise<void>;
+  onSave: (
+    confirmation: ConfirmationImport,
+    options?: {
+      linkedRoomCode?: string;
+      linkedPunchId?: string;
+      syncToRoomPunch?: boolean;
+    },
+  ) => Promise<void>;
   onClose: () => void;
 }) {
   const [code, setCode] = useState(() => nextIssueCode(existing, 'SH'));
@@ -49,6 +63,8 @@ export function ConfirmationForm({
   const [origin, setOrigin] = useState('Saha Tespiti');
   const [decision, setDecision] = useState('');
   const [closingDocument, setClosingDocument] = useState('');
+  const [linkedRoomCode, setLinkedRoomCode] = useState('');
+  const [syncToRoomPunch, setSyncToRoomPunch] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -74,25 +90,56 @@ export function ConfirmationForm({
       return;
     }
 
+    const selectedRoom = linkedRoomCode
+      ? rooms.find(
+          (room) =>
+            room.code.trim().toUpperCase() ===
+            linkedRoomCode.trim().toUpperCase(),
+        )
+      : undefined;
+    const willSyncPunch = Boolean(selectedRoom && syncToRoomPunch);
+    const linkedPunchId = willSyncPunch
+      ? `punch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+      : undefined;
+    const cleanOrigin = origin.trim() || 'Saha Tespiti';
+    const finalOrigin =
+      selectedRoom && linkedPunchId
+        ? `${cleanOrigin} · ${formatPunchLinkTag(selectedRoom.code, linkedPunchId)}`
+        : cleanOrigin;
+    const finalSubject =
+      selectedRoom &&
+      !cleanSubject.toUpperCase().includes(selectedRoom.code.toUpperCase())
+        ? `[${selectedRoom.code} · ${selectedRoom.name}] ${cleanSubject}`
+        : cleanSubject;
+
     setBusy(true);
     setError('');
     try {
-      await onSave({
-        code: cleanCode,
-        subject: cleanSubject,
-        discipline,
-        owner: owner.trim(),
-        dueDate: dueDate.trim() || null,
-        status: stageToDbStatus(stage),
-        source: serializeIssueSource({
-          floor,
-          priority,
-          stage,
-          origin: origin.trim() || 'Saha Tespiti',
-        }),
-        decision: decision.trim(),
-        closingDocument: closingDocument.trim(),
-      });
+      await onSave(
+        {
+          code: cleanCode,
+          subject: finalSubject,
+          discipline,
+          owner: owner.trim(),
+          dueDate: dueDate.trim() || null,
+          status: stageToDbStatus(stage),
+          source: serializeIssueSource({
+            floor,
+            priority,
+            stage,
+            origin: finalOrigin,
+          }),
+          decision: decision.trim(),
+          closingDocument: closingDocument.trim(),
+        },
+        selectedRoom
+          ? {
+              linkedRoomCode: selectedRoom.code,
+              linkedPunchId,
+              syncToRoomPunch: willSyncPunch,
+            }
+          : undefined,
+      );
       onClose();
     } catch (cause) {
       setError(
@@ -295,6 +342,50 @@ export function ConfirmationForm({
             />
           </label>
         </div>
+
+        {rooms.length > 0 ? (
+          <div className="grid gap-3 rounded-xl border border-[#dce8e1] bg-[#f6fbf8] p-3 sm:grid-cols-2 sm:items-end">
+            <label className="block text-xs font-semibold text-[#315548]">
+              Bağlı Mahal (opsiyonel)
+              <select
+                disabled={busy}
+                value={linkedRoomCode}
+                onChange={(event) => {
+                  const nextCode = event.target.value;
+                  setLinkedRoomCode(nextCode);
+                  if (nextCode) {
+                    const matched = rooms.find(
+                      (item) => item.code === nextCode,
+                    );
+                    if (matched) {
+                      setFloor(inferIssueFloorFromRoom(matched));
+                    }
+                  }
+                }}
+                className="mt-1 h-10 w-full rounded-lg border border-[#c8dcd2] bg-white px-2.5 text-xs text-[#263d38] outline-none focus:border-[#4b8571] sm:h-9"
+              >
+                <option value="">Genel / Mahal seçilmedi</option>
+                {rooms.map((room) => (
+                  <option key={room.code} value={room.code}>
+                    {room.code} · {room.name} ({room.floor})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="inline-flex min-h-[36px] cursor-pointer items-center gap-2 text-xs font-semibold text-[#2d4e44]">
+              <input
+                type="checkbox"
+                disabled={busy || !linkedRoomCode}
+                checked={Boolean(linkedRoomCode) && syncToRoomPunch}
+                onChange={(event) => setSyncToRoomPunch(event.target.checked)}
+                className="h-4 w-4 rounded border-[#b8cfc4] accent-[#236b58] disabled:opacity-50"
+              />
+              <span>
+                Seçili mahalin eksik listesine (Punch List) de ekle (çift yönlü)
+              </span>
+            </label>
+          </div>
+        ) : null}
 
         {error ? (
           <p role="alert" className="text-xs font-medium text-red-700">

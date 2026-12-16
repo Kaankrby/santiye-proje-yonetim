@@ -670,6 +670,7 @@ export function ProjectDrawingsView({
     pinNote: string;
     category: string;
     roomCode?: string;
+    linkedPunchId?: string;
     xPercent: number;
     yPercent: number;
     photos: FieldPhotoAttachment[];
@@ -679,6 +680,8 @@ export function ProjectDrawingsView({
     roomCode: string;
     description: string;
     photos: FieldPhotoAttachment[];
+    punchId?: string;
+    linkedKanbanCode?: string;
   }) => Promise<string | undefined>;
   onOpenKanbanIssue?: (issueCode: string) => void;
 }) {
@@ -830,6 +833,24 @@ export function ProjectDrawingsView({
     () => sheets.filter((s) => !s.isArchived),
     [sheets],
   );
+
+  const activeDeliverySummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const sheet of activeSheets) {
+      const tag = sheet.sourceTag?.trim();
+      if (!tag || tag === 'Drive Arşiv Seti') continue;
+      counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+    let bestTag = '';
+    let bestCount = 0;
+    for (const [tag, count] of counts.entries()) {
+      if (count > bestCount || (count === bestCount && tag > bestTag)) {
+        bestTag = tag;
+        bestCount = count;
+      }
+    }
+    return bestCount > 0 ? { tag: bestTag, count: bestCount } : null;
+  }, [activeSheets]);
 
   const legacyActiveCount = useMemo(
     () =>
@@ -1814,6 +1835,10 @@ export function ProjectDrawingsView({
     let linkedKanbanCode: string | undefined;
     let linkedPunchId: string | undefined;
     const actionWarnings: string[] = [];
+    const sharedPunchId =
+      createPinPunch && onCreatePinRoomPunch && cleanRoomCode
+        ? `pin-punch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        : undefined;
 
     try {
       if (createPinKanban && onCreatePinKanbanIssue) {
@@ -1824,6 +1849,7 @@ export function ProjectDrawingsView({
             pinNote: cleanNote,
             category: draftPinCategory,
             roomCode: cleanRoomCode,
+            linkedPunchId: sharedPunchId,
             xPercent,
             yPercent,
             photos,
@@ -1850,6 +1876,8 @@ export function ProjectDrawingsView({
             roomCode: cleanRoomCode,
             description: punchDescription,
             photos,
+            punchId: sharedPunchId,
+            linkedKanbanCode,
           });
           if (createdPunchId?.trim()) {
             linkedPunchId = createdPunchId.trim();
@@ -2635,6 +2663,15 @@ export function ProjectDrawingsView({
               <p className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#9a6b2b]">
                 DİJİTAL PROJE &amp; PAFTA GÖRÜNTÜLEYİCİ
               </p>
+              {activeDeliverySummary ? (
+                <Badge
+                  variant="outline"
+                  className="border-[#b9dbc9] bg-[#ecf8f2] text-[10px] font-bold text-[#1f5c4a]"
+                >
+                  {activeDeliverySummary.tag} · {activeDeliverySummary.count}{' '}
+                  Aktif Pafta
+                </Badge>
+              ) : null}
             </div>
             <h2 className="mt-1 text-lg font-bold tracking-[-0.02em] text-[#18352e] sm:text-xl">
               Mimari, Mutfak, RCP ve MEP Paftaları

@@ -61,6 +61,59 @@ function canEditorReadChannel(editor: EditorRow, channel: ChannelRow): boolean {
   return readIds.has(profileId) || readIds.has(accessLevel);
 }
 
+type PushSub = {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+};
+
+type DeliveryFailure = {
+  host: string;
+  statusCode: number | null;
+  reason: string;
+};
+
+// Sends one payload to many subscriptions, collecting a per-device failure report
+// (push service host + HTTP status + short reason) so the admin "Test Push" button
+// can show WHY a device did not receive the notification instead of silently failing.
+async function deliverToSubscriptions(
+  subs: PushSub[],
+  payload: string,
+): Promise<{ sent: number; staleIds: string[]; failures: DeliveryFailure[] }> {
+  let sent = 0;
+  const staleIds: string[] = [];
+  const failures: DeliveryFailure[] = [];
+  for (const s of subs) {
+    let host = 'unknown';
+    try {
+      host = new URL(s.endpoint).host;
+    } catch {
+      // keep 'unknown'
+    }
+    try {
+      await webpush.sendNotification(
+        { endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
+        payload,
+        { TTL: 60 * 60 * 12, urgency: 'high' },
+      );
+      sent += 1;
+    } catch (err) {
+      const e = err as { statusCode?: number; body?: string; message?: string };
+      const status = typeof e?.statusCode === 'number' ? e.statusCode : null;
+      if (status === 404 || status === 410) {
+        staleIds.push(s.id);
+      }
+      const reason = String(e?.body || e?.message || 'unknown error')
+        .replace(/\s+/g, ' ')
+        .slice(0, 240);
+      console.error('[send-chat-push] delivery failed', host, status, reason);
+      failures.push({ host, statusCode: status, reason });
+    }
+  }
+  return { sent, staleIds, failures };
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: CORS_HEADERS });
@@ -126,6 +179,7 @@ Deno.serve(async (req: Request) => {
       channelId?: string;
       messageId?: string;
       testOnly?: boolean;
+      testEmail?: string;
       type?: string;
       record?: {
         id?: string;
@@ -141,51 +195,58 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Missing projectId.' }, 400);
     }
 
-    // Mode 1: Caller test notification straight to their own subscribed devices
-    if (body.testOnly && callerEmail) {
-      const { data: subs } = await adminDb
+    // Mode 1: Test notification straight to the caller's own subscribed devices.
+    // (A webhook-authorized caller may pass testEmail for server-side diagnostics.)
+    const testEmail =
+      callerEmail ||
+      (authorizedByWebhook ? String(body.testEmail ?? '').trim().toLowerCase() : '');
+    if (body.testOnly && testEmail) {
+      const { data: subs, error: subsError } = await adminDb
         .from('push_subscriptions')
         .select('id, endpoint, p256dh, auth')
         .eq('project_id', projectId)
-        .eq('user_email', callerEmail);
-
-      const list = subs ?? [];
-      let sent = 0;
-      const staleIds: string[] = [];
-      for (const s of list) {
-        try {
-          await webpush.sendNotification(
-            {
-              endpoint: s.endpoint,
-              keys: { p256dh: s.p256dh, auth: s.auth },
-            },
-            JSON.stringify({
-              title: 'Şantiye Sohbet · Test Bildirimi',
-              body: 'Kilit ekranı push bildirim bağlantınız başarıyla çalışıyor.',
-              channelSlug: 'koordinasyon',
-              tag: 'santiye-push-test',
-              url: './?view=chat&channel=koordinasyon',
-              badgeCount: 1,
-            }),
-          );
-          sent += 1;
-        } catch (err) {
-          const status = (err as { statusCode?: number })?.statusCode;
-          if (status === 404 || status === 410) {
-            staleIds.push(s.id);
-          }
-        }
+        .eq('user_email', testEmail);
+      if (subsError) {
+        return jsonResponse(
+          {
+            error: `push_subscriptions okunamadı (service_role yetkisi?): ${subsError.message}`,
+          },
+          500,
+        );
       }
+
+      const list = (subs ?? []) as PushSub[];
+      const { sent, staleIds, failures } = await deliverToSubscriptions(
+        list,
+        JSON.stringify({
+          title: 'Şantiye Sohbet · Test Bildirimi',
+          body: 'Kilit ekranı push bildirim bağlantınız başarıyla çalışıyor.',
+          channelSlug: 'koordinasyon',
+          tag: 'santiye-push-test',
+          url: './?view=chat&channel=koordinasyon',
+          badgeCount: 1,
+        }),
+      );
       if (staleIds.length > 0) {
         await adminDb.from('push_subscriptions').delete().in('id', staleIds);
       }
+      let message: string;
+      if (list.length === 0) {
+        message =
+          'Kayıtlı cihaz aboneliği bulunamadı. Önce sohbet ekranından "Bildirimleri Aç" düğmesine basın.';
+      } else if (sent > 0) {
+        message = `${sent}/${list.length} kayıtlı cihazınıza test bildirimi gönderildi.`;
+      } else {
+        const first = failures[0];
+        message = `${list.length} kayıtlı cihaz bulundu ama gönderim başarısız oldu (${first?.host ?? '?'} · ${first?.statusCode ?? 'hata'}: ${first?.reason ?? ''}).`;
+      }
       return jsonResponse({
-        ok: true,
+        ok: sent > 0 || list.length === 0,
         sent,
-        message:
-          sent > 0
-            ? `${sent} kayıtlı cihazınıza test bildirimi gönderildi.`
-            : 'Kayıtlı cihaz aboneliği bulunamadı. Önce sohbet ekranından "Bildirimleri Aç" düğmesine basın.',
+        devices: list.length,
+        removedStale: staleIds.length,
+        failures,
+        message,
       });
     }
 
@@ -223,7 +284,8 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Channel not found.' }, 404);
     }
 
-    const [{ data: editors }, { data: subs }] = await Promise.all([
+    const [{ data: editors, error: editorsError }, { data: subs, error: subsError }] =
+      await Promise.all([
       adminDb
         .from('allowed_editors')
         .select(
@@ -233,7 +295,15 @@ Deno.serve(async (req: Request) => {
         .from('push_subscriptions')
         .select('id, user_email, endpoint, p256dh, auth')
         .eq('project_id', projectId),
-    ]);
+      ]);
+    if (editorsError || subsError) {
+      return jsonResponse(
+        {
+          error: `Push hedefleri okunamadı (service_role yetkisi?): ${(editorsError ?? subsError)?.message}`,
+        },
+        500,
+      );
+    }
 
     const authorEmail = String(msg.author_email ?? '').trim().toLowerCase();
     const eligibleEmails = new Set<string>();
@@ -261,33 +331,16 @@ Deno.serve(async (req: Request) => {
       badgeCount: 1,
     });
 
-    let sent = 0;
-    const staleIds: string[] = [];
-    for (const s of subs ?? []) {
-      const targetEmail = String(s.user_email ?? '').trim().toLowerCase();
-      if (!eligibleEmails.has(targetEmail)) continue;
-      try {
-        await webpush.sendNotification(
-          {
-            endpoint: s.endpoint,
-            keys: { p256dh: s.p256dh, auth: s.auth },
-          },
-          payloadStr,
-        );
-        sent += 1;
-      } catch (err) {
-        const status = (err as { statusCode?: number })?.statusCode;
-        if (status === 404 || status === 410) {
-          staleIds.push(s.id);
-        }
-      }
-    }
+    const targets = ((subs ?? []) as (PushSub & { user_email: string | null })[]).filter(
+      (s) => eligibleEmails.has(String(s.user_email ?? '').trim().toLowerCase()),
+    );
+    const { sent, staleIds, failures } = await deliverToSubscriptions(targets, payloadStr);
 
     if (staleIds.length > 0) {
       await adminDb.from('push_subscriptions').delete().in('id', staleIds);
     }
 
-    return jsonResponse({ ok: true, sent });
+    return jsonResponse({ ok: true, sent, targets: targets.length, failures });
   } catch (err) {
     return jsonResponse(
       { error: err instanceof Error ? err.message : 'Unexpected push error.' },

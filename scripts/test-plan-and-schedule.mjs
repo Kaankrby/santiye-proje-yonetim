@@ -4720,6 +4720,11 @@ for (const sqlDoc of [schemaSql, pushMigrationSql]) {
   assert.ok(
     sqlDoc.includes("lower(user_email) = lower(coalesce(auth.jwt()->>'email', ''))"),
   );
+  assert.ok(
+    sqlDoc.includes(
+      'grant select, insert, update, delete on public.push_subscriptions to service_role;',
+    ),
+  );
 }
 assert.ok(pushMigrationSql.includes("notify pgrst, 'reload schema'"));
 

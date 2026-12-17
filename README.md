@@ -23,6 +23,18 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 ### Mahal Bazlı QA/QC & Teslim Kontrolleri
 ![Mahal QA/QC Kontrol Listesi](docs/screenshots/03-mahal-qa-qc.png)
 
+### 6 Kanallı Şantiye Sohbeti, `#duyurular` Otomatik Yayın & `@ai` Soru-Cevap
+![6 Kanallı Şantiye Sohbeti ve @ai](docs/screenshots/04-sohbet-kanallar-ai.png)
+
+### `#puantaj` Kanalında Otomatik Günlük Puantaj Ayrıştırma
+![Günlük Puantaj Otomatik Ayrıştırma](docs/screenshots/05-puantaj-otomatik-sohbet.png)
+
+### Rol, İzin Profilleri & Modül Bazlı Erişim Matrisi (Supabase RLS)
+![İzin Profilleri ve Modül Erişim Matrisi](docs/screenshots/06-izin-profilleri-denetim.png)
+
+### Yapay Zeka Sağlayıcı & Sohbet Kanalları Yönetim Merkezi
+![Yapay Zeka ve Sohbet Ayarları](docs/screenshots/07-ai-sohbet-ayarlari.png)
+
 ## Öne Çıkan Özellikler
 
 - **Ana İş Planı & Gantt:** Sabit plan vs. güncel tahmin karşılaştırması, bağımlılık çizgileri, faz bazlı filtreleme ve Excel/CSV/JSON içe aktarma.

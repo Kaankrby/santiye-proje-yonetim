@@ -30,6 +30,7 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  Pencil,
   RefreshCw,
   Reply,
   Search,
@@ -39,6 +40,7 @@ import {
   ShieldAlert,
   Smartphone,
   Sparkles,
+  Trash2,
   Truck,
   Users,
   Volume2,
@@ -79,7 +81,10 @@ import type { FieldPhotoAttachment, RoomHandover } from '@/lib/room-handover';
 import {
   canActorReadChatChannel,
   canActorWriteChatChannel,
+  CHAT_EDIT_WINDOW_MS,
   extractChatEntityRefs,
+  formatChatCountdown,
+  getChatMessageActionPolicy,
   parseManpowerFromChatText,
   type AiTriageRunRecord,
   type ChatActorAccess,
@@ -220,6 +225,8 @@ export function SiteChatView({
   canEditManpower,
   supabaseAccessToken,
   onSendMessage,
+  onEditMessage,
+  onDeleteMessage,
   onMarkChannelRead,
   onImportManpowerEntry,
   onQuickCreateKanban,
@@ -268,6 +275,10 @@ export function SiteChatView({
     overrideAuthorName?: string;
     overrideAuthorRole?: string;
   }) => Promise<ChatMessage | null>;
+  /** v1.8.0: Yazan 60 sn içinde, yönetici / proje müdürü süresiz düzenler. */
+  onEditMessage: (messageId: string, body: string) => Promise<void>;
+  /** v1.8.0: Yazan 15 sn içinde, yönetici / proje müdürü süresiz siler (soft delete). */
+  onDeleteMessage: (messageId: string) => Promise<void>;
   onMarkChannelRead: (channelId: string) => void;
   onImportManpowerEntry: (
     entry: DailyManpowerEntry,
@@ -374,6 +385,13 @@ export function SiteChatView({
   const [errorBanner, setErrorBanner] = useState('');
   const [lightboxPhoto, setLightboxPhoto] =
     useState<FieldPhotoAttachment | null>(null);
+
+  // v1.8.0 · Message edit / delete state (author windows: delete 15 s, edit 60 s)
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [deletingMsgId, setDeletingMsgId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Quick room punch modal state
   const [punchModalMsg, setPunchModalMsg] = useState<ChatMessage | null>(null);
@@ -489,6 +507,67 @@ export function SiteChatView({
       })
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }, [activeChannel, messages, searchQuery]);
+
+  // Tick once per second only while one of my own messages is still inside its edit window
+  const hasOpenEditWindow = useMemo(() => {
+    const me = actor.email.trim().toLowerCase();
+    if (!me) return false;
+    return activeMessages.some((m) => {
+      if (m.messageType !== 'text' || m.authorEmail.trim().toLowerCase() !== me) {
+        return false;
+      }
+      const created = Date.parse(m.createdAt);
+      return Number.isFinite(created) && nowMs - created < CHAT_EDIT_WINDOW_MS;
+    });
+  }, [activeMessages, actor.email, nowMs]);
+  useEffect(() => {
+    if (!hasOpenEditWindow && !editingMsgId) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [hasOpenEditWindow, editingMsgId]);
+
+  async function handleSaveEdit(msg: ChatMessage) {
+    const body = editDraft.trim();
+    if (!body) {
+      setErrorBanner('Mesaj metni boş olamaz.');
+      return;
+    }
+    if (body === msg.body) {
+      setEditingMsgId(null);
+      return;
+    }
+    setEditBusy(true);
+    setErrorBanner('');
+    try {
+      await onEditMessage(msg.id, body);
+      setEditingMsgId(null);
+      setEditDraft('');
+      setStatusBanner('Mesaj düzenlendi.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Mesaj düzenlenemedi.');
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
+  async function handleDeleteClick(msg: ChatMessage, asModerator: boolean) {
+    const question = asModerator
+      ? `${msg.authorName} kullanıcısının mesajı yönetici yetkisiyle silinsin mi?`
+      : 'Mesajınız silinsin mi?';
+    if (typeof window !== 'undefined' && !window.confirm(question)) return;
+    setDeletingMsgId(msg.id);
+    setErrorBanner('');
+    try {
+      await onDeleteMessage(msg.id);
+      if (editingMsgId === msg.id) setEditingMsgId(null);
+      if (replyTarget?.id === msg.id) setReplyTarget(null);
+      setStatusBanner('Mesaj silindi.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Mesaj silinemedi.');
+    } finally {
+      setDeletingMsgId(null);
+    }
+  }
 
   // Auto-scroll smoothly whenever a new live message arrives in the currently open channel
   const lastSeenChannelFeedRef = useRef<{ channelId: string; count: number }>({
@@ -1507,6 +1586,8 @@ export function SiteChatView({
                 const manpowerAlreadyApplied =
                   appliedManpowerMsgIds[msg.id] ||
                   msg.aiStatus === 'processed';
+                const actionPolicy = getChatMessageActionPolicy(msg, actor, nowMs);
+                const isEditingThis = editingMsgId === msg.id;
 
                 return (
                   <div key={msg.id} className="space-y-2">
@@ -1613,6 +1694,18 @@ export function SiteChatView({
                                 ) : null}
                               </div>
                               <span className="text-[11px] text-[#6a7d77]">
+                                {msg.editedAt ? (
+                                  <span
+                                    className="mr-1 italic"
+                                    title={
+                                      msg.editHistory && msg.editHistory.length > 0
+                                        ? `${msg.editHistory.length} kez düzenlendi · son: ${formatClock(msg.editedAt)}`
+                                        : `Düzenlendi · ${formatClock(msg.editedAt)}`
+                                    }
+                                  >
+                                    (düzenlendi)
+                                  </span>
+                                ) : null}
                                 {formatClock(msg.createdAt)}
                               </span>
                             </div>
@@ -1623,15 +1716,65 @@ export function SiteChatView({
                                 <span className="font-semibold">
                                   {parentMsg.authorName}:
                                 </span>{' '}
-                                {parentMsg.body.slice(0, 110)}
-                                {parentMsg.body.length > 110 ? '…' : ''}
+                                {parentMsg.deletedAt
+                                  ? 'Bu mesaj silindi.'
+                                  : `${parentMsg.body.slice(0, 110)}${parentMsg.body.length > 110 ? '…' : ''}`}
                               </div>
                             ) : null}
 
-                            {/* Body */}
-                            <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-[#1d312b]">
-                              {renderChatBodyText(msg.body)}
-                            </p>
+                            {/* Body (or inline editor) */}
+                            {isEditingThis ? (
+                              <div className="mt-1.5 space-y-1.5">
+                                <textarea
+                                  aria-label="Mesajı düzenle"
+                                  value={editDraft}
+                                  onChange={(e) => setEditDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' && !e.shiftKey) {
+                                      e.preventDefault();
+                                      void handleSaveEdit(msg);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingMsgId(null);
+                                    }
+                                  }}
+                                  rows={Math.min(6, Math.max(2, editDraft.split('\n').length))}
+                                  className="w-full resize-y rounded-lg border border-[#b9d9cd] bg-white px-2.5 py-1.5 text-sm text-[#1d312b] outline-none focus:border-[#236b58] focus:ring-2 focus:ring-[#236b58]/20"
+                                />
+                                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={editBusy || !editDraft.trim()}
+                                    onClick={() => void handleSaveEdit(msg)}
+                                    className="h-7 bg-[#174d3d] px-2.5 text-[11px] text-white hover:bg-[#1f624e]"
+                                  >
+                                    <Check className="mr-1 h-3 w-3" />
+                                    {editBusy ? 'Kaydediliyor…' : 'Kaydet'}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={editBusy}
+                                    onClick={() => setEditingMsgId(null)}
+                                    className="h-7 px-2.5 text-[11px]"
+                                  >
+                                    İptal
+                                  </Button>
+                                  <span className="text-[#5d706a]">
+                                    {actionPolicy.editRemainingMs !== null
+                                      ? actionPolicy.canEdit
+                                        ? `Kalan süre: ${formatChatCountdown(actionPolicy.editRemainingMs)}`
+                                        : 'Düzenleme süresi doldu.'
+                                      : 'Yönetici yetkisi: süresiz düzenleme'}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-[#1d312b]">
+                                {renderChatBodyText(msg.body)}
+                              </p>
+                            )}
 
                             {/* Photo Attachments */}
                             {msg.attachments.length > 0 ? (
@@ -1791,6 +1934,52 @@ export function SiteChatView({
                                   >
                                     <Reply className="h-3 w-3" />
                                     Yanıtla
+                                  </button>
+                                ) : null}
+                                {actionPolicy.canEdit && !isEditingThis ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingMsgId(msg.id);
+                                      setEditDraft(msg.body);
+                                    }}
+                                    className="inline-flex items-center gap-1 hover:text-[#174d3d]"
+                                    title={
+                                      actionPolicy.editRemainingMs === null
+                                        ? 'Yönetici / proje müdürü: süresiz düzenleme'
+                                        : 'Mesaj ilk 1 dakika içinde düzenlenebilir'
+                                    }
+                                  >
+                                    <Pencil className="h-3 w-3" />
+                                    Düzenle
+                                    {actionPolicy.editRemainingMs !== null ? (
+                                      <span className="tabular-nums text-[#8a9a94]">
+                                        · {formatChatCountdown(actionPolicy.editRemainingMs)}
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                ) : null}
+                                {actionPolicy.canDelete ? (
+                                  <button
+                                    type="button"
+                                    disabled={deletingMsgId === msg.id}
+                                    onClick={() =>
+                                      void handleDeleteClick(msg, actionPolicy.isModeratorAction)
+                                    }
+                                    className="inline-flex items-center gap-1 text-[#9b3b2e] hover:text-[#7a2419] disabled:opacity-50"
+                                    title={
+                                      actionPolicy.deleteRemainingMs === null
+                                        ? 'Yönetici / proje müdürü: süresiz silme'
+                                        : 'Mesaj ilk 15 saniye içinde silinebilir'
+                                    }
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    {deletingMsgId === msg.id ? 'Siliniyor…' : 'Sil'}
+                                    {actionPolicy.deleteRemainingMs !== null ? (
+                                      <span className="tabular-nums text-[#b57a70]">
+                                        · {formatChatCountdown(actionPolicy.deleteRemainingMs)}
+                                      </span>
+                                    ) : null}
                                   </button>
                                 ) : null}
                                 {canCreateKanban ? (

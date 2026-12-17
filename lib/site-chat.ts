@@ -78,6 +78,15 @@ export type ChatMessage = {
   createdAt: string;
   editedAt?: string | null;
   deletedAt?: string | null;
+  /** v1.8.0: Önceki metin sürümleri (en eski → en yeni). Sunucu tetikleyicisi doldurur. */
+  editHistory?: ChatMessageEditHistoryEntry[];
+  deletedByEmail?: string | null;
+};
+
+export type ChatMessageEditHistoryEntry = {
+  body: string;
+  replacedAt: string;
+  editedBy: string;
 };
 
 export type ChatReadCursorMap = Record<string, string>; // channelId -> ISO timestamp
@@ -247,7 +256,131 @@ export type ChatActorAccess = {
   accessLevel: AccessLevel;
   permissionProfileId: string;
   chatModuleLevel: ModulePermissionLevel;
+  /** v1.8.0: Yönetici veya Proje Müdürü — mesajları süresiz düzenleyip silebilir. */
+  isModerator?: boolean;
 };
+
+// ---------------------------------------------------------------------
+// v1.8.0 · Mesaj düzenleme / silme süre pencereleri
+// Sunucu (PostgreSQL tetikleyicisi) aynı kuralları +3 sn ağ toleransıyla zorlar.
+// ---------------------------------------------------------------------
+
+/** Yazan kişi mesajını yalnızca ilk 15 saniye içinde silebilir. */
+export const CHAT_DELETE_WINDOW_MS = 15_000;
+/** Yazan kişi mesajını yalnızca ilk 1 dakika içinde düzenleyebilir. */
+export const CHAT_EDIT_WINDOW_MS = 60_000;
+
+export type ChatMessageActionPolicy = {
+  canEdit: boolean;
+  canDelete: boolean;
+  /** Yazan için kalan süre (ms); moderatör için null = süresiz. */
+  editRemainingMs: number | null;
+  deleteRemainingMs: number | null;
+  isModeratorAction: boolean;
+};
+
+export function isChatModeratorActor(actor: ChatActorAccess): boolean {
+  return Boolean(actor.isAdmin || actor.accessLevel === 'admin' || actor.isModerator);
+}
+
+export function getChatMessageActionPolicy(
+  msg: ChatMessage,
+  actor: ChatActorAccess,
+  nowMs: number,
+): ChatMessageActionPolicy {
+  const none: ChatMessageActionPolicy = {
+    canEdit: false,
+    canDelete: false,
+    editRemainingMs: null,
+    deleteRemainingMs: null,
+    isModeratorAction: false,
+  };
+  if (msg.deletedAt) return none;
+  if (msg.messageType !== 'text' || msg.broadcastFromMessageId) return none;
+
+  const email = actor.email.trim().toLowerCase();
+  const isAuthor = Boolean(email) && msg.authorEmail.trim().toLowerCase() === email;
+
+  if (isChatModeratorActor(actor)) {
+    return {
+      canEdit: true,
+      canDelete: true,
+      editRemainingMs: null,
+      deleteRemainingMs: null,
+      isModeratorAction: !isAuthor,
+    };
+  }
+  if (!isAuthor || actor.chatModuleLevel !== 'edit') return none;
+
+  const createdMs = Date.parse(msg.createdAt);
+  if (!Number.isFinite(createdMs)) return none;
+  const ageMs = Math.max(0, nowMs - createdMs);
+  const editRemainingMs = Math.max(0, CHAT_EDIT_WINDOW_MS - ageMs);
+  const deleteRemainingMs = Math.max(0, CHAT_DELETE_WINDOW_MS - ageMs);
+  return {
+    canEdit: editRemainingMs > 0,
+    canDelete: deleteRemainingMs > 0,
+    editRemainingMs,
+    deleteRemainingMs,
+    isModeratorAction: false,
+  };
+}
+
+/** Yerel/demo modu: metni günceller, önceki sürümü geçmişe ekler ve #duyurular kopyalarını eşitler. */
+export function applyChatMessageEdit(
+  messages: ChatMessage[],
+  messageId: string,
+  nextBody: string,
+  editorEmail: string,
+  nowIso: string,
+): ChatMessage[] {
+  const source = messages.find((m) => m.id === messageId);
+  if (!source || source.deletedAt) return messages;
+  const body = nextBody.trim();
+  if (!body || body === source.body) return messages;
+  return messages.map((m) => {
+    if (m.id === messageId) {
+      return {
+        ...m,
+        body,
+        editedAt: nowIso,
+        editHistory: [
+          ...(m.editHistory ?? []),
+          { body: m.body, replacedAt: nowIso, editedBy: editorEmail.trim().toLowerCase() },
+        ],
+      };
+    }
+    if (m.broadcastFromMessageId === messageId) {
+      return { ...m, body, editedAt: nowIso };
+    }
+    return m;
+  });
+}
+
+/** Yerel/demo modu: soft-delete (satır korunur) ve #duyurular kopyalarını da gizler. */
+export function applyChatMessageSoftDelete(
+  messages: ChatMessage[],
+  messageId: string,
+  deleterEmail: string,
+  nowIso: string,
+): ChatMessage[] {
+  const cleanEmail = deleterEmail.trim().toLowerCase();
+  return messages.map((m) =>
+    (m.id === messageId || m.broadcastFromMessageId === messageId) && !m.deletedAt
+      ? { ...m, deletedAt: nowIso, deletedByEmail: cleanEmail }
+      : m,
+  );
+}
+
+export function formatChatCountdown(ms: number): string {
+  const totalSec = Math.ceil(ms / 1000);
+  if (totalSec >= 60) {
+    const min = Math.floor(totalSec / 60);
+    const sec = totalSec % 60;
+    return sec > 0 ? `${min} dk ${sec} sn` : `${min} dk`;
+  }
+  return `${totalSec} sn`;
+}
 
 export function canActorReadChatChannel(
   channel: ChatChannel,

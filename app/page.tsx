@@ -242,6 +242,8 @@ import {
   type ChatNotificationPrefs,
 } from '@/lib/chat-notifications';
 import {
+  applyChatMessageEdit,
+  applyChatMessageSoftDelete,
   buildBroadcastMirrorMessage,
   canActorReadChatChannel,
   createDemoChatState,
@@ -272,8 +274,10 @@ import {
   createLiveRoomHandover,
   defaultSupabaseFunctionUrl,
   deleteLiveAllowedEditor,
+  deleteLiveChatMessage,
   deleteLivePushSubscription,
   dispatchLiveChatPush,
+  editLiveChatMessage,
   fetchLiveAllowedEditors,
   fetchLiveAudits,
   fetchLiveChatMessagesSince,
@@ -3786,6 +3790,10 @@ export default function Home() {
       chatModuleLevel: !isCurrentProjectLive
         ? 'edit'
         : chatActorModules.chat ?? (myAccessLevel === 'viewer' ? 'view' : 'edit'),
+      isModerator:
+        !isCurrentProjectLive ||
+        liveIsAdmin ||
+        myEditorProfile?.disciplineRole === 'project_manager',
     }),
     [
       liveSession?.user.email,
@@ -3793,6 +3801,7 @@ export default function Home() {
       liveIsAdmin,
       myAccessLevel,
       myEditorProfile?.permissionProfileId,
+      myEditorProfile?.disciplineRole,
       chatActorModules.chat,
     ],
   );
@@ -4204,6 +4213,69 @@ export default function Home() {
       return next;
     });
     return localMsg;
+  }
+
+  async function handleEditChatMessage(
+    messageId: string,
+    nextBody: string,
+  ): Promise<void> {
+    const body = nextBody.trim();
+    if (!body) throw new Error('Mesaj metni boş olamaz.');
+    const target = chatMessages.find((m) => m.id === messageId);
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      await editLiveChatMessage(liveWorkspace.projectId, messageId, body);
+      if (target) {
+        void sendChatRealtimePing(liveWorkspace.projectId, {
+          channelId: target.channelId,
+          messageId,
+        });
+      }
+      await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    setChatMessages((prev) => {
+      const next = applyChatMessageEdit(
+        prev,
+        messageId,
+        body,
+        chatActorAccess.email,
+        nowIso,
+      );
+      saveLocalChatMessages(next);
+      return next;
+    });
+  }
+
+  async function handleDeleteChatMessage(messageId: string): Promise<void> {
+    const target = chatMessages.find((m) => m.id === messageId);
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      await deleteLiveChatMessage(liveWorkspace.projectId, messageId);
+      setChatMessages((prev) =>
+        prev.filter(
+          (m) => m.id !== messageId && m.broadcastFromMessageId !== messageId,
+        ),
+      );
+      if (target) {
+        void sendChatRealtimePing(liveWorkspace.projectId, {
+          channelId: target.channelId,
+          messageId,
+        });
+      }
+      await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    setChatMessages((prev) => {
+      const next = applyChatMessageSoftDelete(
+        prev,
+        messageId,
+        chatActorAccess.email,
+        nowIso,
+      );
+      saveLocalChatMessages(next);
+      return next;
+    });
   }
 
   async function handleImportManpowerFromChat(
@@ -6519,6 +6591,8 @@ export default function Home() {
               canEditManpower={canWrite('reports')}
               supabaseAccessToken={liveSession?.access_token ?? null}
               onSendMessage={handleSendChatMessage}
+              onEditMessage={handleEditChatMessage}
+              onDeleteMessage={handleDeleteChatMessage}
               onMarkChannelRead={handleMarkChatChannelRead}
               onImportManpowerEntry={handleImportManpowerFromChat}
               onQuickCreateKanban={handleQuickCreateKanbanFromChat}

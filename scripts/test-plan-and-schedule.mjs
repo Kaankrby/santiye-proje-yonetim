@@ -109,8 +109,14 @@ import {
   normalizeAiChatConfig,
 } from '../lib/ai-chat-engine.ts';
 import {
+  applyChatMessageEdit,
+  applyChatMessageSoftDelete,
   buildBroadcastMirrorMessage,
   buildDefaultChatChannels,
+  CHAT_DELETE_WINDOW_MS,
+  CHAT_EDIT_WINDOW_MS,
+  formatChatCountdown,
+  getChatMessageActionPolicy,
   canActorReadChatChannel,
   canActorWriteChatChannel,
   createDemoChatState,
@@ -4865,6 +4871,66 @@ assert.ok(pushFnSource.includes('broadcast_from_message_id'));
 assert.ok(pushFnSource.includes('testOnly'));
 assert.ok(pushFnSource.includes('status === 404 || status === 410'));
 
+
+// ---------------------------------------------------------------------
+// v1.8.0 · Message edit / delete windows (author: delete 15 s, edit 60 s; PM/admin unlimited)
+// ---------------------------------------------------------------------
+{
+  assert.equal(CHAT_DELETE_WINDOW_MS, 15000);
+  assert.equal(CHAT_EDIT_WINDOW_MS, 60000);
+  const t0 = Date.parse('2026-12-17T10:00:00.000Z');
+  const baseMsg = {
+    id: 'm-1', channelId: 'ch-1', parentMessageId: null, broadcastFromMessageId: null,
+    authorEmail: 'Saha@Ornek.test', authorName: 'Saha', authorRole: '', authorCompany: '',
+    body: 'ilk metin', messageType: 'text', attachments: [], entityRefs: [], parsedManpower: null,
+    aiStatus: 'unprocessed', aiRunId: null, aiAppliedRefs: [], createdAt: new Date(t0).toISOString(),
+  };
+  const author = { email: 'saha@ornek.test', isAdmin: false, accessLevel: 'editor', permissionProfileId: 'editor', chatModuleLevel: 'edit' };
+  const other = { ...author, email: 'diger@ornek.test' };
+  const pm = { ...other, email: 'pm@ornek.test', isModerator: true };
+  const admin = { ...other, email: 'admin@ornek.test', isAdmin: true, accessLevel: 'admin' };
+
+  let p = getChatMessageActionPolicy(baseMsg, author, t0 + 5000);
+  assert.ok(p.canEdit && p.canDelete);
+  assert.equal(p.deleteRemainingMs, 10000);
+  assert.equal(p.editRemainingMs, 55000);
+  p = getChatMessageActionPolicy(baseMsg, author, t0 + 20000);
+  assert.ok(p.canEdit && !p.canDelete, '20 s: edit only');
+  p = getChatMessageActionPolicy(baseMsg, author, t0 + 61000);
+  assert.ok(!p.canEdit && !p.canDelete, '61 s: nothing');
+  assert.ok(!getChatMessageActionPolicy(baseMsg, other, t0 + 1000).canEdit, 'non-author blocked');
+  assert.ok(!getChatMessageActionPolicy(baseMsg, { ...author, chatModuleLevel: 'view' }, t0).canEdit);
+  for (const mod of [pm, admin]) {
+    const mp = getChatMessageActionPolicy(baseMsg, mod, t0 + 86400000);
+    assert.ok(mp.canEdit && mp.canDelete && mp.editRemainingMs === null && mp.isModeratorAction);
+  }
+  assert.ok(!getChatMessageActionPolicy({ ...baseMsg, deletedAt: 'x' }, admin, t0).canEdit);
+  assert.ok(!getChatMessageActionPolicy({ ...baseMsg, messageType: 'broadcast', broadcastFromMessageId: 'm-0' }, author, t0).canDelete);
+
+  const mirror = buildBroadcastMirrorMessage(baseMsg, 'ch-2');
+  const edited = applyChatMessageEdit([baseMsg, mirror], 'm-1', '  yeni metin ', 'PM@ornek.test', '2026-12-17T10:00:30.000Z');
+  assert.equal(edited[0].body, 'yeni metin');
+  assert.equal(edited[0].editHistory.length, 1);
+  assert.equal(edited[0].editHistory[0].body, 'ilk metin');
+  assert.equal(edited[0].editHistory[0].editedBy, 'pm@ornek.test');
+  assert.equal(edited[1].body, 'yeni metin', 'broadcast mirror follows edit');
+  assert.equal(applyChatMessageEdit(edited, 'm-1', '   ', 'x', 'y'), edited, 'empty edit ignored');
+  const deleted = applyChatMessageSoftDelete(edited, 'm-1', 'saha@ornek.test', '2026-12-17T10:00:40.000Z');
+  assert.equal(deleted.length, 2, 'soft delete keeps rows');
+  assert.ok(deleted.every((m) => m.deletedAt && m.deletedByEmail === 'saha@ornek.test'));
+  assert.equal(formatChatCountdown(9100), '10 sn');
+  assert.equal(formatChatCountdown(60000), '1 dk');
+
+  const editSql = await fs.readFile(new URL('../supabase/migrations/20261217c_chat_message_edit_delete_windows.sql', import.meta.url), 'utf8');
+  const schemaSql = await fs.readFile(new URL('../supabase/schema.sql', import.meta.url), 'utf8');
+  for (const src of [editSql, schemaSql]) {
+    assert.ok(src.includes('guard_chat_message_edit_delete'));
+    assert.ok(src.includes("interval '18 seconds'") && src.includes("interval '63 seconds'"));
+    assert.ok(src.includes("discipline_role = 'project_manager'"));
+    assert.ok(src.includes('propagate_broadcast_chat_message_change'));
+  }
+}
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog & v1.8.0 Chat Edit/Delete Windows tests passed.',
 );

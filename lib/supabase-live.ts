@@ -2416,6 +2416,14 @@ function mapChatMessageRow(row: Record<string, unknown>): ChatMessage {
     createdAt: text(row.created_at) || new Date().toISOString(),
     editedAt: text(row.edited_at) || null,
     deletedAt: text(row.deleted_at) || null,
+    editHistory: Array.isArray(row.edit_history)
+      ? (row.edit_history as Array<Record<string, unknown>>).map((h) => ({
+          body: text(h.body),
+          replacedAt: text(h.replaced_at),
+          editedBy: text(h.edited_by),
+        }))
+      : [],
+    deletedByEmail: text(row.deleted_by_email) || null,
   };
 }
 
@@ -2635,6 +2643,50 @@ export async function sendLiveChatMessage(
     .single();
   if (error) throw error;
   return mapChatMessageRow(data as Record<string, unknown>);
+}
+
+/**
+ * v1.8.0 · Mesaj düzenleme. Süre penceresi (yazan: 60 sn) ve yetki
+ * (yönetici / proje müdürü: süresiz) PostgreSQL tetikleyicisinde zorlanır;
+ * önceki metin `edit_history` içine eklenir.
+ */
+export async function editLiveChatMessage(
+  projectId: string,
+  messageId: string,
+  body: string,
+): Promise<void> {
+  const db = client();
+  const { data, error } = await db
+    .from('chat_messages')
+    .update({ body })
+    .eq('project_id', projectId)
+    .eq('id', messageId)
+    .select('id');
+  if (error) throw new Error(error.message || 'Mesaj düzenlenemedi.');
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error('Bu mesaj için yetkiniz yok veya mesaj bulunamadı.');
+  }
+}
+
+/**
+ * v1.8.0 · Mesaj silme (soft delete — satır veritabanında korunur).
+ * Yazan: ilk 15 sn; yönetici / proje müdürü: süresiz. Sunucu zorlar.
+ */
+export async function deleteLiveChatMessage(
+  projectId: string,
+  messageId: string,
+): Promise<void> {
+  const db = client();
+  const { data, error } = await db
+    .from('chat_messages')
+    .update({ deleted_at: new Date().toISOString() })
+    .eq('project_id', projectId)
+    .eq('id', messageId)
+    .select('id');
+  if (error) throw new Error(error.message || 'Mesaj silinemedi.');
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error('Bu mesaj için yetkiniz yok veya mesaj bulunamadı.');
+  }
 }
 
 export async function markLiveChatMessagesProcessed(

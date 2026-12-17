@@ -427,7 +427,7 @@ export function SiteChatView({
     documents: true,
   });
 
-  const localApiKey = loadLocalAiApiKey();
+  const localApiKey = loadLocalAiApiKey(aiConfig.provider);
   const liveAiReady = isLiveAiConfigured(aiConfig, localApiKey);
   const iosNeedsPwaInstall = useSyncExternalStore(
     () => () => undefined,

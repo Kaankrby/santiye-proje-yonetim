@@ -23,14 +23,25 @@ import {
   type ChatMessage,
 } from './site-chat.ts';
 import { totalHeadcount, type DailyManpowerEntry } from './site-ops.ts';
+import {
+  AI_PROVIDER_META,
+  buildAiProviderRequest,
+  extractAiProviderError,
+  extractAiProviderText,
+  isAiProviderId,
+  type AiProviderId,
+} from './ai-providers.ts';
 
 export type AiConnectionMode = 'manual' | 'direct_byok' | 'edge_function';
 
-export type AiProviderId =
-  | 'gemini'
-  | 'openai'
-  | 'openrouter'
-  | 'custom_openai';
+export {
+  AI_PROVIDER_META,
+  AI_PROVIDER_ORDER,
+  type AiProviderId,
+  type AiProviderMeta,
+  type AiAuthScheme,
+  type AiModelOption,
+} from './ai-providers.ts';
 
 export type AiTriageModuleFlags = {
   kanban: boolean;
@@ -62,54 +73,10 @@ export type AiChatSharedConfig = {
   updatedAt?: string;
 };
 
-export const AI_PROVIDER_META: Record<
-  AiProviderId,
-  {
-    label: string;
-    defaultModel: string;
-    modelSuggestions: readonly string[];
-    keyPlaceholder: string;
-    docsHint: string;
-  }
-> = {
-  gemini: {
-    label: 'Google Gemini (AI Studio)',
-    defaultModel: 'gemini-2.5-flash',
-    modelSuggestions: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
-    keyPlaceholder: 'AIzaSy...',
-    docsHint: 'aistudio.google.com üzerinden ücretsiz/düşük maliyetli API anahtarı alınabilir.',
-  },
-  openai: {
-    label: 'OpenAI (GPT)',
-    defaultModel: 'gpt-4o-mini',
-    modelSuggestions: ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4.1'],
-    keyPlaceholder: 'sk-proj-...',
-    docsHint: 'platform.openai.com üzerinden API anahtarı oluşturabilirsiniz.',
-  },
-  openrouter: {
-    label: 'OpenRouter (Çoklu Model)',
-    defaultModel: 'google/gemini-2.5-flash',
-    modelSuggestions: [
-      'google/gemini-2.5-flash',
-      'anthropic/claude-sonnet-4',
-      'openai/gpt-4o-mini',
-    ],
-    keyPlaceholder: 'sk-or-v1-...',
-    docsHint: 'Tek anahtarla Gemini, Claude ve GPT modellerine erişim sağlar.',
-  },
-  custom_openai: {
-    label: 'Özel OpenAI-Uyumlu Uç Nokta',
-    defaultModel: 'gpt-4o-mini',
-    modelSuggestions: ['gpt-4o-mini', 'llama-3.3-70b-instruct', 'qwen2.5-72b'],
-    keyPlaceholder: 'Bearer anahtarı (opsiyonel)',
-    docsHint: 'Kurumsal LLM gateway, LiteLLM, vLLM veya yerel proxy uç noktası.',
-  },
-};
-
 export const DEFAULT_AI_CHAT_CONFIG: AiChatSharedConfig = {
   mode: 'manual',
   provider: 'gemini',
-  model: 'gemini-2.5-flash',
+  model: AI_PROVIDER_META.gemini.defaultModel,
   edgeFunctionUrl: '',
   customBaseUrl: '',
   allowInChatMentions: true,
@@ -143,12 +110,9 @@ export function normalizeAiChatConfig(raw: unknown): AiChatSharedConfig {
     obj.mode === 'direct_byok' || obj.mode === 'edge_function'
       ? obj.mode
       : 'manual';
-  const provider: AiProviderId =
-    obj.provider === 'openai' ||
-    obj.provider === 'openrouter' ||
-    obj.provider === 'custom_openai'
-      ? obj.provider
-      : 'gemini';
+  const provider: AiProviderId = isAiProviderId(obj.provider)
+    ? obj.provider
+    : 'gemini';
   const model =
     typeof obj.model === 'string' && obj.model.trim()
       ? obj.model.trim()
@@ -219,23 +183,38 @@ export function saveLocalAiChatConfig(config: AiChatSharedConfig): void {
   }
 }
 
-export function loadLocalAiApiKey(): string {
+function providerKeyStorageName(provider?: AiProviderId): string {
+  return provider
+    ? `${LOCAL_AI_API_KEY_STORAGE}:${provider}`
+    : LOCAL_AI_API_KEY_STORAGE;
+}
+
+/**
+ * Loads the BYOK API key for a provider from this browser only.
+ * Each provider keeps its own key; the legacy single-key slot is used as a fallback
+ * so keys saved before v1.7.0 keep working.
+ */
+export function loadLocalAiApiKey(provider?: AiProviderId): string {
   if (typeof window === 'undefined') return '';
   try {
+    const own = window.localStorage.getItem(providerKeyStorageName(provider));
+    if (own && own.trim()) return own.trim();
     return (window.localStorage.getItem(LOCAL_AI_API_KEY_STORAGE) ?? '').trim();
   } catch {
     return '';
   }
 }
 
-export function saveLocalAiApiKey(apiKey: string): void {
+export function saveLocalAiApiKey(apiKey: string, provider?: AiProviderId): void {
   if (typeof window === 'undefined') return;
   try {
     const clean = apiKey.trim();
+    const name = providerKeyStorageName(provider);
     if (!clean) {
-      window.localStorage.removeItem(LOCAL_AI_API_KEY_STORAGE);
+      window.localStorage.removeItem(name);
+      if (provider) window.localStorage.removeItem(LOCAL_AI_API_KEY_STORAGE);
     } else {
-      window.localStorage.setItem(LOCAL_AI_API_KEY_STORAGE, clean);
+      window.localStorage.setItem(name, clean);
     }
   } catch {
     // ignore
@@ -250,9 +229,9 @@ export function isLiveAiConfigured(
     return Boolean(config.edgeFunctionUrl.trim());
   }
   if (config.mode === 'direct_byok') {
-    if (config.provider === 'custom_openai') {
-      return Boolean(config.customBaseUrl.trim());
-    }
+    const m = AI_PROVIDER_META[config.provider];
+    if (m.requiresBaseUrl && !config.customBaseUrl.trim()) return false;
+    if (m.authScheme === 'optional_bearer') return true;
     return Boolean(localApiKey.trim());
   }
   return false;
@@ -599,98 +578,42 @@ async function callLlmProvider(input: {
     );
   }
 
-  const apiKey = localApiKey.trim();
-  const model =
-    config.model.trim() || AI_PROVIDER_META[config.provider].defaultModel;
-
-  if (config.provider === 'gemini') {
-    if (!apiKey) throw new Error('Google Gemini API anahtarı girilmemiş.');
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: input.systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
-        generationConfig: {
-          temperature: input.expectJson ? 0.15 : 0.35,
-          ...(input.expectJson ? { responseMimeType: 'application/json' } : {}),
-        },
-      }),
-    });
-    const json = (await res.json().catch(() => ({}))) as {
-      candidates?: Array<{
-        content?: { parts?: Array<{ text?: string }> };
-      }>;
-      error?: { message?: string };
-    };
-    if (!res.ok) {
-      throw new Error(
-        json.error?.message || `Gemini API hatası (HTTP ${res.status})`,
-      );
-    }
-    const text =
-      json.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text ?? '')
-        .join('')
-        .trim() ?? '';
-    if (!text) throw new Error('Gemini boş yanıt döndürdü.');
-    return { text, providerLabel: 'Google Gemini', modelUsed: model };
-  }
-
-  // OpenAI, OpenRouter, or custom OpenAI-compatible chat completions
-  let endpoint = 'https://api.openai.com/v1/chat/completions';
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (config.provider === 'openrouter') {
-    endpoint = 'https://openrouter.ai/api/v1/chat/completions';
-    headers['HTTP-Referer'] =
-      typeof window !== 'undefined' ? window.location.origin : 'https://localhost';
-    headers['X-Title'] = 'Santiye Proje Yonetim';
-  } else if (config.provider === 'custom_openai') {
-    const base = config.customBaseUrl.trim().replace(/\/+$/, '');
-    if (!base) {
-      throw new Error('Özel OpenAI-uyumlu uç nokta URL adresi girilmemiş.');
-    }
-    endpoint = base.endsWith('/chat/completions')
-      ? base
-      : `${base}/chat/completions`;
-  }
-  if (apiKey) {
-    headers.Authorization = `Bearer ${apiKey}`;
-  } else if (config.provider !== 'custom_openai') {
-    throw new Error(`${AI_PROVIDER_META[config.provider].label} API anahtarı girilmemiş.`);
-  }
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      model,
-      temperature: input.expectJson ? 0.15 : 0.35,
-      ...(input.expectJson ? { response_format: { type: 'json_object' } } : {}),
-      messages: [
-        { role: 'system', content: input.systemPrompt },
-        { role: 'user', content: input.userPrompt },
-      ],
-    }),
+  const meta = AI_PROVIDER_META[config.provider];
+  const request = buildAiProviderRequest({
+    provider: config.provider,
+    model: config.model,
+    apiKey: localApiKey,
+    baseUrlOverride: config.customBaseUrl,
+    systemPrompt: input.systemPrompt,
+    userPrompt: input.userPrompt,
+    expectJson: input.expectJson,
+    appOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
   });
-  const json = (await res.json().catch(() => ({}))) as {
-    choices?: Array<{ message?: { content?: string } }>;
-    error?: { message?: string };
-  };
-  if (!res.ok) {
+  let res: Response;
+  try {
+    res = await fetch(request.url, {
+      method: 'POST',
+      headers: request.headers,
+      body: JSON.stringify(request.body),
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
     throw new Error(
-      json.error?.message || `AI API hatası (HTTP ${res.status})`,
+      meta.browserCors === 'proxy_recommended'
+        ? `${meta.label} tarayıcıdan doğrudan erişime (CORS) izin vermiyor olabilir. Bağlantı modunu "Supabase Edge Function" yapıp anahtarı sunucu sırrı olarak tanımlayın. (${reason})`
+        : `${meta.label} bağlantı hatası: ${reason}`,
     );
   }
-  const text = json.choices?.[0]?.message?.content?.trim() ?? '';
-  if (!text) throw new Error('AI servisi boş yanıt döndürdü.');
+  const json = (await res.json().catch(() => ({}))) as unknown;
+  if (!res.ok) {
+    throw new Error(`${meta.label}: ${extractAiProviderError(json, res.status)}`);
+  }
+  const text = extractAiProviderText(config.provider, json);
+  if (!text) throw new Error(`${meta.label} boş yanıt döndürdü.`);
   return {
     text,
-    providerLabel: AI_PROVIDER_META[config.provider].label,
-    modelUsed: model,
+    providerLabel: meta.label,
+    modelUsed: typeof request.body.model === "string" ? request.body.model : config.model,
   };
 }
 

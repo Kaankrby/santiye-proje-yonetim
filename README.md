@@ -49,6 +49,25 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 - **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
 - **Çevrimdışı Kuyruk & PWA:** Şantiye interneti kesildiğinde fotoğrafları ve değişiklikleri yerel kuyrukta tutup bağlantı gelince eşitleme.
 
+### Yapay Zeka Sağlayıcıları (v1.7.0)
+
+Yönetim → **AI & Sohbet** ekranında 10 öncü sağlayıcı + 2 ağ geçidi hazır gelir. Model listesi öneridir; herhangi bir model kimliği elle yazılabilir. BYOK anahtarları **yalnızca tarayıcıda, sağlayıcı bazında** saklanır; üretim için `ai-chat-triage` Edge Function modu önerilir (`AI_PROVIDER`, `AI_MODEL`, `AI_API_KEY`, opsiyonel `AI_BASE_URL`).
+
+| Sağlayıcı | Örnek güncel modeller | Kimlik doğrulama | Tarayıcı (BYOK) |
+|---|---|---|---|
+| OpenAI | `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, `gpt-6-luna` | `Authorization: Bearer` | Doğrudan |
+| Anthropic | `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` | `x-api-key` + `anthropic-version` | Doğrudan |
+| Google Gemini | `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-3.8-flash` | `x-goog-api-key` | Doğrudan |
+| xAI Grok | `grok-4.7` | `Authorization: Bearer` | Doğrudan |
+| DeepSeek | `deepseek-flash`, `deepseek-v4-pro` | `Authorization: Bearer` | Edge önerilir |
+| Mistral | `mistral-large-4-0`, `mistral-small-latest` | `Authorization: Bearer` | Edge önerilir |
+| Alibaba Qwen | `qwen4-max`, `qwen3.8-max`, `qwen4-35b-a3b` | `Authorization: Bearer` (bölge URL’si) | Edge önerilir |
+| Moonshot Kimi | `kimi-k3.1-pro`, `kimi-k3` | `Authorization: Bearer` | Edge önerilir |
+| Z.ai GLM | `glm-5.4`, `glm-5.3`, `glm-5.3-flash` | `Authorization: Bearer` | Edge önerilir |
+| Azure OpenAI / Foundry | Dağıtım (deployment) adı | `api-key` + kaynak Base URL | Edge önerilir |
+| OpenRouter (ağ geçidi) | `vendor/model` | `Authorization: Bearer` | Doğrudan |
+| Özel OpenAI uyumlu (Ollama, vLLM…) | Serbest | Opsiyonel Bearer + Base URL | Sunucuya bağlı |
+
 ---
 
 ## Mimari Özeti

@@ -31,6 +31,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
   AI_PROVIDER_META,
+  AI_PROVIDER_ORDER,
   isLiveAiConfigured,
   loadLocalAiApiKey,
   saveLocalAiApiKey,
@@ -142,7 +143,7 @@ export function AiChatSettingsPanel({
     defaultTriageModules: { ...config.defaultTriageModules },
   }));
   const [localApiKey, setLocalApiKey] = useState<string>(() =>
-    loadLocalAiApiKey(),
+    loadLocalAiApiKey(config.provider),
   );
   const [showKey, setShowKey] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
@@ -257,7 +258,7 @@ export function AiChatSettingsPanel({
     setStatusMsg('');
     setSavingConfig(true);
     try {
-      saveLocalAiApiKey(localApiKey);
+      saveLocalAiApiKey(localApiKey, draft.provider);
       const nextConfig: AiChatSharedConfig = {
         ...draft,
         model:
@@ -537,15 +538,30 @@ export function AiChatSettingsPanel({
                     ...p,
                     provider,
                     model: AI_PROVIDER_META[provider].defaultModel,
+                    customBaseUrl: '',
                   }));
+                  setLocalApiKey(loadLocalAiApiKey(provider));
                 }}
                 className="mt-1 w-full rounded-lg border border-[#c9d6cf] bg-white px-3 py-2 text-sm text-[#182d27]"
               >
-                {(Object.keys(AI_PROVIDER_META) as AiProviderId[]).map((id) => (
-                  <option key={id} value={id}>
-                    {AI_PROVIDER_META[id].label}
-                  </option>
-                ))}
+                <optgroup label="Öncü model sağlayıcıları">
+                  {AI_PROVIDER_ORDER.filter(
+                    (id) => AI_PROVIDER_META[id].group === 'frontier',
+                  ).map((id) => (
+                    <option key={id} value={id}>
+                      {AI_PROVIDER_META[id].label}
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Ağ geçitleri">
+                  {AI_PROVIDER_ORDER.filter(
+                    (id) => AI_PROVIDER_META[id].group === 'gateway',
+                  ).map((id) => (
+                    <option key={id} value={id}>
+                      {AI_PROVIDER_META[id].label}
+                    </option>
+                  ))}
+                </optgroup>
               </select>
               <p className="mt-1 text-[11px] text-[#5c706a]">
                 {AI_PROVIDER_META[draft.provider].docsHint}
@@ -557,7 +573,9 @@ export function AiChatSettingsPanel({
                 htmlFor="ai-model-input"
                 className="block text-xs font-semibold text-[#233a33]"
               >
-                Model Adı
+                {draft.provider === 'azure_openai'
+                  ? 'Dağıtım (Deployment) Adı'
+                  : 'Model Adı'}
               </label>
               <input
                 id="ai-model-input"
@@ -572,21 +590,75 @@ export function AiChatSettingsPanel({
                 className="mt-1 w-full rounded-lg border border-[#c9d6cf] bg-white px-3 py-2 text-sm text-[#182d27]"
               />
               <datalist id="ai-model-suggestions">
-                {AI_PROVIDER_META[draft.provider].modelSuggestions.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
+                {AI_PROVIDER_META[draft.provider].models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label}
                   </option>
                 ))}
               </datalist>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {AI_PROVIDER_META[draft.provider].models.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    disabled={!canEdit}
+                    title={m.label}
+                    onClick={() => setDraft((p) => ({ ...p, model: m.id }))}
+                    className={cn(
+                      'rounded-full border px-2 py-0.5 font-mono text-[10.5px] transition',
+                      draft.model === m.id
+                        ? 'border-[#174d3d] bg-[#174d3d] text-white'
+                        : 'border-[#c9d6cf] bg-white text-[#33504a] hover:border-[#174d3d]',
+                    )}
+                  >
+                    {m.id}
+                  </button>
+                ))}
+              </div>
             </div>
 
-            {draft.provider === 'custom_openai' ? (
+            <div className="md:col-span-2 rounded-lg border border-[#d6e2dc] bg-white px-3 py-2.5 text-[11.5px] text-[#33504a]">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span>
+                  <span className="font-semibold text-[#182d27]">
+                    Kimlik doğrulama:
+                  </span>{' '}
+                  <code className="rounded bg-[#f1f5f3] px-1 py-0.5 font-mono text-[11px]">
+                    {AI_PROVIDER_META[draft.provider].authLabel}
+                  </code>
+                </span>
+                {AI_PROVIDER_META[draft.provider].keyUrl ? (
+                  <a
+                    href={AI_PROVIDER_META[draft.provider].keyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-medium text-[#236b58] underline-offset-2 hover:underline"
+                  >
+                    API anahtarı al →
+                  </a>
+                ) : null}
+              </div>
+              {AI_PROVIDER_META[draft.provider].browserCors ===
+              'proxy_recommended' ? (
+                <p className="mt-1.5 text-[11px] text-[#8a5a12]">
+                  Bu sağlayıcı tarayıcıdan doğrudan çağrıya (CORS) izin
+                  vermeyebilir. Bağlantı testi başarısız olursa
+                  &quot;Supabase Edge Function&quot; modunu kullanın; anahtar
+                  sunucu sırrı olarak saklanır.
+                </p>
+              ) : null}
+            </div>
+
+            {AI_PROVIDER_META[draft.provider].requiresBaseUrl ||
+            AI_PROVIDER_META[draft.provider].wireFormat === 'openai_chat' ? (
               <div className="md:col-span-2">
                 <label
                   htmlFor="ai-custom-base-url"
                   className="block text-xs font-semibold text-[#233a33]"
                 >
-                  Özel OpenAI-Uyumlu Base URL
+                  {AI_PROVIDER_META[draft.provider].requiresBaseUrl
+                    ? 'Uç Nokta / Base URL (zorunlu)'
+                    : 'Base URL / Bölge (opsiyonel)'}
                 </label>
                 <input
                   id="ai-custom-base-url"
@@ -596,9 +668,15 @@ export function AiChatSettingsPanel({
                   onChange={(e) =>
                     setDraft((p) => ({ ...p, customBaseUrl: e.target.value }))
                   }
-                  placeholder="https://llm-gateway.ornek.com/v1"
+                  placeholder={
+                    AI_PROVIDER_META[draft.provider].defaultBaseUrl ||
+                    'https://llm-gateway.ornek.com/v1'
+                  }
                   className="mt-1 w-full rounded-lg border border-[#c9d6cf] bg-white px-3 py-2 text-sm text-[#182d27]"
                 />
+                <p className="mt-1 text-[11px] text-[#5c706a]">
+                  {AI_PROVIDER_META[draft.provider].baseUrlHint}
+                </p>
               </div>
             ) : null}
 
@@ -616,7 +694,7 @@ export function AiChatSettingsPanel({
                     disabled={!canEdit}
                     onClick={() => {
                       setLocalApiKey('');
-                      saveLocalAiApiKey('');
+                      saveLocalAiApiKey('', draft.provider);
                       setStatusMsg('Yerel API anahtarı bu tarayıcıdan silindi.');
                     }}
                     className="inline-flex items-center gap-1 text-xs font-medium text-[#9e332a] hover:underline"
@@ -701,9 +779,38 @@ export function AiChatSettingsPanel({
                   onChange={(e) =>
                     setDraft((p) => ({ ...p, model: e.target.value }))
                   }
-                  placeholder="gemini-2.5-flash"
+                  placeholder={AI_PROVIDER_META[draft.provider].defaultModel}
                   className="mt-1 w-full rounded-lg border border-[#c9d6cf] bg-white px-3 py-2 text-sm text-[#182d27]"
                 />
+              </div>
+              <div className="md:col-span-2">
+                <label
+                  htmlFor="ai-edge-provider"
+                  className="block text-xs font-semibold text-[#233a33]"
+                >
+                  Sunucudaki Sağlayıcı (komutu hazırlamak için)
+                </label>
+                <select
+                  id="ai-edge-provider"
+                  disabled={!canEdit}
+                  value={draft.provider}
+                  onChange={(e) => {
+                    const provider = e.target.value as AiProviderId;
+                    setDraft((p) => ({
+                      ...p,
+                      provider,
+                      model: AI_PROVIDER_META[provider].defaultModel,
+                    }));
+                  }}
+                  className="mt-1 w-full rounded-lg border border-[#c9d6cf] bg-white px-3 py-2 text-sm text-[#182d27]"
+                >
+                  {AI_PROVIDER_ORDER.map((id) => (
+                    <option key={id} value={id}>
+                      {AI_PROVIDER_META[id].label} ·{' '}
+                      {AI_PROVIDER_META[id].authLabel}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
             <div className="rounded-lg border border-[#cde0d7] bg-white px-3 py-2.5 text-xs text-[#3b524b]">
@@ -711,7 +818,7 @@ export function AiChatSettingsPanel({
                 Tek Komutla Sunucu Tarafı Kurulum (Depoda Hazır):
               </p>
               <pre className="mt-1.5 overflow-x-auto rounded bg-[#182622] px-3 py-2 font-mono text-[11px] text-[#e5f5ee]">
-{`supabase secrets set AI_PROVIDER=gemini AI_MODEL=gemini-2.5-flash AI_API_KEY="ANAHTARINIZ"
+{`supabase secrets set AI_PROVIDER=${AI_PROVIDER_META[draft.provider].edgeProviderValue} AI_MODEL=${draft.model.trim() || AI_PROVIDER_META[draft.provider].defaultModel} AI_API_KEY="ANAHTARINIZ"${AI_PROVIDER_META[draft.provider].requiresBaseUrl ? ' AI_BASE_URL="https://..."' : ''}
 supabase functions deploy ai-chat-triage`}
               </pre>
             </div>

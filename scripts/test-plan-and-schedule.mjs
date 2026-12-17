@@ -95,6 +95,12 @@ import {
 } from '../lib/permissions.ts';
 import { CONFIRMATION_STATUSES, parsePlanFile } from '../lib/plan-import.ts';
 import {
+  AI_PROVIDER_META as AI_PROVIDER_CATALOG,
+  AI_PROVIDER_ORDER,
+  buildAiProviderRequest,
+  extractAiProviderText,
+} from '../lib/ai-providers.ts';
+import {
   buildLocalAiChatAnswer,
   buildChatTriagePrompt,
   extractAiMentionQuestion,
@@ -4665,6 +4671,121 @@ const byokCfg = normalizeAiChatConfig({
 assert.equal(isLiveAiConfigured(byokCfg, ''), false);
 assert.equal(isLiveAiConfigured(byokCfg, 'AIza-demo-key'), true);
 
+// v1.7.0 · Frontier AI provider catalog: 10 vendors + 2 gateways, auth schemes & wire formats
+assert.equal(AI_PROVIDER_ORDER.length, 12);
+assert.equal(
+  AI_PROVIDER_ORDER.filter((id) => AI_PROVIDER_CATALOG[id].group === 'frontier').length,
+  10,
+);
+for (const id of AI_PROVIDER_ORDER) {
+  const m = AI_PROVIDER_CATALOG[id];
+  assert.ok(m.models.length > 0, `${id} has models`);
+  assert.ok(m.modelSuggestions.includes(m.defaultModel), `${id} default model listed`);
+  assert.ok(m.authLabel.length > 0);
+}
+const anthropicReq = buildAiProviderRequest({
+  provider: 'anthropic',
+  model: '',
+  apiKey: 'sk-ant-demo',
+  systemPrompt: 'sys',
+  userPrompt: 'hi',
+  expectJson: true,
+});
+assert.equal(anthropicReq.url, 'https://api.anthropic.com/v1/messages');
+assert.equal(anthropicReq.headers['x-api-key'], 'sk-ant-demo');
+assert.equal(anthropicReq.headers['anthropic-version'], '2023-06-01');
+assert.equal(anthropicReq.headers.Authorization, undefined);
+assert.equal(anthropicReq.body.model, 'claude-sonnet-5-5');
+assert.equal(anthropicReq.body.max_tokens, 4096);
+const geminiReq = buildAiProviderRequest({
+  provider: 'gemini',
+  model: 'gemini-4-carbon',
+  apiKey: 'AIza-demo',
+  systemPrompt: 's',
+  userPrompt: 'u',
+});
+assert.equal(
+  geminiReq.url,
+  'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon:generateContent',
+);
+assert.equal(geminiReq.headers['x-goog-api-key'], 'AIza-demo');
+assert.ok(!geminiReq.url.includes('key='), 'Gemini key must not leak into URL');
+const openaiReq = buildAiProviderRequest({
+  provider: 'openai',
+  model: 'gpt-6.3-astra',
+  apiKey: 'sk-proj-demo',
+  systemPrompt: 's',
+  userPrompt: 'u',
+});
+assert.equal(openaiReq.url, 'https://api.openai.com/v1/chat/completions');
+assert.equal(openaiReq.headers.Authorization, 'Bearer sk-proj-demo');
+assert.equal(openaiReq.body.temperature, undefined);
+const qwenReq = buildAiProviderRequest({
+  provider: 'qwen',
+  model: '',
+  apiKey: 'sk-q',
+  baseUrlOverride: 'https://ws-demo.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/',
+  systemPrompt: 's',
+  userPrompt: 'u',
+});
+assert.equal(
+  qwenReq.url,
+  'https://ws-demo.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions',
+);
+assert.equal(qwenReq.body.model, 'qwen4-max');
+const azureReq = buildAiProviderRequest({
+  provider: 'azure_openai',
+  model: 'gpt-6-2-sol-prod',
+  apiKey: 'azkey',
+  baseUrlOverride: 'https://demo.openai.azure.com/openai/v1',
+  systemPrompt: 's',
+  userPrompt: 'u',
+});
+assert.equal(azureReq.headers['api-key'], 'azkey');
+assert.equal(azureReq.url, 'https://demo.openai.azure.com/openai/v1/chat/completions');
+assert.throws(() =>
+  buildAiProviderRequest({
+    provider: 'azure_openai',
+    model: 'x',
+    apiKey: 'k',
+    systemPrompt: 's',
+    userPrompt: 'u',
+  }),
+);
+assert.throws(() =>
+  buildAiProviderRequest({
+    provider: 'xai',
+    model: 'grok-4.7',
+    apiKey: '',
+    systemPrompt: 's',
+    userPrompt: 'u',
+  }),
+);
+assert.equal(
+  extractAiProviderText('anthropic', {
+    content: [
+      { type: 'thinking', text: 'gizli' },
+      { type: 'text', text: 'Merhaba' },
+    ],
+  }),
+  'Merhaba',
+);
+assert.equal(
+  extractAiProviderText('zai', { choices: [{ message: { content: ' Tamam ' } }] }),
+  'Tamam',
+);
+const legacyProviderCfg = normalizeAiChatConfig({ provider: 'moonshot', mode: 'direct_byok' });
+assert.equal(legacyProviderCfg.provider, 'moonshot');
+assert.equal(legacyProviderCfg.model, 'kimi-k3.1-pro');
+assert.equal(normalizeAiChatConfig({ provider: 'unknown-vendor' }).provider, 'gemini');
+const aiTriageFnSource = await fs.readFile(
+  path.join(root, 'supabase/functions/ai-chat-triage/index.ts'),
+  'utf8',
+);
+for (const id of AI_PROVIDER_ORDER) {
+  assert.ok(aiTriageFnSource.includes(`${id}: {`), `edge function supports ${id}`);
+}
+
 // SQL Schema & v1.5.0 Chat/AI migration integrity
 const chatMigrationSql = await fs.readFile(
   path.join(root, 'supabase/migrations/20261217_add_chat_and_ai_triage.sql'),
@@ -4745,5 +4866,5 @@ assert.ok(pushFnSource.includes('testOnly'));
 assert.ok(pushFnSource.includes('status === 404 || status === 410'));
 
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog tests passed.',
 );

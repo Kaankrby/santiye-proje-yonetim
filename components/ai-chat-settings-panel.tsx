@@ -366,9 +366,10 @@ export function AiChatSettingsPanel({
             <p className="mt-2 max-w-3xl text-sm text-[#4a5f58]">
               API anahtarı girmeden bile 6 sohbet kanalı, otomatik `#duyurular`
               yayını, `#puantaj` ayrıştırma, yerel `@ai` veri sorgulama ve tek
-              tıkla AI paketleme hemen çalışır. İstediğiniz zaman Gemini, OpenAI,
-              OpenRouter anahtarı veya Supabase Edge Function bağlayıp tek tıkla
-              canlı AI işlemeyi açabilirsiniz.
+              tıkla AI paketleme hemen çalışır. İstediğiniz zaman 10 öncü
+              sağlayıcıdan birinin (OpenAI, Anthropic, Gemini, xAI, DeepSeek,
+              Mistral, Qwen, Kimi, Z.ai, Azure) anahtarını veya Supabase Edge
+              Function bağlayıp tek tıkla canlı AI işlemeyi açabilirsiniz.
             </p>
           </div>
           <Button
@@ -473,7 +474,7 @@ export function AiChatSettingsPanel({
                 {
                   id: 'direct_byok',
                   title: 'Doğrudan API Anahtarı (Tarayıcı BYOK)',
-                  desc: 'Gemini / OpenAI / OpenRouter anahtarınızı yalnızca bu tarayıcıda saklayarak anında canlı AI kullanın.',
+                  desc: '10 öncü sağlayıcı + OpenRouter / özel uç nokta anahtarınızı yalnızca bu tarayıcıda saklayarak anında canlı AI kullanın.',
                   icon: KeyRound,
                 },
                 {

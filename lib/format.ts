@@ -15,6 +15,7 @@ export type View =
   | 'reports'
   | 'documents'
   | 'coordination'
+  | 'chat'
   | 'admin';
 
 export type DisplayWorkstream = {

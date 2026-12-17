@@ -91,6 +91,23 @@ import {
 } from '../lib/permissions.ts';
 import { CONFIRMATION_STATUSES, parsePlanFile } from '../lib/plan-import.ts';
 import {
+  buildLocalAiChatAnswer,
+  buildChatTriagePrompt,
+  extractAiMentionQuestion,
+  filterMessagesForTriage,
+  isLiveAiConfigured,
+  normalizeAiChatConfig,
+} from '../lib/ai-chat-engine.ts';
+import {
+  buildBroadcastMirrorMessage,
+  buildDefaultChatChannels,
+  canActorReadChatChannel,
+  canActorWriteChatChannel,
+  createDemoChatState,
+  extractChatEntityRefs,
+  parseManpowerFromChatText,
+} from '../lib/site-chat.ts';
+import {
   DEFAULT_PROCUREMENT_PACKAGES,
   loadProcurementPackages,
   procurementProgressPercent,
@@ -4357,7 +4374,7 @@ assert.equal(canReadModule(subDefaults, 'reports', false), false);
 assert.equal(canReadModule(subDefaults, 'admin', false), false);
 assert.equal(hasAnyWritePermission(subDefaults, false, 'subcontractor'), true);
 assert.deepEqual(summarizeModulePermissions(subDefaults), {
-  editCount: 2,
+  editCount: 3,
   viewCount: 4,
   noneCount: 3,
 });
@@ -4380,6 +4397,7 @@ const roomsOnlyModules = normalizeModulePermissions(
     reports: 'none',
     documents: 'none',
     coordination: 'none',
+    chat: 'none',
     admin: 'none',
   },
   'subcontractor',
@@ -4413,6 +4431,7 @@ const normalizedProfiles = normalizePermissionProfiles([
       reports: 'none',
       documents: 'view',
       coordination: 'edit',
+      chat: 'edit',
       admin: 'none',
     },
   },
@@ -4448,6 +4467,217 @@ for (const sqlDoc of [schemaSql, rbacMigrationSql]) {
   assert.ok(sqlDoc.includes('company_name'));
 }
 
+// =========================================================================
+// v1.5.0 · 6-Channel Site Chat, Broadcast, #Puantaj Parser & AI Triage Tests
+// =========================================================================
+const defaultChannels = buildDefaultChatChannels();
+assert.equal(defaultChannels.length, 6);
+assert.deepEqual(
+  defaultChannels.map((c) => c.slug),
+  [
+    'duyurular',
+    'koordinasyon',
+    'proje-mudurleri',
+    'yonetim',
+    'alt-yuklenici-tedarik',
+    'puantaj',
+  ],
+);
+
+const chDuyurular = defaultChannels.find((c) => c.slug === 'duyurular');
+const chYonetim = defaultChannels.find((c) => c.slug === 'yonetim');
+const chPM = defaultChannels.find((c) => c.slug === 'proje-mudurleri');
+const chKoord = defaultChannels.find((c) => c.slug === 'koordinasyon');
+const chPuantaj = defaultChannels.find((c) => c.slug === 'puantaj');
+assert.equal(chDuyurular?.kind, 'broadcast');
+assert.equal(chPuantaj?.kind, 'manpower');
+assert.equal(chYonetim?.isSensitiveInternal, true);
+assert.equal(chYonetim?.aiTriageEnabled, false);
+
+// Channel RBAC isolation: Viewer reads public channels read-only, never writes, never sees #yonetim/#proje-mudurleri
+const viewerActor = {
+  email: 'izleyici@ornek.com',
+  isAdmin: false,
+  accessLevel: 'viewer',
+  permissionProfileId: 'viewer',
+  chatModuleLevel: 'view',
+};
+assert.equal(canActorReadChatChannel(chDuyurular, viewerActor), true);
+assert.equal(canActorReadChatChannel(chKoord, viewerActor), true);
+assert.equal(canActorReadChatChannel(chPuantaj, viewerActor), true);
+assert.equal(canActorReadChatChannel(chYonetim, viewerActor), false);
+assert.equal(canActorReadChatChannel(chPM, viewerActor), false);
+assert.equal(canActorWriteChatChannel(chKoord, viewerActor), false);
+
+// Subcontractor writes in #koordinasyon & #puantaj, cannot read #yonetim or #proje-mudurleri, cannot post in #duyurular
+const subActor = {
+  email: 'taseron@ornek.com',
+  isAdmin: false,
+  accessLevel: 'subcontractor',
+  permissionProfileId: 'subcontractor',
+  chatModuleLevel: 'edit',
+};
+assert.equal(canActorReadChatChannel(chKoord, subActor), true);
+assert.equal(canActorWriteChatChannel(chKoord, subActor), true);
+assert.equal(canActorWriteChatChannel(chPuantaj, subActor), true);
+assert.equal(canActorReadChatChannel(chDuyurular, subActor), true);
+assert.equal(canActorWriteChatChannel(chDuyurular, subActor), false);
+assert.equal(canActorReadChatChannel(chYonetim, subActor), false);
+assert.equal(canActorReadChatChannel(chPM, subActor), false);
+
+// Turkish #puantaj auto-parser
+const parsedMp = parseManpowerFromChatText(
+  [
+    '17.12.2026 Günlük Puantaj',
+    'Kaba & İnce: 12 kişi',
+    'Seramik & Şap: 6',
+    'Mekanik HVAC: 8 usta',
+    'Elektrik: 5 kişi',
+    'Soğuk Oda / Panel: 3',
+    'İSG & Yönetim: 4',
+    'Hava: 16°C Parçalı Bulutlu · İSG Skoru: 93',
+  ].join('\n'),
+);
+assert.ok(parsedMp);
+assert.equal(parsedMp.date, '2026-12-17');
+assert.equal(parsedMp.hseScore, 93);
+assert.equal(parsedMp.trades.kabaInce, 12);
+assert.equal(parsedMp.trades.seramikSap, 6);
+assert.equal(parsedMp.trades.mekanikHvac, 8);
+assert.equal(parsedMp.trades.elektrik, 5);
+assert.equal(parsedMp.trades.sogukOda, 3);
+assert.equal(parsedMp.trades.isgYonetim, 4);
+assert.equal(parseManpowerFromChatText('Günaydın kolay gelsin'), null);
+
+// Entity reference extractor
+const extractedRefs = extractChatEntityRefs(
+  'Zemin katta #PRJ/101/001 mahalinde #ACL-001 konusu çözüldü',
+  {
+    roomCodes: ['PRJ/101/001'],
+    kanbanCodes: ['ACL-001'],
+    taskCodes: ['PRJ-001'],
+  },
+);
+assert.equal(extractedRefs.length, 2);
+assert.ok(extractedRefs.some((r) => r.type === 'kanban' && r.code === 'ACL-001'));
+assert.ok(extractedRefs.some((r) => r.type === 'room' && r.code === 'PRJ/101/001'));
+
+// Broadcast mirror marks aiStatus='ignored' so AI never double-counts announcements
+const demoChat = createDemoChatState('PROJE-001');
+assert.equal(demoChat.channels.length, 6);
+const broadcastMirrors = demoChat.messages.filter(
+  (m) => m.messageType === 'broadcast',
+);
+assert.equal(broadcastMirrors.length, 5);
+assert.ok(broadcastMirrors.every((m) => m.aiStatus === 'ignored'));
+const manualMirror = buildBroadcastMirrorMessage(demoChat.messages[0], chKoord.id);
+assert.equal(manualMirror.messageType, 'broadcast');
+assert.equal(manualMirror.aiStatus, 'ignored');
+assert.equal(manualMirror.broadcastFromMessageId, demoChat.messages[0].id);
+
+const triageFilteredNoBroadcast = filterMessagesForTriage({
+  messages: demoChat.messages,
+  channelIds: demoChat.channels.map((c) => c.id),
+  window: 'unprocessed',
+});
+assert.equal(
+  triageFilteredNoBroadcast.some((m) => m.messageType === 'broadcast'),
+  false,
+);
+
+// @ai mention parser & RBAC-isolated local answer (subcontractor must NEVER see procurement or #yonetim)
+assert.equal(
+  extractAiMentionQuestion('@ai bugün kaç kişi çalıştı?'),
+  'bugün kaç kişi çalıştı?',
+);
+assert.equal(extractAiMentionQuestion('Normal mesaj @ahmet'), null);
+
+const subLocalAi = buildLocalAiChatAnswer({
+  question: 'tedarik ihale gecikme ne durumda?',
+  ctx: {
+    project: {
+      code: 'PROJE-001',
+      name: 'Örnek Proje',
+      location: 'Merkez',
+      targetDate: null,
+    },
+    tasks: [],
+    rooms: sampleCatalog,
+    confirmations: SAMPLE_FIELD_ISSUES_CATALOG,
+    procurement: DEFAULT_PROCUREMENT_PACKAGES,
+    manpower: [],
+    documents: [],
+    docDriveLinks: {},
+    reports: [],
+    teamNames: ['Proje Yöneticisi'],
+  },
+  readableChannels: demoChat.channels.filter((c) =>
+    canActorReadChatChannel(c, subActor),
+  ),
+  readableMessages: demoChat.messages.filter((m) =>
+    canActorReadChatChannel(
+      demoChat.channels.find((c) => c.id === m.channelId),
+      subActor,
+    ),
+  ),
+  actorModules: subDefaults,
+  isAdmin: false,
+});
+assert.equal(subLocalAi.answer.includes('Tedarik & İhale'), false);
+assert.equal(subLocalAi.copyablePrompt.includes('alternatif teklif'), false);
+
+// Sensitive channel leak shield in AI triage prompt
+const sensitivePrompt = buildChatTriagePrompt({
+  ctx: {
+    project: {
+      code: 'PROJE-001',
+      name: 'Örnek Proje',
+      location: 'Merkez',
+      targetDate: null,
+    },
+    tasks: [],
+    rooms: [],
+    confirmations: [],
+    procurement: [],
+    manpower: [],
+    documents: [],
+    docDriveLinks: {},
+    reports: [],
+    teamNames: [],
+  },
+  channels: demoChat.channels,
+  messages: demoChat.messages.filter((m) => m.channelId === chYonetim.id),
+  targetModules: normalizeAiChatConfig(null).defaultTriageModules,
+});
+assert.equal(sensitivePrompt.hasSensitiveMessages, true);
+assert.ok(sensitivePrompt.prompt.includes('GİZLİLİK KURALI'));
+
+// AI config normalization & live check
+const byokCfg = normalizeAiChatConfig({
+  mode: 'direct_byok',
+  provider: 'gemini',
+  model: 'gemini-2.5-flash',
+});
+assert.equal(isLiveAiConfigured(byokCfg, ''), false);
+assert.equal(isLiveAiConfigured(byokCfg, 'AIza-demo-key'), true);
+
+// SQL Schema & v1.5.0 Chat/AI migration integrity
+const chatMigrationSql = await fs.readFile(
+  path.join(root, 'supabase/migrations/20261217_add_chat_and_ai_triage.sql'),
+  'utf8',
+);
+for (const sqlDoc of [schemaSql, chatMigrationSql]) {
+  assert.ok(sqlDoc.includes('public.chat_channels'));
+  assert.ok(sqlDoc.includes('public.chat_messages'));
+  assert.ok(sqlDoc.includes('public.chat_read_cursors'));
+  assert.ok(sqlDoc.includes('public.ai_triage_runs'));
+  assert.ok(sqlDoc.includes('public.can_read_chat_channel'));
+  assert.ok(sqlDoc.includes('public.can_write_chat_channel'));
+  assert.ok(sqlDoc.includes('public.fanout_broadcast_chat_message'));
+  assert.ok(sqlDoc.includes('public.seed_default_chat_channels'));
+  assert.ok(sqlDoc.includes("'ai_chat_config'"));
+}
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker & RBAC Permission Profiles tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles & v1.5.0 6-Channel Site Chat/AI Triage tests passed.',
 );

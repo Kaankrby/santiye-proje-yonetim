@@ -87,6 +87,7 @@ const VIEW_DESTINATIONS: Record<View, string> = {
   reports: 'Raporlara Git',
   documents: 'Belgelere Git',
   coordination: 'Kanban Panosuna Git',
+  chat: 'Sohbete Git',
   admin: 'Künye & Yönetime Git',
 };
 

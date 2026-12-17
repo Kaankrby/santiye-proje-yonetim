@@ -47,7 +47,20 @@ import {
 } from './room-handover.ts';
 import { DEFAULT_PROJECT_CODE, readEnv } from './app-config.ts';
 import { findSampleRoomSpecs } from './sample-rooms-catalog.ts';
+import {
+  type AiTriageRunRecord,
+  type ChatChannel,
+  type ChatChannelIcon,
+  type ChatChannelKind,
+  type ChatEntityRef,
+  type ChatMessage,
+  type ChatMessageAiStatus,
+  type ChatMessageType,
+  type ChatReadCursorMap,
+} from './site-chat.ts';
+import type { DailyManpowerEntry } from './site-ops.ts';
 import { mergeRoomHandoverConflict } from './state-merge.ts';
+import type { FieldPhotoAttachment } from './room-handover.ts';
 
 const supabaseUrl = readEnv('VITE_SUPABASE_URL');
 const supabaseAnonKey = readEnv('VITE_SUPABASE_ANON_KEY');
@@ -72,7 +85,8 @@ export type ProjectAppStateKey =
   | 'webhook_config'
   | 'project_drawings'
   | 'project_profile'
-  | 'permission_profiles';
+  | 'permission_profiles'
+  | 'ai_chat_config';
 
 export type LiveProjectAppState = Partial<Record<ProjectAppStateKey, unknown>>;
 
@@ -1340,6 +1354,15 @@ export async function upsertLiveProjectAppState(
       `İzin profilleri buluta yazılamadı: ${RBAC_MIGRATION_HINT} (yerel kopya tarayıcıda korundu).`,
     );
   }
+  if (
+    error &&
+    stateKey === 'ai_chat_config' &&
+    error.code === '23514'
+  ) {
+    throw new Error(
+      'AI sohbet ayarları buluta yazılamadı: Supabase SQL Editor’de supabase/migrations/20261217_add_chat_and_ai_triage.sql dosyasını bir kez çalıştırın (yerel kopya tarayıcıda korundu).',
+    );
+  }
   if (error) throw error;
 }
 
@@ -2273,3 +2296,460 @@ export function subscribeLiveWorkspace(
     void database.removeChannel(channel);
   };
 }
+
+// =====================================================================
+// v1.5.0 · Live Chat & AI Triage Supabase Operations
+// =====================================================================
+
+export type LiveChatStatePayload = {
+  chatTableReady: boolean;
+  channels: ChatChannel[];
+  messages: ChatMessage[];
+  cursors: ChatReadCursorMap;
+  runs: AiTriageRunRecord[];
+};
+
+function parseStringArray(value: unknown, fallback: string[] = []): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  return value
+    .map((v) => String(v ?? '').trim())
+    .filter(Boolean);
+}
+
+function mapChatChannelRow(row: Record<string, unknown>): ChatChannel {
+  const kindRaw = text(row.kind);
+  const kind: ChatChannelKind =
+    kindRaw === 'broadcast' || kindRaw === 'manpower' ? kindRaw : 'standard';
+  const iconRaw = text(row.icon);
+  const validIcons: ChatChannelIcon[] = [
+    'hard-hat',
+    'compass',
+    'shield',
+    'truck',
+    'megaphone',
+    'users',
+    'message-square',
+  ];
+  const icon: ChatChannelIcon = validIcons.includes(iconRaw as ChatChannelIcon)
+    ? (iconRaw as ChatChannelIcon)
+    : 'message-square';
+
+  return {
+    id: text(row.id),
+    slug: text(row.slug),
+    name: text(row.name),
+    description: text(row.description),
+    icon,
+    kind,
+    sortOrder: typeof row.sort_order === 'number' ? row.sort_order : 100,
+    readProfileIds: parseStringArray(row.read_profile_ids, [
+      'admin',
+      'editor',
+      'subcontractor',
+      'viewer',
+    ]),
+    writeProfileIds: parseStringArray(row.write_profile_ids, [
+      'admin',
+      'editor',
+      'subcontractor',
+    ]),
+    extraMemberEmails: parseStringArray(row.extra_member_emails, []),
+    aiTriageEnabled:
+      typeof row.ai_triage_enabled === 'boolean' ? row.ai_triage_enabled : true,
+    isSensitiveInternal: Boolean(row.is_sensitive_internal),
+    isArchived: Boolean(row.is_archived),
+    createdAt: text(row.created_at) || undefined,
+  };
+}
+
+function mapChatMessageRow(row: Record<string, unknown>): ChatMessage {
+  const typeRaw = text(row.message_type);
+  const messageType: ChatMessageType =
+    typeRaw === 'broadcast' ||
+    typeRaw === 'ai_answer' ||
+    typeRaw === 'system_ai_receipt'
+      ? typeRaw
+      : 'text';
+  const statusRaw = text(row.ai_status);
+  const aiStatus: ChatMessageAiStatus =
+    statusRaw === 'queued' ||
+    statusRaw === 'processed' ||
+    statusRaw === 'ignored'
+      ? statusRaw
+      : 'unprocessed';
+
+  return {
+    id: text(row.id),
+    channelId: text(row.channel_id),
+    parentMessageId: text(row.parent_message_id) || null,
+    broadcastFromMessageId: text(row.broadcast_from_message_id) || null,
+    authorEmail: text(row.author_email),
+    authorName: text(row.author_name) || 'Ekip Üyesi',
+    authorRole: text(row.author_role),
+    authorCompany: text(row.author_company),
+    body: text(row.body),
+    messageType,
+    attachments: Array.isArray(row.attachments)
+      ? (row.attachments as FieldPhotoAttachment[])
+      : [],
+    entityRefs: Array.isArray(row.entity_refs)
+      ? (row.entity_refs as ChatEntityRef[])
+      : [],
+    parsedManpower:
+      row.parsed_manpower &&
+      typeof row.parsed_manpower === 'object' &&
+      !Array.isArray(row.parsed_manpower)
+        ? (row.parsed_manpower as DailyManpowerEntry)
+        : null,
+    aiStatus,
+    aiRunId: text(row.ai_run_id) || null,
+    aiAppliedRefs: Array.isArray(row.ai_applied_refs)
+      ? (row.ai_applied_refs as ChatEntityRef[])
+      : [],
+    createdAt: text(row.created_at) || new Date().toISOString(),
+    editedAt: text(row.edited_at) || null,
+    deletedAt: text(row.deleted_at) || null,
+  };
+}
+
+function mapAiTriageRunRow(row: Record<string, unknown>): AiTriageRunRecord {
+  const modeRaw = text(row.trigger_mode);
+  const triggerMode =
+    modeRaw === 'on_demand_ai' || modeRaw === 'scheduled_evening'
+      ? modeRaw
+      : 'manual_export';
+  const statusRaw = text(row.status);
+  const status =
+    statusRaw === 'draft' ||
+    statusRaw === 'approved' ||
+    statusRaw === 'partially_applied' ||
+    statusRaw === 'rejected'
+      ? statusRaw
+      : 'applied';
+
+  return {
+    id: text(row.id),
+    triggeredByEmail: text(row.triggered_by_email),
+    triggeredByName: text(row.triggered_by_name),
+    triggerMode,
+    channelIds: parseStringArray(row.channel_ids),
+    channelNames: parseStringArray(row.channel_names),
+    windowStart: text(row.window_start) || null,
+    windowEnd: text(row.window_end) || null,
+    messageCount: typeof row.message_count === 'number' ? row.message_count : 0,
+    sourceMessageIds: parseStringArray(row.source_message_ids),
+    provider: text(row.provider) || 'manual',
+    modelName: text(row.model_name),
+    status,
+    appliedSummary: text(row.applied_summary),
+    appliedRefs: Array.isArray(row.applied_refs)
+      ? (row.applied_refs as ChatEntityRef[])
+      : [],
+    createdAt: text(row.created_at) || new Date().toISOString(),
+    appliedAt: text(row.applied_at) || null,
+  };
+}
+
+export async function fetchLiveChatState(
+  projectId: string,
+  userEmail?: string | null,
+): Promise<LiveChatStatePayload> {
+  if (!supabaseConfigured || !(await hasLiveMemberAccess())) {
+    return {
+      chatTableReady: false,
+      channels: [],
+      messages: [],
+      cursors: {},
+      runs: [],
+    };
+  }
+  const db = client();
+  const [channelsRes, messagesRes, runsRes] = await Promise.all([
+    db
+      .from('chat_channels')
+      .select('*')
+      .eq('project_id', projectId)
+      .order('sort_order', { ascending: true })
+      .order('created_at', { ascending: true }),
+    db
+      .from('chat_messages')
+      .select('*')
+      .eq('project_id', projectId)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: false })
+      .limit(350),
+    db
+      .from('ai_triage_runs')
+      .select('*')
+      .eq('project_id', projectId)
+      .order('created_at', { ascending: false })
+      .limit(40),
+  ]);
+
+  if (
+    isMissingTableError(channelsRes.error) ||
+    isMissingTableError(messagesRes.error)
+  ) {
+    return {
+      chatTableReady: false,
+      channels: [],
+      messages: [],
+      cursors: {},
+      runs: [],
+    };
+  }
+
+  if (channelsRes.error && channelsRes.error.code !== '42501') {
+    throw channelsRes.error;
+  }
+  if (messagesRes.error && messagesRes.error.code !== '42501') {
+    throw messagesRes.error;
+  }
+
+  const cursors: ChatReadCursorMap = {};
+  const cleanEmail = (userEmail ?? '').trim().toLowerCase();
+  if (cleanEmail) {
+    const cursorsRes = await db
+      .from('chat_read_cursors')
+      .select('channel_id,last_read_at')
+      .eq('project_id', projectId)
+      .eq('user_email', cleanEmail);
+    if (!cursorsRes.error && Array.isArray(cursorsRes.data)) {
+      for (const row of cursorsRes.data as Array<Record<string, unknown>>) {
+        const chId = text(row.channel_id);
+        const ts = text(row.last_read_at);
+        if (chId && ts) cursors[chId] = ts;
+      }
+    }
+  }
+
+  const channels = ((channelsRes.data ?? []) as Array<Record<string, unknown>>).map(
+    mapChatChannelRow,
+  );
+  const messages = ((messagesRes.data ?? []) as Array<Record<string, unknown>>)
+    .map(mapChatMessageRow)
+    .reverse();
+  const runs =
+    !runsRes.error && Array.isArray(runsRes.data)
+      ? (runsRes.data as Array<Record<string, unknown>>).map(mapAiTriageRunRow)
+      : [];
+
+  return {
+    chatTableReady: true,
+    channels,
+    messages,
+    cursors,
+    runs,
+  };
+}
+
+export async function upsertLiveChatChannel(
+  projectId: string,
+  channel: Omit<ChatChannel, 'id'> & { id?: string },
+): Promise<ChatChannel> {
+  const db = client();
+  const payload = {
+    project_id: projectId,
+    slug: channel.slug,
+    name: channel.name,
+    description: channel.description,
+    icon: channel.icon,
+    kind: channel.kind,
+    sort_order: channel.sortOrder,
+    read_profile_ids: channel.readProfileIds,
+    write_profile_ids: channel.writeProfileIds,
+    extra_member_emails: channel.extraMemberEmails,
+    ai_triage_enabled: channel.aiTriageEnabled,
+    is_sensitive_internal: channel.isSensitiveInternal,
+    is_archived: channel.isArchived,
+    updated_at: new Date().toISOString(),
+  };
+
+  const query =
+    channel.id && !channel.id.startsWith('local-channel-')
+      ? db
+          .from('chat_channels')
+          .update(payload)
+          .eq('id', channel.id)
+          .eq('project_id', projectId)
+          .select('*')
+          .single()
+      : db
+          .from('chat_channels')
+          .upsert(payload, { onConflict: 'project_id,slug' })
+          .select('*')
+          .single();
+
+  const { data, error } = await query;
+  if (error) throw error;
+  return mapChatChannelRow(data as Record<string, unknown>);
+}
+
+export async function sendLiveChatMessage(
+  projectId: string,
+  input: {
+    channelId: string;
+    parentMessageId?: string | null;
+    authorEmail: string;
+    authorName: string;
+    authorRole: string;
+    authorCompany: string;
+    body: string;
+    messageType?: ChatMessageType;
+    attachments?: FieldPhotoAttachment[];
+    entityRefs?: ChatEntityRef[];
+    parsedManpower?: DailyManpowerEntry | null;
+    aiStatus?: ChatMessageAiStatus;
+    aiRunId?: string | null;
+    aiAppliedRefs?: ChatEntityRef[];
+  },
+): Promise<ChatMessage> {
+  const db = client();
+  const { data, error } = await db
+    .from('chat_messages')
+    .insert({
+      project_id: projectId,
+      channel_id: input.channelId,
+      parent_message_id: input.parentMessageId ?? null,
+      author_email: input.authorEmail.trim().toLowerCase(),
+      author_name: input.authorName.trim() || 'Ekip Üyesi',
+      author_role: input.authorRole.trim(),
+      author_company: input.authorCompany.trim(),
+      body: input.body,
+      message_type: input.messageType ?? 'text',
+      attachments: input.attachments ?? [],
+      entity_refs: input.entityRefs ?? [],
+      parsed_manpower: input.parsedManpower ?? null,
+      ai_status: input.aiStatus ?? 'unprocessed',
+      ai_run_id: input.aiRunId ?? null,
+      ai_applied_refs: input.aiAppliedRefs ?? [],
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return mapChatMessageRow(data as Record<string, unknown>);
+}
+
+export async function markLiveChatMessagesProcessed(
+  projectId: string,
+  messageIds: string[],
+  aiRunId: string | null,
+  appliedRefs: ChatEntityRef[],
+): Promise<void> {
+  if (messageIds.length === 0) return;
+  const db = client();
+  const { error } = await db
+    .from('chat_messages')
+    .update({
+      ai_status: 'processed',
+      ai_run_id: aiRunId,
+      ai_applied_refs: appliedRefs,
+    })
+    .eq('project_id', projectId)
+    .in('id', messageIds);
+  if (error && !isMissingTableError(error)) {
+    throw error;
+  }
+}
+
+export async function upsertLiveChatReadCursor(
+  projectId: string,
+  channelId: string,
+  userEmail: string,
+  lastReadAt: string,
+): Promise<void> {
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail || !supabaseConfigured) return;
+  const db = client();
+  await db.from('chat_read_cursors').upsert(
+    {
+      project_id: projectId,
+      channel_id: channelId,
+      user_email: cleanEmail,
+      last_read_at: lastReadAt,
+    },
+    { onConflict: 'project_id,channel_id,user_email' },
+  );
+}
+
+export async function insertLiveAiTriageRun(
+  projectId: string,
+  run: Omit<AiTriageRunRecord, 'id' | 'createdAt'>,
+): Promise<AiTriageRunRecord> {
+  const db = client();
+  const { data, error } = await db
+    .from('ai_triage_runs')
+    .insert({
+      project_id: projectId,
+      triggered_by_email: run.triggeredByEmail.trim().toLowerCase(),
+      triggered_by_name: run.triggeredByName.trim(),
+      trigger_mode: run.triggerMode,
+      channel_ids: run.channelIds,
+      channel_names: run.channelNames,
+      window_start: run.windowStart,
+      window_end: run.windowEnd,
+      message_count: run.messageCount,
+      source_message_ids: run.sourceMessageIds,
+      provider: run.provider,
+      model_name: run.modelName,
+      status: run.status,
+      applied_summary: run.appliedSummary,
+      applied_refs: run.appliedRefs,
+      applied_at: run.appliedAt,
+    })
+    .select('*')
+    .single();
+  if (error) throw error;
+  return mapAiTriageRunRow(data as Record<string, unknown>);
+}
+
+export function subscribeLiveChat(
+  projectId: string,
+  onChange: () => void,
+): () => void {
+  if (!supabaseConfigured) return () => undefined;
+  const database = client();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleRefresh = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(onChange, 180);
+  };
+  const channel: RealtimeChannel = database
+    .channel(`project-chat:${projectId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'chat_channels',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'chat_messages',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .on(
+      'postgres_changes',
+      {
+        event: '*',
+        schema: 'public',
+        table: 'ai_triage_runs',
+        filter: `project_id=eq.${projectId}`,
+      },
+      scheduleRefresh,
+    )
+    .subscribe();
+  return () => {
+    if (timer) clearTimeout(timer);
+    void database.removeChannel(channel);
+  };
+}
+

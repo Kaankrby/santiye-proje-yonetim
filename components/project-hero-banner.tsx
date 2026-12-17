@@ -588,7 +588,7 @@ export function ProjectHeroBanner({
                   <span>Görsel Alt Yazısı (Plaket)</span>
                   <input
                     type="text"
-                    placeholder="Örn. Dış Cephe Render · Ümraniye Yerleşkesi"
+                    placeholder="Örn. Dış Cephe Render · Merkez Yerleşkesi"
                     value={draft.coverCaption}
                     onChange={(e) =>
                       setDraft((cur) => ({

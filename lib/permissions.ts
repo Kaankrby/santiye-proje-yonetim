@@ -26,6 +26,7 @@ export const PERMISSION_MODULE_IDS = [
   'reports',
   'documents',
   'coordination',
+  'chat',
   'admin',
 ] as const satisfies readonly View[];
 
@@ -99,6 +100,13 @@ export const PERMISSION_MODULES: readonly PermissionModuleMeta[] = [
     allowEdit: true,
   },
   {
+    id: 'chat',
+    label: 'Sohbet & Kanallar',
+    shortLabel: 'Sohbet',
+    description: 'Koordinasyon, yönetim, duyuru, puantaj kanalları, @ai soru-cevap ve AI işleme',
+    allowEdit: true,
+  },
+  {
     id: 'admin',
     label: 'Künye & Yönetim',
     shortLabel: 'Künye',
@@ -134,7 +142,7 @@ export const ACCESS_LEVEL_META: Record<
     label: 'Alt Yüklenici',
     shortLabel: 'Alt Yüklenici',
     description:
-      'Taşeron firmalar için kapsamlı profil: pafta/plan izleme, mahal & Kanban saha girişi; ihale/yönetim gizli.',
+      'Taşeron firmalar için kapsamlı profil: pafta/plan izleme, mahal, Kanban ve sohbet girişi; ihale/yönetim gizli.',
     badgeClass: 'border-[#edd29f] bg-[#fff7e4] text-[#8d5c16]',
   },
   viewer: {
@@ -165,6 +173,7 @@ export const ADMIN_MODULE_PERMISSIONS: ModulePermissions = {
   reports: 'edit',
   documents: 'edit',
   coordination: 'edit',
+  chat: 'edit',
   admin: 'edit',
 };
 
@@ -177,6 +186,7 @@ export const EDITOR_MODULE_PERMISSIONS: ModulePermissions = {
   reports: 'edit',
   documents: 'edit',
   coordination: 'edit',
+  chat: 'edit',
   admin: 'edit',
 };
 
@@ -189,6 +199,7 @@ export const SUBCONTRACTOR_MODULE_PERMISSIONS: ModulePermissions = {
   reports: 'none',
   documents: 'view',
   coordination: 'edit',
+  chat: 'edit',
   admin: 'none',
 };
 
@@ -201,6 +212,7 @@ export const VIEWER_MODULE_PERMISSIONS: ModulePermissions = {
   reports: 'view',
   documents: 'view',
   coordination: 'view',
+  chat: 'view',
   admin: 'view',
 };
 

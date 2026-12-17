@@ -27,6 +27,7 @@ import {
   LogIn,
   LogOut,
   Menu,
+  MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -55,6 +56,7 @@ import { ProjectDrawingsView } from '@/components/project-drawings-view';
 import { ProjectHeroBanner } from '@/components/project-hero-banner';
 import { ReportImportWizard } from '@/components/report-import-wizard';
 import { RoomHandoverView } from '@/components/room-handover-view';
+import { SiteChatView } from '@/components/site-chat-view';
 import {
   WeeklyReportAiPanel,
   type AiMasterSelection,
@@ -105,6 +107,7 @@ import {
 } from '@/lib/editor-access';
 import {
   ACCESS_LEVEL_META,
+  ADMIN_MODULE_PERMISSIONS,
   canReadModule,
   canWriteModule,
   firstReadableView,
@@ -219,6 +222,32 @@ import {
   type DocumentPatch,
 } from '@/lib/documents-ops';
 import {
+  loadLocalAiChatConfig,
+  normalizeAiChatConfig,
+  saveLocalAiChatConfig,
+  type AiChatSharedConfig,
+} from '@/lib/ai-chat-engine';
+import {
+  buildBroadcastMirrorMessage,
+  canActorReadChatChannel,
+  createDemoChatState,
+  createLocalChatId,
+  loadLocalAiTriageRuns,
+  loadLocalChatChannels,
+  loadLocalChatCursors,
+  loadLocalChatMessages,
+  saveLocalAiTriageRuns,
+  saveLocalChatChannels,
+  saveLocalChatCursors,
+  saveLocalChatMessages,
+  type AiTriageRunRecord,
+  type ChatActorAccess,
+  type ChatChannel,
+  type ChatEntityRef,
+  type ChatMessage,
+  type ChatReadCursorMap,
+} from '@/lib/site-chat';
+import {
   applyLiveAiTaskUpdates,
   bulkSeedLiveConfirmations,
   bulkSeedLiveRoomHandovers,
@@ -230,21 +259,26 @@ import {
   deleteLiveAllowedEditor,
   fetchLiveAllowedEditors,
   fetchLiveAudits,
+  fetchLiveChatState,
   fetchLiveRoomHandoverByCode,
   fetchLiveTeamEditors,
   fetchLiveWorkspace,
   fetchMyLiveEditorProfile,
   getLiveSession,
   importLivePlanPackage,
+  insertLiveAiTriageRun,
   insertLiveConfirmation,
   insertLiveReports,
   liveProjectCode,
+  markLiveChatMessagesProcessed,
   observeLiveSession,
   restoreLiveAudit,
   saveLiveRoomHandover,
   saveLiveTask,
+  sendLiveChatMessage,
   signInWithGoogle,
   signOutLive,
+  subscribeLiveChat,
   subscribeLiveWorkspace,
   supabaseConfigured,
   updateLiveAllowedEditor,
@@ -253,6 +287,8 @@ import {
   updateLiveDocumentMeta,
   uploadLiveDrawingAsset,
   upsertLiveAllowedEditor,
+  upsertLiveChatChannel,
+  upsertLiveChatReadCursor,
   upsertLiveDocument,
   upsertLiveProjectAppState,
   type LiveAllowedEditor,
@@ -262,6 +298,7 @@ import {
 } from '@/lib/supabase-live';
 import {
   SAMPLE_FIELD_ISSUES_CATALOG,
+  appendIssueNote,
   nextIssueCode,
   serializeIssueSource,
   type IssueDiscipline,
@@ -288,6 +325,7 @@ const VALID_VIEWS = new Set<View>([
   'reports',
   'documents',
   'coordination',
+  'chat',
   'admin',
 ]);
 
@@ -304,6 +342,7 @@ const navItems: Array<{
   { id: 'reports', label: 'Saha Raporları', icon: FileText },
   { id: 'documents', label: 'Belgeler & Revizyonlar', icon: FileStack },
   { id: 'coordination', label: 'Teyit & Koordinasyon', icon: ClipboardCheck },
+  { id: 'chat', label: 'Sohbet & Kanallar', icon: MessageSquare },
   { id: 'admin', label: 'Künye & Yönetim', icon: Settings2 },
 ];
 
@@ -534,6 +573,22 @@ export default function Home() {
   const [permissionProfiles, setPermissionProfiles] = useState<
     PermissionProfile[]
   >(() => loadLocalPermissionProfiles());
+  const [aiChatConfig, setAiChatConfig] = useState<AiChatSharedConfig>(() =>
+    loadLocalAiChatConfig(),
+  );
+  const [chatTableReady, setChatTableReady] = useState(false);
+  const [chatChannels, setChatChannels] = useState<ChatChannel[]>(() =>
+    loadLocalChatChannels(),
+  );
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(() =>
+    loadLocalChatMessages(liveProjectCode),
+  );
+  const [chatCursors, setChatCursors] = useState<ChatReadCursorMap>(() =>
+    loadLocalChatCursors(),
+  );
+  const [aiTriageRuns, setAiTriageRuns] = useState<AiTriageRunRecord[]>(() =>
+    loadLocalAiTriageRuns(),
+  );
   const [webhookConfig, setWebhookConfig] = useState<DailyWebhookConfig>(() =>
     loadLocalWebhookConfig(),
   );
@@ -920,6 +975,14 @@ export default function Home() {
       setPermissionProfiles(mergedPermProfiles);
       saveLocalPermissionProfiles(mergedPermProfiles);
 
+      if (workspace.appState.ai_chat_config !== undefined) {
+        const mergedAiConfig = normalizeAiChatConfig(
+          workspace.appState.ai_chat_config,
+        );
+        setAiChatConfig(mergedAiConfig);
+        saveLocalAiChatConfig(mergedAiConfig);
+      }
+
       if (workspace.appState.webhook_config !== undefined || isAdminActor) {
         const mergedWebhook = normalizeWebhookConfig(
           workspace.appState.webhook_config ?? loadLocalWebhookConfig(),
@@ -1219,6 +1282,50 @@ export default function Home() {
     liveWorkspace?.package.project.code,
     refreshLiveWorkspace,
   ]);
+
+  const refreshLiveChat = useCallback(
+    async (projectId: string, userEmail?: string | null) => {
+      try {
+        const res = await fetchLiveChatState(projectId, userEmail);
+        setChatTableReady(res.chatTableReady);
+        if (res.chatTableReady) {
+          setChatChannels(res.channels);
+          setChatMessages(res.messages);
+          setChatCursors((prev) => ({ ...prev, ...res.cursors }));
+          setAiTriageRuns(res.runs);
+        }
+      } catch {
+        // Keep current chat state on transient network hiccups
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!liveWorkspace?.projectId) return;
+    let active = true;
+    const pid = liveWorkspace.projectId;
+    const email = liveSession?.user.email ?? null;
+    void fetchLiveChatState(pid, email)
+      .then((res) => {
+        if (!active) return;
+        setChatTableReady(res.chatTableReady);
+        if (res.chatTableReady) {
+          setChatChannels(res.channels);
+          setChatMessages(res.messages);
+          setChatCursors((prev) => ({ ...prev, ...res.cursors }));
+          setAiTriageRuns(res.runs);
+        }
+      })
+      .catch(() => undefined);
+    const stopChatSub = subscribeLiveChat(pid, () => {
+      void refreshLiveChat(pid, email);
+    });
+    return () => {
+      active = false;
+      stopChatSub();
+    };
+  }, [liveWorkspace?.projectId, liveSession?.user.email, refreshLiveChat]);
 
   useEffect(
     () => () => {
@@ -3387,6 +3494,551 @@ export default function Home() {
     return msg;
   }
 
+  const chatActorModules: ModulePermissions = useMemo(
+    () =>
+      isCurrentProjectLive && myEditorProfile?.modulePermissions
+        ? myEditorProfile.modulePermissions
+        : ADMIN_MODULE_PERMISSIONS,
+    [isCurrentProjectLive, myEditorProfile?.modulePermissions],
+  );
+
+  const chatActorAccess: ChatActorAccess = useMemo(
+    () => ({
+      email: (liveSession?.user.email ?? 'yonetici@ornekproje.local').toLowerCase(),
+      isAdmin: !isCurrentProjectLive || liveIsAdmin,
+      accessLevel: isCurrentProjectLive ? myAccessLevel : 'admin',
+      permissionProfileId: isCurrentProjectLive
+        ? myEditorProfile?.permissionProfileId ?? myAccessLevel
+        : 'admin',
+      chatModuleLevel: !isCurrentProjectLive
+        ? 'edit'
+        : chatActorModules.chat ?? (myAccessLevel === 'viewer' ? 'view' : 'edit'),
+    }),
+    [
+      liveSession?.user.email,
+      isCurrentProjectLive,
+      liveIsAdmin,
+      myAccessLevel,
+      myEditorProfile?.permissionProfileId,
+      chatActorModules.chat,
+    ],
+  );
+
+  const totalUnreadChatCount = useMemo(() => {
+    const readableIds = new Set(
+      chatChannels
+        .filter((ch) => canActorReadChatChannel(ch, chatActorAccess))
+        .map((ch) => ch.id),
+    );
+    let count = 0;
+    for (const msg of chatMessages) {
+      if (msg.deletedAt || !readableIds.has(msg.channelId)) continue;
+      if (msg.authorEmail.toLowerCase() === chatActorAccess.email) continue;
+      const cursor = chatCursors[msg.channelId] ?? '';
+      if (!cursor || msg.createdAt > cursor) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [chatChannels, chatMessages, chatCursors, chatActorAccess]);
+
+  const chatProjectContext = useMemo(
+    () => ({
+      project: {
+        code: activeProject.code,
+        name: activeProject.name,
+        location: activeProject.location,
+        targetDate: activeProject.targetDate ?? null,
+      },
+      tasks: activeTasks,
+      rooms: activeRooms,
+      confirmations: activeConfirmations,
+      procurement: procurementPackages,
+      manpower: manpowerEntries,
+      documents: rawDocuments,
+      docDriveLinks,
+      reports: activeReports,
+      teamNames: assigneeOptions.map((a) => a.label),
+    }),
+    [
+      activeProject.code,
+      activeProject.name,
+      activeProject.location,
+      activeProject.targetDate,
+      activeTasks,
+      activeRooms,
+      activeConfirmations,
+      procurementPackages,
+      manpowerEntries,
+      rawDocuments,
+      docDriveLinks,
+      activeReports,
+      assigneeOptions,
+    ],
+  );
+
+  async function handleSaveAiChatConfig(next: AiChatSharedConfig) {
+    const normalized = normalizeAiChatConfig(next);
+    setAiChatConfig(normalized);
+    saveLocalAiChatConfig(normalized);
+    if (isCurrentProjectLive && liveWorkspace && liveIsAdmin && isOnline) {
+      await upsertLiveProjectAppState(
+        liveWorkspace.projectId,
+        'ai_chat_config',
+        normalized,
+        liveSession?.user.email,
+      );
+      setLiveWorkspace((current) =>
+        current
+          ? {
+              ...current,
+              appState: { ...current.appState, ai_chat_config: normalized },
+            }
+          : current,
+      );
+      setNotice('AI ve sohbet ayarları Supabase bulutuna kaydedildi.');
+      return;
+    }
+    setNotice('AI ve sohbet ayarları yerel olarak kaydedildi.');
+  }
+
+  async function handleSaveChatChannel(
+    channel: Omit<ChatChannel, 'id'> & { id?: string },
+  ) {
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      const saved = await upsertLiveChatChannel(liveWorkspace.projectId, channel);
+      setChatChannels((prev) => {
+        const exists = prev.some((c) => c.id === saved.id || c.slug === saved.slug);
+        return exists
+          ? prev.map((c) =>
+              c.id === saved.id || c.slug === saved.slug ? saved : c,
+            )
+          : [...prev, saved];
+      });
+      setNotice(`"#${saved.slug}" kanalı Supabase bulutuna kaydedildi.`);
+      return;
+    }
+    const localId = channel.id || createLocalChatId(`local-channel-${channel.slug}`);
+    const nextChannel: ChatChannel = { ...channel, id: localId };
+    setChatChannels((prev) => {
+      const exists = prev.some(
+        (c) => c.id === nextChannel.id || c.slug === nextChannel.slug,
+      );
+      const updated = exists
+        ? prev.map((c) =>
+            c.id === nextChannel.id || c.slug === nextChannel.slug
+              ? nextChannel
+              : c,
+          )
+        : [...prev, nextChannel];
+      saveLocalChatChannels(updated);
+      return updated;
+    });
+    setNotice(`"#${nextChannel.slug}" kanalı kaydedildi.`);
+  }
+
+  const handleMarkChatChannelRead = useCallback(
+    (channelId: string) => {
+      const nowIso = new Date().toISOString();
+      setChatCursors((prev) => {
+        const next = { ...prev, [channelId]: nowIso };
+        saveLocalChatCursors(next);
+        return next;
+      });
+      const userEmail = liveSession?.user.email;
+      if (
+        isCurrentProjectLive &&
+        liveWorkspace &&
+        chatTableReady &&
+        userEmail &&
+        isOnline
+      ) {
+        void upsertLiveChatReadCursor(
+          liveWorkspace.projectId,
+          channelId,
+          userEmail,
+          nowIso,
+        ).catch(() => undefined);
+      }
+    },
+    [isCurrentProjectLive, liveWorkspace, chatTableReady, liveSession, isOnline],
+  );
+
+  async function handleSendChatMessage(input: {
+    channelId: string;
+    parentMessageId?: string | null;
+    body: string;
+    messageType?: ChatMessage['messageType'];
+    attachments?: FieldPhotoAttachment[];
+    entityRefs?: ChatEntityRef[];
+    parsedManpower?: DailyManpowerEntry | null;
+    aiStatus?: ChatMessage['aiStatus'];
+    overrideAuthorName?: string;
+    overrideAuthorRole?: string;
+  }): Promise<ChatMessage | null> {
+    const authorEmail = chatActorAccess.email;
+    const authorName = input.overrideAuthorName || currentActorName;
+    const authorRole =
+      input.overrideAuthorRole || myEditorProfile?.roleTitle || 'Proje Ekibi';
+    const authorCompany = myEditorProfile?.companyName || '';
+
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      const created = await sendLiveChatMessage(liveWorkspace.projectId, {
+        channelId: input.channelId,
+        parentMessageId: input.parentMessageId ?? null,
+        authorEmail,
+        authorName,
+        authorRole,
+        authorCompany,
+        body: input.body,
+        messageType: input.messageType ?? 'text',
+        attachments: input.attachments ?? [],
+        entityRefs: input.entityRefs ?? [],
+        parsedManpower: input.parsedManpower ?? null,
+        aiStatus: input.aiStatus ?? 'unprocessed',
+      });
+      await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+      return created;
+    }
+
+    const nowIso = new Date().toISOString();
+    const localMsg: ChatMessage = {
+      id: createLocalChatId('local-msg'),
+      channelId: input.channelId,
+      parentMessageId: input.parentMessageId ?? null,
+      broadcastFromMessageId: null,
+      authorEmail,
+      authorName,
+      authorRole,
+      authorCompany,
+      body: input.body,
+      messageType: input.messageType ?? 'text',
+      attachments: input.attachments ?? [],
+      entityRefs: input.entityRefs ?? [],
+      parsedManpower: input.parsedManpower ?? null,
+      aiStatus: input.aiStatus ?? 'unprocessed',
+      aiRunId: null,
+      aiAppliedRefs: [],
+      createdAt: nowIso,
+    };
+
+    const sourceChannel = chatChannels.find((c) => c.id === input.channelId);
+    const fanoutMessages: ChatMessage[] =
+      sourceChannel?.kind === 'broadcast' && localMsg.messageType === 'text'
+        ? chatChannels
+            .filter((ch) => ch.id !== sourceChannel.id && !ch.isArchived)
+            .map((ch) => buildBroadcastMirrorMessage(localMsg, ch.id))
+        : [];
+
+    setChatMessages((prev) => {
+      const next = [...prev, localMsg, ...fanoutMessages];
+      saveLocalChatMessages(next);
+      return next;
+    });
+    return localMsg;
+  }
+
+  async function handleImportManpowerFromChat(
+    entry: DailyManpowerEntry,
+    sourceMessageId?: string,
+  ) {
+    const merged = mergeManpowerLogs([entry], manpowerEntriesRef.current);
+    await handleSaveManpowerEntry(entry, merged);
+    if (sourceMessageId) {
+      const ref: ChatEntityRef = { type: 'manpower', code: entry.date };
+      if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+        await markLiveChatMessagesProcessed(
+          liveWorkspace.projectId,
+          [sourceMessageId],
+          null,
+          [ref],
+        );
+        await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+      } else {
+        setChatMessages((prev) => {
+          const next = prev.map((m) =>
+            m.id === sourceMessageId
+              ? {
+                  ...m,
+                  aiStatus: 'processed' as const,
+                  aiAppliedRefs: [...m.aiAppliedRefs, ref],
+                }
+              : m,
+          );
+          saveLocalChatMessages(next);
+          return next;
+        });
+      }
+    }
+  }
+
+  async function handleQuickCreateKanbanFromChat(input: {
+    subject: string;
+    note: string;
+    attachments: FieldPhotoAttachment[];
+    sourceMessageId: string;
+    channelName: string;
+  }): Promise<string | null> {
+    const code = nextIssueCode(activeConfirmations, 'SH');
+    const drivePhotoLinks = input.attachments
+      .map((a) => a.driveUrl)
+      .filter(Boolean)
+      .join(' · ');
+    const confirmation: ConfirmationImport = {
+      code,
+      subject: input.subject || 'Sohbetten saha konusu',
+      discipline: 'Genel Koordinasyon',
+      source: serializeIssueSource({
+        stage: 'todo',
+        priority: 'Normal',
+        floor: 'Dış Cephe / Genel',
+        origin: `Sohbet: ${input.channelName}`,
+      }),
+      owner: currentActorName,
+      dueDate: null,
+      status: 'Açık',
+      decision: appendIssueNote(
+        '',
+        drivePhotoLinks ? `${input.note}\nFotoğraf: ${drivePhotoLinks}` : input.note,
+        currentActorName,
+      ),
+      closingDocument: drivePhotoLinks,
+    };
+    await handleAddConfirmation(confirmation);
+    const ref: ChatEntityRef = { type: 'kanban', code };
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      await markLiveChatMessagesProcessed(
+        liveWorkspace.projectId,
+        [input.sourceMessageId],
+        null,
+        [ref],
+      );
+      await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+    } else {
+      setChatMessages((prev) => {
+        const next = prev.map((m) =>
+          m.id === input.sourceMessageId
+            ? {
+                ...m,
+                aiStatus: 'processed' as const,
+                aiAppliedRefs: [...m.aiAppliedRefs, ref],
+              }
+            : m,
+        );
+        saveLocalChatMessages(next);
+        return next;
+      });
+    }
+    return code;
+  }
+
+  async function handleQuickAddRoomPunchFromChat(input: {
+    roomCode: string;
+    description: string;
+    attachments: FieldPhotoAttachment[];
+    sourceMessageId: string;
+  }) {
+    const targetRoom = activeRooms.find(
+      (r) => r.code.trim().toUpperCase() === input.roomCode.trim().toUpperCase(),
+    );
+    if (!targetRoom) {
+      throw new Error(`Mahal bulunamadı: ${input.roomCode}`);
+    }
+    const newPunch: PunchItem = {
+      id: createLocalChatId('punch-chat'),
+      phase: 2,
+      description: input.description,
+      owner: currentActorName,
+      dueDate: null,
+      status: 'Açık',
+      closingNote: '',
+      createdAt: new Date().toISOString(),
+      photos: input.attachments.length > 0 ? input.attachments : undefined,
+    };
+    handleUpdateRoom({
+      ...targetRoom,
+      punchList: [...targetRoom.punchList, newPunch],
+      updatedAt: new Date().toISOString(),
+    });
+    const ref: ChatEntityRef = { type: 'room', code: targetRoom.code };
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      await markLiveChatMessagesProcessed(
+        liveWorkspace.projectId,
+        [input.sourceMessageId],
+        null,
+        [ref],
+      );
+      await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+    } else {
+      setChatMessages((prev) => {
+        const next = prev.map((m) =>
+          m.id === input.sourceMessageId
+            ? {
+                ...m,
+                aiStatus: 'processed' as const,
+                aiAppliedRefs: [...m.aiAppliedRefs, ref],
+              }
+            : m,
+        );
+        saveLocalChatMessages(next);
+        return next;
+      });
+    }
+  }
+
+  async function handleApplyChatAiTriagePlan(input: {
+    plan: Parameters<typeof handleApplyAiMasterPlan>[0];
+    selection: AiMasterSelection;
+    sourceMessageIds: string[];
+    channelIds: string[];
+    channelNames: string[];
+    primaryChannelId: string;
+    triggerMode: AiTriageRunRecord['triggerMode'];
+    provider: string;
+    modelName: string;
+    onProgress: (msg: string) => void;
+  }): Promise<string> {
+    const summary = await handleApplyAiMasterPlan(
+      input.plan,
+      input.selection,
+      input.onProgress,
+    );
+
+    const appliedRefs: ChatEntityRef[] = [
+      ...(input.selection.newKanbanItems
+        ? input.plan.newKanbanItems.map((k) => ({
+            type: 'kanban' as const,
+            code: k.code,
+          }))
+        : []),
+      ...(input.selection.kanbanUpdates
+        ? input.plan.kanbanUpdates.map((k) => ({
+            type: 'kanban' as const,
+            code: k.code,
+          }))
+        : []),
+      ...(input.selection.rooms
+        ? input.plan.roomUpdates.map((r) => ({
+            type: 'room' as const,
+            code: r.code,
+          }))
+        : []),
+      ...(input.selection.manpower
+        ? input.plan.manpowerEntries.map((m) => ({
+            type: 'manpower' as const,
+            code: m.date,
+          }))
+        : []),
+    ];
+
+    const nowIso = new Date().toISOString();
+    let runId: string | null = null;
+
+    if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
+      const savedRun = await insertLiveAiTriageRun(liveWorkspace.projectId, {
+        triggeredByEmail: chatActorAccess.email,
+        triggeredByName: currentActorName,
+        triggerMode: input.triggerMode,
+        channelIds: input.channelIds,
+        channelNames: input.channelNames,
+        windowStart: null,
+        windowEnd: nowIso,
+        messageCount: input.sourceMessageIds.length,
+        sourceMessageIds: input.sourceMessageIds,
+        provider: input.provider,
+        modelName: input.modelName,
+        status: 'applied',
+        appliedSummary: summary,
+        appliedRefs,
+        appliedAt: nowIso,
+      });
+      runId = savedRun.id;
+      await markLiveChatMessagesProcessed(
+        liveWorkspace.projectId,
+        input.sourceMessageIds,
+        runId,
+        appliedRefs.slice(0, 8),
+      );
+      await sendLiveChatMessage(liveWorkspace.projectId, {
+        channelId: input.primaryChannelId,
+        authorEmail: chatActorAccess.email,
+        authorName: currentActorName,
+        authorRole: 'AI İşlem Özeti',
+        authorCompany: '',
+        body: `${input.sourceMessageIds.length} sohbet mesajı işlendi (${input.channelNames.join(', ')}).\n${summary}`,
+        messageType: 'system_ai_receipt',
+        aiStatus: 'ignored',
+        aiRunId: runId,
+        aiAppliedRefs: appliedRefs.slice(0, 8),
+      });
+      await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+    } else {
+      const localRun: AiTriageRunRecord = {
+        id: createLocalChatId('local-run'),
+        triggeredByEmail: chatActorAccess.email,
+        triggeredByName: currentActorName,
+        triggerMode: input.triggerMode,
+        channelIds: input.channelIds,
+        channelNames: input.channelNames,
+        windowStart: null,
+        windowEnd: nowIso,
+        messageCount: input.sourceMessageIds.length,
+        sourceMessageIds: input.sourceMessageIds,
+        provider: input.provider,
+        modelName: input.modelName,
+        status: 'applied',
+        appliedSummary: summary,
+        appliedRefs,
+        createdAt: nowIso,
+        appliedAt: nowIso,
+      };
+      setAiTriageRuns((prev) => {
+        const next = [localRun, ...prev];
+        saveLocalAiTriageRuns(next);
+        return next;
+      });
+      const idSet = new Set(input.sourceMessageIds);
+      const receiptMsg: ChatMessage = {
+        id: createLocalChatId('local-receipt'),
+        channelId: input.primaryChannelId,
+        parentMessageId: null,
+        broadcastFromMessageId: null,
+        authorEmail: chatActorAccess.email,
+        authorName: currentActorName,
+        authorRole: 'AI İşlem Özeti',
+        authorCompany: '',
+        body: `${input.sourceMessageIds.length} sohbet mesajı işlendi (${input.channelNames.join(', ')}).\n${summary}`,
+        messageType: 'system_ai_receipt',
+        attachments: [],
+        entityRefs: [],
+        parsedManpower: null,
+        aiStatus: 'ignored',
+        aiRunId: localRun.id,
+        aiAppliedRefs: appliedRefs.slice(0, 8),
+        createdAt: nowIso,
+      };
+      setChatMessages((prev) => {
+        const next = [
+          ...prev.map((m) =>
+            idSet.has(m.id)
+              ? {
+                  ...m,
+                  aiStatus: 'processed' as const,
+                  aiRunId: localRun.id,
+                  aiAppliedRefs: appliedRefs.slice(0, 6),
+                }
+              : m,
+          ),
+          receiptMsg,
+        ];
+        saveLocalChatMessages(next);
+        return next;
+      });
+    }
+
+    return summary;
+  }
+
   async function flushRoomSave(code: string) {
     roomSaveTimers.current.delete(code);
     if (inFlightRoomSaves.current.has(code)) {
@@ -3712,6 +4364,12 @@ export default function Home() {
     projectProfileRef.current = defaultProfile;
     setProjectProfile(defaultProfile);
     setRoleLockConfig(DEFAULT_ROLE_LOCK_CONFIG);
+    const demoChat = createDemoChatState(demoProject.code);
+    setChatChannels(demoChat.channels);
+    setChatMessages(demoChat.messages);
+    setChatCursors({});
+    setAiTriageRuns([]);
+    setAiChatConfig(loadLocalAiChatConfig());
     docDriveLinksRef.current = {};
     setDocDriveLinks({});
     setOfflineQueue([]);
@@ -4411,6 +5069,10 @@ export default function Home() {
               ) : id === 'rooms' ? (
                 <span className="ml-auto rounded-full bg-[#355f52] px-1.5 py-0.5 text-[9px] font-bold text-[#d7ebe2]">
                   {activeRooms.length}
+                </span>
+              ) : id === 'chat' && totalUnreadChatCount > 0 ? (
+                <span className="ml-auto rounded-full bg-[#d7a24c] px-1.5 py-0.5 text-[9px] font-bold text-[#273834]">
+                  {totalUnreadChatCount}
                 </span>
               ) : null}
             </button>
@@ -5348,6 +6010,49 @@ export default function Home() {
               }
             />
           ) : null}
+          {effectiveView === 'chat' && canRead('chat') ? (
+            <SiteChatView
+              channels={chatChannels}
+              messages={chatMessages}
+              cursors={chatCursors}
+              actor={chatActorAccess}
+              actorName={currentActorName}
+              actorModules={chatActorModules}
+              aiConfig={aiChatConfig}
+              projectContext={chatProjectContext}
+              isLive={isCurrentProjectLive}
+              chatTableReady={chatTableReady}
+              canOpenAiSettings={
+                canRead('admin') && (!isCurrentProjectLive || liveIsAdmin)
+              }
+              canApplyTriage={
+                !isCurrentProjectLive ||
+                (liveCanEdit &&
+                  (canWrite('coordination') ||
+                    canWrite('rooms') ||
+                    canWrite('reports')))
+              }
+              canCreateKanban={canWrite('coordination')}
+              canEditRooms={canWrite('rooms')}
+              canEditManpower={canWrite('reports')}
+              supabaseAccessToken={liveSession?.access_token ?? null}
+              onSendMessage={handleSendChatMessage}
+              onMarkChannelRead={handleMarkChatChannelRead}
+              onImportManpowerEntry={handleImportManpowerFromChat}
+              onQuickCreateKanban={handleQuickCreateKanbanFromChat}
+              onQuickAddRoomPunch={handleQuickAddRoomPunchFromChat}
+              onApplyAiTriagePlan={handleApplyChatAiTriagePlan}
+              onOpenRoom={handleOpenRoomFromKanban}
+              onOpenKanban={(kanbanCode) => {
+                if (kanbanCode) setDeepLinkKanbanCode(kanbanCode);
+                navigate('coordination');
+              }}
+              onOpenAiSettings={() => {
+                setAdminTab('ai-chat');
+                navigate('admin');
+              }}
+            />
+          ) : null}
           {effectiveView === 'admin' && canRead('admin') ? (
             <ProjectAdminView
               activeTab={adminTab}
@@ -5404,6 +6109,14 @@ export default function Home() {
                 void archiveDocumentsRegisterToDrive(activeDocuments)
               }
               onResetDemo={handleResetDemo}
+              aiChatConfig={aiChatConfig}
+              chatChannels={chatChannels}
+              aiTriageRuns={aiTriageRuns}
+              chatTableReady={chatTableReady}
+              supabaseAccessToken={liveSession?.access_token ?? null}
+              onSaveAiChatConfig={handleSaveAiChatConfig}
+              onSaveChatChannel={handleSaveChatChannel}
+              onOpenChat={() => navigate('chat')}
             />
           ) : null}
         </div>
@@ -5435,7 +6148,13 @@ export default function Home() {
               badge: openCoordinationCount,
               badgeClass: 'bg-[#d7a24c] text-[#273834]',
             },
-            { id: 'reports', label: 'Rapor', icon: FileText },
+            {
+              id: 'chat',
+              label: 'Sohbet',
+              icon: MessageSquare,
+              badge: totalUnreadChatCount,
+              badgeClass: 'bg-[#d7a24c] text-[#273834]',
+            },
           ] as Array<{
             id: View;
             label: string;

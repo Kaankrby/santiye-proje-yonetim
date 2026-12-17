@@ -31,6 +31,7 @@ import {
   Shield,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Upload,
   UserCheck,
@@ -41,10 +42,12 @@ import {
   X,
 } from 'lucide-react';
 
+import { AiChatSettingsPanel } from '@/components/ai-chat-settings-panel';
 import { PermissionProfilesPanel } from '@/components/permission-profiles-panel';
 import { compressProjectCoverImage } from '@/components/project-hero-banner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import type { AiChatSharedConfig } from '@/lib/ai-chat-engine';
 import {
   APP_NAME,
   DEFAULT_PROJECT_CODE,
@@ -104,6 +107,7 @@ import type {
   RoleLockConfig,
 } from '@/lib/role-access';
 import type { ApprovalRoleId } from '@/lib/room-handover';
+import type { AiTriageRunRecord, ChatChannel } from '@/lib/site-chat';
 import {
   dispatchSiteWebhookNotification,
   loadWebhookConfig,
@@ -118,6 +122,7 @@ export type AdminTab =
   | 'subcontractors'
   | 'team'
   | 'permissions'
+  | 'ai-chat'
   | 'settings';
 
 type DisciplineOptionValue = '' | ApprovalRoleId | 'admin';
@@ -279,6 +284,14 @@ export function ProjectAdminView({
   onArchiveKanbanToDrive,
   onArchiveDocumentsToDrive,
   onResetDemo,
+  aiChatConfig,
+  chatChannels,
+  aiTriageRuns,
+  chatTableReady,
+  supabaseAccessToken,
+  onSaveAiChatConfig,
+  onSaveChatChannel,
+  onOpenChat,
 }: {
   activeTab: AdminTab;
   onTabChange: (tab: AdminTab) => void;
@@ -360,6 +373,16 @@ export function ProjectAdminView({
   onArchiveKanbanToDrive?: () => void;
   onArchiveDocumentsToDrive?: () => void;
   onResetDemo?: () => void;
+  aiChatConfig: AiChatSharedConfig;
+  chatChannels: ChatChannel[];
+  aiTriageRuns: AiTriageRunRecord[];
+  chatTableReady: boolean;
+  supabaseAccessToken?: string | null;
+  onSaveAiChatConfig: (next: AiChatSharedConfig) => Promise<void>;
+  onSaveChatChannel: (
+    channel: Omit<ChatChannel, 'id'> & { id?: string },
+  ) => Promise<void>;
+  onOpenChat: () => void;
 }) {
   // Auto-load allowed editors when switching to Team or Permissions tab in live admin mode
   const editorsRequestedRef = useRef(false);
@@ -1228,6 +1251,12 @@ export function ProjectAdminView({
       label: 'İzin Profilleri',
       icon: Shield,
       badge: permissionProfiles.length,
+    },
+    {
+      id: 'ai-chat',
+      label: 'AI & Sohbet',
+      icon: Sparkles,
+      badge: chatChannels.filter((c) => !c.isArchived).length,
     },
     { id: 'settings', label: 'Portal Ayarları & Entegrasyon', icon: Settings2 },
   ];
@@ -3158,7 +3187,26 @@ export function ProjectAdminView({
       ) : null}
 
       {/* ================================================================= */}
-      {/* TAB 4: PORTAL AYARLARI, ENTEGRASYONLAR & VERİ YÖNETİMİ            */}
+      {/* TAB 5: YAPAY ZEKA & SOHBET KANALLARI YÖNETİMİ                     */}
+      {/* ================================================================= */}
+      {activeTab === 'ai-chat' ? (
+        <AiChatSettingsPanel
+          config={aiChatConfig}
+          channels={chatChannels}
+          runs={aiTriageRuns}
+          permissionProfiles={permissionProfiles}
+          canEdit={canManageTeam}
+          isLive={isLive}
+          chatTableReady={chatTableReady}
+          supabaseAccessToken={supabaseAccessToken}
+          onSaveConfig={onSaveAiChatConfig}
+          onSaveChannel={onSaveChatChannel}
+          onOpenChat={onOpenChat}
+        />
+      ) : null}
+
+      {/* ================================================================= */}
+      {/* TAB 6: PORTAL AYARLARI, ENTEGRASYONLAR & VERİ YÖNETİMİ            */}
       {/* ================================================================= */}
       {activeTab === 'settings' ? (
         <div className="space-y-5">

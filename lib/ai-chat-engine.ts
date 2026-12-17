@@ -56,6 +56,9 @@ export type AiChatSharedConfig = {
   allowInChatMentions: boolean;
   includeSensitiveChannelsByDefault: boolean;
   defaultTriageModules: AiTriageModuleFlags;
+  webPushEnabled: boolean;
+  webPushVapidPublicKey: string;
+  pushFunctionUrl: string;
   updatedAt?: string;
 };
 
@@ -120,6 +123,9 @@ export const DEFAULT_AI_CHAT_CONFIG: AiChatSharedConfig = {
     documents: true,
     weeklyReport: true,
   },
+  webPushEnabled: false,
+  webPushVapidPublicKey: '',
+  pushFunctionUrl: '',
 };
 
 const SHARED_AI_CONFIG_KEY = 'santiye_ai_chat_config_v1';
@@ -180,6 +186,15 @@ export function normalizeAiChatConfig(raw: unknown): AiChatSharedConfig {
       weeklyReport:
         typeof mods.weeklyReport === 'boolean' ? mods.weeklyReport : true,
     },
+    webPushEnabled: Boolean(obj.webPushEnabled),
+    webPushVapidPublicKey:
+      typeof obj.webPushVapidPublicKey === 'string'
+        ? obj.webPushVapidPublicKey.trim()
+        : '',
+    pushFunctionUrl:
+      typeof obj.pushFunctionUrl === 'string'
+        ? obj.pushFunctionUrl.trim()
+        : '',
     updatedAt:
       typeof obj.updatedAt === 'string' ? obj.updatedAt.trim() : undefined,
   };

@@ -5,11 +5,15 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ChangeEvent,
   type KeyboardEvent,
 } from 'react';
 import {
   AlertTriangle,
+  Bell,
+  BellOff,
+  BellRing,
   Bot,
   Camera,
   Check,
@@ -26,15 +30,19 @@ import {
   MessageSquare,
   Mic,
   MicOff,
+  RefreshCw,
   Reply,
   Search,
   Send,
   Settings2,
   Shield,
   ShieldAlert,
+  Smartphone,
   Sparkles,
   Truck,
   Users,
+  Volume2,
+  VolumeX,
   Wrench,
   X,
 } from 'lucide-react';
@@ -60,6 +68,10 @@ import {
   planAiMasterMerge,
   type AiMasterMergePlan,
 } from '@/lib/ai-master-sync';
+import {
+  isIosSafariWithoutPwa,
+  type ChatNotificationPrefs,
+} from '@/lib/chat-notifications';
 import { prepareFieldPhotoAttachment } from '@/lib/drive-upload';
 import { formatAuditDate } from '@/lib/format';
 import type { ModulePermissions } from '@/lib/permissions';
@@ -78,6 +90,7 @@ import {
   type ChatReadCursorMap,
 } from '@/lib/site-chat';
 import { totalHeadcount, type DailyManpowerEntry } from '@/lib/site-ops';
+import type { LiveChatConnectionState } from '@/lib/supabase-live';
 import { cn } from '@/lib/utils';
 
 type SpeechRecognitionAlternativeLike = { transcript: string };
@@ -149,6 +162,21 @@ function formatDayGroup(iso: string): string {
   });
 }
 
+function renderChatBodyText(text: string) {
+  const parts = text.split(/(\*\*[^*\n]+\*\*)/g);
+  if (parts.length <= 1) return text;
+  return parts.map((segment, index) => {
+    if (segment.startsWith('**') && segment.endsWith('**') && segment.length > 4) {
+      return (
+        <strong key={`${index}-${segment.slice(2, 14)}`} className="font-semibold text-[#122a23]">
+          {segment.slice(2, -2)}
+        </strong>
+      );
+    }
+    return segment;
+  });
+}
+
 function isPlanNonEmpty(plan: AiMasterMergePlan): boolean {
   return (
     plan.taskUpdates.length > 0 ||
@@ -174,6 +202,17 @@ export function SiteChatView({
   projectContext,
   isLive,
   chatTableReady,
+  connectionState,
+  initialChannelSlug,
+  onInitialChannelHandled,
+  notificationPrefs,
+  notificationPermission,
+  webPushConfigured,
+  pushBusy,
+  onToggleNotifications,
+  onToggleSound,
+  onManualSync,
+  onActiveChannelChange,
   canOpenAiSettings,
   canApplyTriage,
   canCreateKanban,
@@ -200,6 +239,17 @@ export function SiteChatView({
   projectContext: ChatAiProjectContext;
   isLive: boolean;
   chatTableReady: boolean;
+  connectionState: LiveChatConnectionState;
+  initialChannelSlug?: string;
+  onInitialChannelHandled?: () => void;
+  notificationPrefs: ChatNotificationPrefs;
+  notificationPermission: NotificationPermission | 'unsupported';
+  webPushConfigured: boolean;
+  pushBusy: boolean;
+  onToggleNotifications: () => Promise<void>;
+  onToggleSound: () => void;
+  onManualSync: () => Promise<void>;
+  onActiveChannelChange?: (channelId: string) => void;
   canOpenAiSettings: boolean;
   canApplyTriage: boolean;
   canCreateKanban: boolean;
@@ -266,11 +316,41 @@ export function SiteChatView({
       readableChannels[0]?.id ??
       '',
   );
+  const [syncingNow, setSyncingNow] = useState(false);
+  const [dismissedIosHint, setDismissedIosHint] = useState(false);
+
+  const deepLinkedChannel = useMemo(() => {
+    if (!initialChannelSlug) return null;
+    const key = initialChannelSlug.trim().toLowerCase();
+    return (
+      readableChannels.find(
+        (c) => c.slug.toLowerCase() === key || c.id.toLowerCase() === key,
+      ) ?? null
+    );
+  }, [initialChannelSlug, readableChannels]);
 
   const activeChannel = useMemo(() => {
+    if (deepLinkedChannel) return deepLinkedChannel;
     const found = readableChannels.find((c) => c.id === selectedChannelId);
     return found ?? readableChannels[0] ?? null;
-  }, [readableChannels, selectedChannelId]);
+  }, [deepLinkedChannel, readableChannels, selectedChannelId]);
+
+  function selectChannel(channelId: string) {
+    setSelectedChannelId(channelId);
+    if (initialChannelSlug) {
+      onInitialChannelHandled?.();
+    }
+  }
+
+  async function handleManualSyncClick() {
+    if (syncingNow) return;
+    setSyncingNow(true);
+    try {
+      await onManualSync();
+    } finally {
+      setSyncingNow(false);
+    }
+  }
 
   const canWriteActiveChannel = useMemo(
     () => (activeChannel ? canActorWriteChatChannel(activeChannel, actor) : false),
@@ -349,13 +429,19 @@ export function SiteChatView({
 
   const localApiKey = loadLocalAiApiKey();
   const liveAiReady = isLiveAiConfigured(aiConfig, localApiKey);
+  const iosNeedsPwaInstall = useSyncExternalStore(
+    () => () => undefined,
+    () => isIosSafariWithoutPwa(),
+    () => false,
+  );
 
-  // Mark active channel read on selection / message arrival
+  // Mark active channel read on selection / message arrival and report active channel to parent
   const activeChannelId = activeChannel?.id ?? '';
   useEffect(() => {
     if (!activeChannelId) return;
+    onActiveChannelChange?.(activeChannelId);
     onMarkChannelRead(activeChannelId);
-  }, [activeChannelId, messages.length, onMarkChannelRead]);
+  }, [activeChannelId, messages.length, onActiveChannelChange, onMarkChannelRead]);
 
   const unreadByChannel = useMemo(() => {
     const map: Record<string, number> = {};
@@ -403,6 +489,28 @@ export function SiteChatView({
       })
       .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }, [activeChannel, messages, searchQuery]);
+
+  // Auto-scroll smoothly whenever a new live message arrives in the currently open channel
+  const lastSeenChannelFeedRef = useRef<{ channelId: string; count: number }>({
+    channelId: '',
+    count: 0,
+  });
+  useEffect(() => {
+    const prev = lastSeenChannelFeedRef.current;
+    const nextCount = activeMessages.length;
+    if (
+      activeChannelId &&
+      prev.channelId === activeChannelId &&
+      nextCount > prev.count &&
+      !searchQuery.trim()
+    ) {
+      feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+    lastSeenChannelFeedRef.current = {
+      channelId: activeChannelId,
+      count: nextCount,
+    };
+  }, [activeChannelId, activeMessages.length, searchQuery]);
 
   const messageById = useMemo(
     () => new Map(messages.map((m) => [m.id, m])),
@@ -1041,7 +1149,7 @@ export function SiteChatView({
                 <button
                   key={ch.id}
                   type="button"
-                  onClick={() => setSelectedChannelId(ch.id)}
+                  onClick={() => selectChannel(ch.id)}
                   className={cn(
                     'flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2.5 text-left transition',
                     isActive
@@ -1121,7 +1229,7 @@ export function SiteChatView({
                 <button
                   key={ch.id}
                   type="button"
-                  onClick={() => setSelectedChannelId(ch.id)}
+                  onClick={() => selectChannel(ch.id)}
                   className={cn(
                     'inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition',
                     isActive
@@ -1187,7 +1295,133 @@ export function SiteChatView({
                 ) : null}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {/* Live Sync Status Pill (click to force-refresh delta) */}
+                <button
+                  type="button"
+                  onClick={() => void handleManualSyncClick()}
+                  disabled={syncingNow}
+                  title={
+                    isLive && chatTableReady
+                      ? 'Canlı akış durumu — anında senkronize etmek için tıklayın'
+                      : 'Yerel demo modu'
+                  }
+                  className={cn(
+                    'inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold transition',
+                    !isLive || !chatTableReady
+                      ? 'border-[#d3dcd6] bg-[#f6f8f6] text-[#556a63]'
+                      : connectionState === 'live'
+                        ? 'border-[#9cd0be] bg-[#ebf7f2] text-[#155a44] hover:bg-[#dff2ea]'
+                        : 'border-[#e6cb93] bg-[#fff9e8] text-[#8d5a12] hover:bg-[#fdf1d0]',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-2 w-2 rounded-full',
+                      !isLive || !chatTableReady
+                        ? 'bg-[#8ea09a]'
+                        : connectionState === 'live'
+                          ? 'animate-pulse bg-[#16a34a]'
+                          : 'animate-pulse bg-[#d97706]',
+                    )}
+                  />
+                  <span>
+                    {!isLive || !chatTableReady
+                      ? 'Yerel Mod'
+                      : connectionState === 'live'
+                        ? 'Canlı'
+                        : 'Eşitleniyor'}
+                  </span>
+                  <RefreshCw
+                    className={cn('h-3 w-3 opacity-75', syncingNow && 'animate-spin')}
+                  />
+                </button>
+
+                {/* Browser / Mobile Web Push Notification Button */}
+                {notificationPermission !== 'unsupported' ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={pushBusy}
+                    onClick={() => void onToggleNotifications()}
+                    title={
+                      notificationPermission === 'denied'
+                        ? 'Tarayıcı bildirim izni engellenmiş — adres çubuğundaki kilit simgesinden izin verin'
+                        : notificationPrefs.webPushActive &&
+                            notificationPermission === 'granted'
+                          ? 'Kilit ekranı mobil push bildirimleri aktif (kapatmak için tıklayın)'
+                          : notificationPrefs.browserAlertsEnabled &&
+                              notificationPermission === 'granted'
+                            ? webPushConfigured
+                              ? 'Tarayıcı bildirimi açık — kilit ekranı push aboneliği için tıklayın'
+                              : 'Anlık tarayıcı bildirimleri açık (kapatmak için tıklayın)'
+                            : 'Yeni mesajlarda anlık bildirim ve mobil push almak için tıklayın'
+                    }
+                    className={cn(
+                      'h-8 gap-1.5 px-2.5 text-xs',
+                      notificationPermission === 'denied'
+                        ? 'border-[#e4b3ad] bg-[#fff4f3] text-[#9b2c23]'
+                        : notificationPrefs.browserAlertsEnabled &&
+                            notificationPermission === 'granted'
+                          ? 'border-[#92cbb6] bg-[#e9f7f1] text-[#145340]'
+                          : 'border-[#cedad4] bg-white text-[#1f4f40]',
+                    )}
+                  >
+                    {notificationPermission === 'denied' ? (
+                      <BellOff className="h-3.5 w-3.5" />
+                    ) : notificationPrefs.browserAlertsEnabled &&
+                      notificationPermission === 'granted' ? (
+                      <BellRing className="h-3.5 w-3.5" />
+                    ) : (
+                      <Bell className="h-3.5 w-3.5" />
+                    )}
+                    <span className="hidden sm:inline">
+                      {pushBusy
+                        ? 'Kaydediliyor…'
+                        : notificationPermission === 'denied'
+                          ? 'İzin Engelli'
+                          : notificationPrefs.webPushActive &&
+                              notificationPermission === 'granted'
+                            ? 'Push Aktif'
+                            : notificationPrefs.browserAlertsEnabled &&
+                                notificationPermission === 'granted'
+                              ? 'Bildirim Açık'
+                              : 'Bildirimleri Aç'}
+                    </span>
+                  </Button>
+                ) : null}
+
+                {/* Sound Toggle */}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={onToggleSound}
+                  aria-label={
+                    notificationPrefs.soundEnabled
+                      ? 'Mesaj bildirim sesini kapat'
+                      : 'Mesaj bildirim sesini aç'
+                  }
+                  title={
+                    notificationPrefs.soundEnabled
+                      ? 'Mesaj sesi açık (kapatmak için tıklayın)'
+                      : 'Mesaj sesi kapalı (açmak için tıklayın)'
+                  }
+                  className={cn(
+                    'h-8 w-8 p-0',
+                    notificationPrefs.soundEnabled
+                      ? 'border-[#cedad4] bg-white text-[#174d3d]'
+                      : 'border-[#dde2df] bg-[#f5f7f6] text-[#7a8d87]',
+                  )}
+                >
+                  {notificationPrefs.soundEnabled ? (
+                    <Volume2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+
                 {canApplyTriage ? (
                   <Button
                     type="button"
@@ -1217,6 +1451,28 @@ export function SiteChatView({
                   </Button>
                 ) : null}
               </div>
+            </div>
+          ) : null}
+
+          {/* iOS Safari Home-Screen PWA Tip for Lock-Screen Push */}
+          {iosNeedsPwaInstall && !dismissedIosHint ? (
+            <div className="flex items-center justify-between gap-2 border-b border-[#e8d3a1] bg-[#fff9e8] px-4 py-2 text-xs text-[#734a0e]">
+              <span className="inline-flex items-center gap-2">
+                <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  <strong>iPhone/iPad kilit ekranı bildirimleri için:</strong>{' '}
+                  Safari’de <strong>Paylaş → Ana Ekrana Ekle</strong> yapıp
+                  uygulamayı ana ekrandan açın.
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label="iPhone bildirim ipucunu kapat"
+                onClick={() => setDismissedIosHint(true)}
+                className="rounded p-1 text-[#8d5a12] hover:bg-[#f4e4bc]"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           ) : null}
 
@@ -1276,7 +1532,7 @@ export function SiteChatView({
                           </span>
                         </div>
                         <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-[#3a2a0d]">
-                          {msg.body}
+                          {renderChatBodyText(msg.body)}
                         </p>
                       </article>
                     ) : msg.messageType === 'system_ai_receipt' ? (
@@ -1291,7 +1547,7 @@ export function SiteChatView({
                           </span>
                         </div>
                         <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[#22443a]">
-                          {msg.body}
+                          {renderChatBodyText(msg.body)}
                         </p>
                       </article>
                     ) : (
@@ -1374,7 +1630,7 @@ export function SiteChatView({
 
                             {/* Body */}
                             <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-[#1d312b]">
-                              {msg.body}
+                              {renderChatBodyText(msg.body)}
                             </p>
 
                             {/* Photo Attachments */}

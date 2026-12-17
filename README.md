@@ -43,7 +43,7 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 - **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı, **Pafta Paketi JSON** dışa/içe aktarma ve zumlu inceleme.
 - **Belgeler & Revizyonlar Yönetimi:** Yeni belge ekleme, satır içi düzenleme, eski dosya/Drive bağlantısını not geçmişinde koruyan sıfır-silmeli revizyon artırma, disiplin/durum filtreleme ve JSON/CSV dışa/içe aktarma.
 - **Rol, İzin Profilleri & Canlı Erişim Denetimi (Supabase RLS):** 4 hazır profil (**Yönetici**, **Düzenleyici**, **Alt Yüklenici**, **İzleyici / Salt Okunur**) + özel taşeron/işveren profilleri, 10 modül bazlı **Gizli / İzleyici / Düzenleyici** matrisi, kişi bazlı modül istisnası, firma eşleştirme ve **Canlı Erişim Denetim Tablosu** — kısıtlar hem arayüzde hem **Supabase PostgreSQL RLS** düzeyinde zorlanır.
-- **6 Kanallı Şantiye Sohbeti (Chat), `@ai` Soru-Cevap & Yapay Zeka İşleme Merkezi:** Gerçek zamanlı (`Supabase Realtime`) 6 varsayılan kanal (**Genel Duyurular** — yazıldığında tüm gruplara otomatik yayınlanır, **Saha Koordinasyon**, **Proje Müdürleri & Teknik Ofis**, iç gizli **Yönetim & İcra**, **Alt Yüklenici & Tedarik** ve kopyalanan metinleri otomatik ayrıştıran **Günlük Puantaj**), kanal bazlı RLS, kamera/fotoğraf (Drive arşivli) ve Türkçe sesle yazma, `#mahal`/`#kanban` etiketleme, sohbet içi **`@ai`** soru-cevap ve sıfır maliyetli manuel veya Gemini/OpenAI/OpenRouter/Supabase Edge Function (`supabase/functions/ai-chat-triage`) destekli insan onaylı Kanban/Mahal/Puantaj/İş Planı/Tedarik aktarım merkezi.
+- **6 Kanallı Canlı Şantiye Sohbeti (Chat), Anlık Bildirimler, `@ai` Soru-Cevap & Yapay Zeka İşleme Merkezi:** Sayfa yenilemeden çalışan 3 katmanlı gerçek zamanlı akış (**Supabase Realtime Broadcast `<50 ms` ping + Postgres Changes + akıllı delta eşitleme & uyanma yakalayıcı**), 6 varsayılan kanal (**Genel Duyurular** — yazıldığında tüm gruplara otomatik yayınlanır, **Saha Koordinasyon**, **Proje Müdürleri & Teknik Ofis**, iç gizli **Yönetim & İcra**, **Alt Yüklenici & Tedarik** ve kopyalanan metinleri otomatik ayrıştıran **Günlük Puantaj**), kanal bazlı RLS, tarayıcı/ses/rozet bildirimleri + opsiyonel **kilit ekranı mobil Web Push (PWA + VAPID + `send-chat-push` Edge Function)**, kamera/fotoğraf (Drive arşivli) ve Türkçe sesle yazma, `#mahal`/`#kanban` etiketleme, sohbet içi **`@ai`** soru-cevap ve insan onaylı AI aktarım merkezi.
 - **Proje Künyesi, Artistik Ana Sayfa Vitrini & Yönetim Merkezi:** Özelleştirilebilir ana sayfa başlığı ve kapak görseli vitrini (Üst/Orta/Alt kadraj + tam ekran önizleme), işveren/müellif/ruhsat künyesi, alt yüklenici rehberi, yetkili ekip & 4-disiplin kilidi, AI/sohbet ayarları, webhook bildirimleri, Google Drive köprüsü ve white-label HTML/PWA başlıkları tek ekranda.
 - **Günlük Saha Raporu, Puantaj & Yönetici Özeti:** WhatsApp özet metni, 4 sekmeli `.xlsx` yönetici raporu ve Markdown arşiv dışa aktarımı.
 - **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
@@ -81,7 +81,7 @@ npm run dev
 ## 2. Supabase Kurulumu (Canlı Veritabanı & Google OAuth)
 
 1. [Supabase](https://supabase.com) üzerinde ücretsiz yeni bir proje oluşturun.
-2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını yükseltiyorsanız [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql), [`supabase/migrations/20261216_add_project_profile_state.sql`](supabase/migrations/20261216_add_project_profile_state.sql), [`supabase/migrations/20261217_add_permission_profiles_rbac.sql`](supabase/migrations/20261217_add_permission_profiles_rbac.sql) ve [`supabase/migrations/20261217_add_chat_and_ai_triage.sql`](supabase/migrations/20261217_add_chat_and_ai_triage.sql) migrasyonlarını çalıştırın.
+2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını yükseltiyorsanız [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql), [`supabase/migrations/20261216_add_project_profile_state.sql`](supabase/migrations/20261216_add_project_profile_state.sql), [`supabase/migrations/20261217_add_permission_profiles_rbac.sql`](supabase/migrations/20261217_add_permission_profiles_rbac.sql), [`supabase/migrations/20261217_add_chat_and_ai_triage.sql`](supabase/migrations/20261217_add_chat_and_ai_triage.sql) ve [`supabase/migrations/20261217_add_push_subscriptions.sql`](supabase/migrations/20261217_add_push_subscriptions.sql) migrasyonlarını çalıştırın.
 3. İlk yönetici hesabınızı SQL Editor üzerinden ekleyin:
 
 ```sql
@@ -100,6 +100,15 @@ on conflict (email) do update
    - **Site URL:** `https://proje.example.com`
    - **Redirect URLs:** `https://proje.example.com/**` ve yerel test için `http://localhost:3000/**`
 6. **Project Settings → API** altından `Project URL` ve public `anon` anahtarını `.env` dosyasına yazın (`service_role` anahtarını **asla** tarayıcıya veya `.env` dosyasına koymayın).
+7. **(Opsiyonel) Kilit Ekranı Mobil Push Bildirimleri (Web Push · VAPID):** Canlı sohbet akışı ve tarayıcı içi ses/bildirimler ek kurulum olmadan çalışır. Telefon kilitliyken veya uygulama kapalıyken bildirim almak için VAPID anahtarı üretip hazır [`supabase/functions/send-chat-push`](supabase/functions/send-chat-push/index.ts) Edge Function’ını dağıtın, ardından **Yönetim → AI & Sohbet** ekranından `VAPID Public Key` değerini kaydedin:
+
+```bash
+npx web-push generate-vapid-keys
+supabase secrets set VAPID_PUBLIC_KEY="<public>" VAPID_PRIVATE_KEY="<private>" VAPID_SUBJECT="mailto:yonetici@example.com"
+supabase functions deploy send-chat-push
+```
+
+> **iOS (iPhone/iPad) Notu:** Apple Web Push için Safari’den **Paylaş → Ana Ekrana Ekle** adımıyla uygulamayı ana ekrandan açmak gerekir; Android ve masaüstü tarayıcılar doğrudan abone olabilir.
 
 ---
 

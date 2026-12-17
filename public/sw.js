@@ -1,4 +1,4 @@
-const CACHE_NAME = 'santiye-portal-shell-v2';
+const CACHE_NAME = 'santiye-portal-shell-v3';
 const SHELL_ASSETS = ['./', './favicon.svg', './manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -67,4 +67,103 @@ self.addEventListener('fetch', (event) => {
         .catch(() => caches.match('./')),
     );
   }
+});
+
+// =====================================================================
+// v1.6.0 · Lock-Screen Web Push Notifications & Deep-Link Click Handler
+// =====================================================================
+
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: 'Şantiye Sohbet Bildirimi',
+    body: 'Yeni bir şantiye mesajı geldi.',
+    channelSlug: 'koordinasyon',
+    channelId: '',
+    tag: 'santiye-chat',
+    url: './?view=chat',
+    badgeCount: 1,
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = {
+          ...payload,
+          ...parsed,
+        };
+      }
+    } catch {
+      const textBody = event.data.text();
+      if (textBody) {
+        payload.body = textBody;
+      }
+    }
+  }
+
+  const targetUrl =
+    payload.url ||
+    `./?view=chat${payload.channelSlug ? `&channel=${encodeURIComponent(payload.channelSlug)}` : ''}`;
+
+  event.waitUntil(
+    (async () => {
+      if (
+        self.navigator &&
+        typeof self.navigator.setAppBadge === 'function' &&
+        typeof payload.badgeCount === 'number' &&
+        payload.badgeCount > 0
+      ) {
+        try {
+          await self.navigator.setAppBadge(payload.badgeCount);
+        } catch {
+          // ignore unsupported badge contexts
+        }
+      }
+
+      await self.registration.showNotification(payload.title, {
+        body: payload.body,
+        icon: './favicon.svg',
+        badge: './favicon.svg',
+        tag: payload.tag || `chat-${payload.channelSlug || 'general'}`,
+        renotify: true,
+        vibrate: [140, 70, 140],
+        data: {
+          url: targetUrl,
+          channelSlug: payload.channelSlug || '',
+          channelId: payload.channelId || '',
+        },
+      });
+    })(),
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = (event.notification && event.notification.data) || {};
+  const channelSlug = data.channelSlug || '';
+  const channelId = data.channelId || '';
+  const fallbackUrl =
+    data.url ||
+    `./?view=chat${channelSlug ? `&channel=${encodeURIComponent(channelSlug)}` : ''}`;
+
+  event.waitUntil(
+    self.clients
+      .matchAll({ type: 'window', includeUncontrolled: true })
+      .then((windowClients) => {
+        for (const client of windowClients) {
+          if ('focus' in client) {
+            client.postMessage({
+              type: 'OPEN_CHAT_CHANNEL',
+              channelSlug,
+              channelId,
+            });
+            return client.focus();
+          }
+        }
+        if (self.clients.openWindow) {
+          return self.clients.openWindow(fallbackUrl);
+        }
+        return undefined;
+      }),
+  );
 });

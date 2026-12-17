@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import {
+  BellRing,
   Bot,
   CheckCircle2,
   Compass,
@@ -15,9 +16,11 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Send,
   Server,
   Shield,
   ShieldAlert,
+  Smartphone,
   Sparkles,
   Trash2,
   Truck,
@@ -110,9 +113,11 @@ export function AiChatSettingsPanel({
   isLive,
   chatTableReady,
   supabaseAccessToken,
+  defaultPushFunctionUrl,
   onSaveConfig,
   onSaveChannel,
   onOpenChat,
+  onSendTestPush,
 }: {
   config: AiChatSharedConfig;
   channels: ChatChannel[];
@@ -122,11 +127,15 @@ export function AiChatSettingsPanel({
   isLive: boolean;
   chatTableReady: boolean;
   supabaseAccessToken?: string | null;
+  defaultPushFunctionUrl?: string;
   onSaveConfig: (next: AiChatSharedConfig) => Promise<void>;
   onSaveChannel: (
     channel: Omit<ChatChannel, 'id'> & { id?: string },
   ) => Promise<void>;
   onOpenChat: () => void;
+  onSendTestPush?: (
+    functionUrlOverride?: string,
+  ) => Promise<{ ok: boolean; message: string }>;
 }) {
   const [draft, setDraft] = useState<AiChatSharedConfig>(() => ({
     ...config,
@@ -138,6 +147,11 @@ export function AiChatSettingsPanel({
   const [showKey, setShowKey] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
+  const [testingPush, setTestingPush] = useState(false);
+  const [pushFeedback, setPushFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -164,6 +178,24 @@ export function AiChatSettingsPanel({
   const [savingChannel, setSavingChannel] = useState(false);
 
   const liveReady = isLiveAiConfigured(draft, localApiKey);
+
+  async function handleSendTestPushClick() {
+    if (!onSendTestPush) return;
+    setTestingPush(true);
+    setPushFeedback(null);
+    try {
+      const res = await onSendTestPush(draft.pushFunctionUrl.trim() || undefined);
+      setPushFeedback(res);
+    } catch (err) {
+      setPushFeedback({
+        ok: false,
+        message:
+          err instanceof Error ? err.message : 'Test push bildirimi gönderilemedi.',
+      });
+    } finally {
+      setTestingPush(false);
+    }
+  }
 
   function startEditChannel(ch: ChatChannel) {
     setNewChannelOpen(false);
@@ -758,6 +790,202 @@ supabase functions deploy ai-chat-triage`}
               })}
             </div>
           </fieldset>
+        </div>
+      </section>
+
+      {/* Section 1.5: Lock-Screen Mobile Push Notifications (Web Push · VAPID) */}
+      <section className="rounded-2xl border border-[#d6ded8] bg-white p-5 shadow-xs">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[#eceae2] pb-3">
+          <div>
+            <h4 className="flex items-center gap-2 text-base font-semibold text-[#182d27]">
+              <BellRing className="h-4 w-4 text-[#236b58]" />
+              Kilit Ekranı Mobil Push Bildirimleri (Web Push · VAPID)
+            </h4>
+            <p className="mt-0.5 text-xs text-[#5d706a]">
+              Canlı sohbet akışı (Broadcast + Realtime + otomatik delta eşitleme)
+              ve tarayıcı içi ses/rozet uyarıları hiçbir ek kurulum olmadan
+              çalışır. Telefon kilitliyken veya uygulama tamamen kapalıyken
+              bildirim düşmesi için aşağıdaki VAPID genel anahtarını ve Supabase
+              Edge Function bağlantısını etkinleştirin.
+            </p>
+          </div>
+          <Badge
+            variant="outline"
+            className={cn(
+              'text-[11px]',
+              draft.webPushEnabled && draft.webPushVapidPublicKey.trim()
+                ? 'border-[#9cd0be] bg-[#ebf7f2] text-[#155a44]'
+                : 'border-[#d6ddd8] bg-[#f7f9f8] text-[#5c706a]',
+            )}
+          >
+            {draft.webPushEnabled && draft.webPushVapidPublicKey.trim()
+              ? 'Mobil Push Hazır'
+              : 'Opsiyonel · Kuruluma Hazır'}
+          </Badge>
+        </div>
+
+        <div className="mt-4 space-y-4">
+          <label
+            htmlFor="web-push-enabled-toggle"
+            aria-label="Kilit ekranı mobil Web Push bildirimlerini etkinleştir"
+            className="flex items-start gap-2.5 text-sm text-[#1b332c]"
+          >
+            <input
+              id="web-push-enabled-toggle"
+              type="checkbox"
+              disabled={!canEdit}
+              checked={draft.webPushEnabled}
+              onChange={(e) =>
+                setDraft((p) => ({
+                  ...p,
+                  webPushEnabled: e.target.checked,
+                }))
+              }
+              className="mt-0.5 h-4 w-4 rounded border-[#b8cac2] accent-[#174d3d]"
+            />
+            <span>
+              <strong className="block font-semibold">
+                Kilit Ekranı Web Push Bildirimlerini Etkinleştir
+              </strong>
+              <span className="text-xs text-[#576a64]">
+                Etkinleştirildiğinde ekip üyeleri Sohbet üstündeki{' '}
+                <strong>Bildirimleri Aç</strong> düğmesiyle telefonlarını
+                abone edebilir; yalnızca okumaya yetkili oldukları kanallardan
+                (gizli <code>#yonetim</code> izole edilerek) bildirim alırlar.
+              </span>
+            </span>
+          </label>
+
+          <div className="grid gap-3 md:grid-cols-2">
+            <div>
+              <label
+                htmlFor="web-push-vapid-public-key"
+                className="mb-1 block text-xs font-semibold text-[#233d35]"
+              >
+                VAPID Public Key (Genel Anahtar)
+              </label>
+              <input
+                id="web-push-vapid-public-key"
+                type="text"
+                disabled={!canEdit}
+                value={draft.webPushVapidPublicKey}
+                onChange={(e) =>
+                  setDraft((p) => ({
+                    ...p,
+                    webPushVapidPublicKey: e.target.value,
+                  }))
+                }
+                placeholder="BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFg..."
+                className="w-full rounded-lg border border-[#cedad4] bg-white px-3 py-2 font-mono text-xs text-[#193029] placeholder:text-[#90a29c] disabled:bg-[#f6f8f6]"
+              />
+              <p className="mt-1 text-[11px] text-[#60736d]">
+                Bu yalnızca genel (public) anahtardır; proje ayarında güvenle
+                saklanır. Gizli (private) anahtar asla buraya yazılmaz, yalnızca
+                Supabase Secrets içine konur.
+              </p>
+            </div>
+
+            <div>
+              <label
+                htmlFor="web-push-function-url"
+                className="mb-1 block text-xs font-semibold text-[#233d35]"
+              >
+                Supabase Push Edge Function URL (Opsiyonel)
+              </label>
+              <input
+                id="web-push-function-url"
+                type="url"
+                disabled={!canEdit}
+                value={draft.pushFunctionUrl}
+                onChange={(e) =>
+                  setDraft((p) => ({
+                    ...p,
+                    pushFunctionUrl: e.target.value,
+                  }))
+                }
+                placeholder={
+                  defaultPushFunctionUrl ||
+                  'https://<proje>.supabase.co/functions/v1/send-chat-push'
+                }
+                className="w-full rounded-lg border border-[#cedad4] bg-white px-3 py-2 font-mono text-xs text-[#193029] placeholder:text-[#90a29c] disabled:bg-[#f6f8f6]"
+              />
+              <p className="mt-1 text-[11px] text-[#60736d]">
+                Boş bırakılırsa bağlı Supabase projesinin{' '}
+                <code>/functions/v1/send-chat-push</code> adresi otomatik
+                kullanılır.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {canEdit ? (
+              <Button
+                type="button"
+                size="sm"
+                disabled={savingConfig}
+                onClick={() => void handleSaveAiConfig()}
+                className="gap-1.5 bg-[#174d3d] text-white hover:bg-[#1f624e]"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingConfig ? 'Kaydediliyor…' : 'Push & AI Ayarlarını Kaydet'}
+              </Button>
+            ) : null}
+            {onSendTestPush ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={
+                  testingPush ||
+                  !isLive ||
+                  !draft.webPushEnabled ||
+                  !draft.webPushVapidPublicKey.trim()
+                }
+                onClick={() => void handleSendTestPushClick()}
+                className="gap-1.5 border-[#cedad4] bg-white text-[#174d3d]"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {testingPush ? 'Gönderiliyor…' : 'Test Push Gönder'}
+              </Button>
+            ) : null}
+          </div>
+
+          {pushFeedback ? (
+            <output
+              className={cn(
+                'block rounded-xl border px-3 py-2 text-xs',
+                pushFeedback.ok
+                  ? 'border-[#9ed0be] bg-[#ebf7f2] text-[#155a44]'
+                  : 'border-[#e8b4ae] bg-[#fff4f3] text-[#9b2c23]',
+              )}
+            >
+              {pushFeedback.message}
+            </output>
+          ) : null}
+
+          <div className="rounded-xl border border-[#dfe7e3] bg-[#f8faf8] p-3.5 text-xs text-[#3f5750]">
+            <div className="flex items-center gap-1.5 font-semibold text-[#174d3d]">
+              <Smartphone className="h-3.5 w-3.5" />
+              Tek Seferlik 3 Adımda Kilit Ekranı Push Kurulumu
+            </div>
+            <pre className="mt-2 overflow-x-auto rounded-lg bg-[#162722] p-3 font-mono text-[11px] leading-relaxed text-[#dff4ea]">
+{`# 1. VAPID anahtar çifti üretin (Public Key'i yukarıya yapıştırın)
+npx web-push generate-vapid-keys
+
+# 2. Gizli anahtarı Supabase Edge Function Secrets içine tanımlayın
+supabase secrets set VAPID_PUBLIC_KEY="<public>" VAPID_PRIVATE_KEY="<private>" VAPID_SUBJECT="mailto:yonetici@example.com"
+
+# 3. Repodaki hazır Edge Function'ı dağıtın
+supabase functions deploy send-chat-push`}
+            </pre>
+            <p className="mt-2 text-[11px] text-[#576a64]">
+              <strong>Not:</strong> Android ve masaüstü tarayıcılar doğrudan
+              abone olabilir. <strong>iPhone / iPad (iOS 16.4+)</strong>{' '}
+              kullanıcıları Safari’den{' '}
+              <strong>Paylaş → Ana Ekrana Ekle</strong> yapıp uygulamayı ana
+              ekrandan açtığında kilit ekranı bildirimleri aktif olur.
+            </p>
+          </div>
         </div>
       </section>
 

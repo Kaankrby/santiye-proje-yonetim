@@ -17,6 +17,10 @@ import {
   applyWhiteLabelToManifestJson,
   resolveWhiteLabelMetadata,
 } from '../lib/white-label-meta.ts';
+import {
+  DEFAULT_CHAT_NOTIFICATION_PREFS,
+  urlBase64ToUint8Array,
+} from '../lib/chat-notifications.ts';
 
 import {
   buildBoqWorkbookSheets,
@@ -4678,6 +4682,63 @@ for (const sqlDoc of [schemaSql, chatMigrationSql]) {
   assert.ok(sqlDoc.includes("'ai_chat_config'"));
 }
 
+// v1.6.0 · Live Sync, Notification Prefs, VAPID Base64URL, SW Push & Edge Function RBAC tests
+assert.equal(DEFAULT_CHAT_NOTIFICATION_PREFS.soundEnabled, true);
+assert.equal(DEFAULT_CHAT_NOTIFICATION_PREFS.webPushActive, false);
+
+// Standard RFC 4648 base64url decode without padding (with '-' and '_')
+const sampleVapidBytes = urlBase64ToUint8Array('SGVsbG8td29ybGRfMTIz');
+assert.equal(
+  Buffer.from(sampleVapidBytes).toString('utf8'),
+  'Hello-world_123',
+);
+
+const pushCfg = normalizeAiChatConfig({
+  webPushEnabled: true,
+  webPushVapidPublicKey: '  BEl62iUYgUivxIkv69yViEuiBIa-Ib9  ',
+  pushFunctionUrl: ' https://demo.supabase.co/functions/v1/send-chat-push ',
+});
+assert.equal(pushCfg.webPushEnabled, true);
+assert.equal(pushCfg.webPushVapidPublicKey, 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9');
+assert.equal(
+  pushCfg.pushFunctionUrl,
+  'https://demo.supabase.co/functions/v1/send-chat-push',
+);
+
+const pushMigrationSql = await fs.readFile(
+  path.join(root, 'supabase/migrations/20261217_add_push_subscriptions.sql'),
+  'utf8',
+);
+for (const sqlDoc of [schemaSql, pushMigrationSql]) {
+  assert.ok(sqlDoc.includes('public.push_subscriptions'));
+  assert.ok(
+    sqlDoc.toLowerCase().includes('alter table public.chat_messages replica identity full'),
+  );
+  assert.ok(
+    sqlDoc.toLowerCase().includes('alter table public.chat_channels replica identity full'),
+  );
+  assert.ok(
+    sqlDoc.includes("lower(user_email) = lower(coalesce(auth.jwt()->>'email', ''))"),
+  );
+}
+assert.ok(pushMigrationSql.includes("notify pgrst, 'reload schema'"));
+
+const swSource = await fs.readFile(path.join(root, 'public/sw.js'), 'utf8');
+assert.ok(swSource.includes("addEventListener('push'"));
+assert.ok(swSource.includes("addEventListener('notificationclick'"));
+assert.ok(swSource.includes('OPEN_CHAT_CHANNEL'));
+assert.ok(swSource.includes('showNotification'));
+
+const pushFnSource = await fs.readFile(
+  path.join(root, 'supabase/functions/send-chat-push/index.ts'),
+  'utf8',
+);
+assert.ok(pushFnSource.includes('npm:web-push@3.6.7'));
+assert.ok(pushFnSource.includes('canEditorReadChannel'));
+assert.ok(pushFnSource.includes('broadcast_from_message_id'));
+assert.ok(pushFnSource.includes('testOnly'));
+assert.ok(pushFnSource.includes('status === 404 || status === 410'));
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles & v1.5.0 6-Channel Site Chat/AI Triage tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push tests passed.',
 );

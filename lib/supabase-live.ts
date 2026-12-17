@@ -46,6 +46,7 @@ import {
   type RoomSpecs,
 } from './room-handover.ts';
 import { DEFAULT_PROJECT_CODE, readEnv } from './app-config.ts';
+import type { PushSubscriptionPayload } from './chat-notifications.ts';
 import { findSampleRoomSpecs } from './sample-rooms-catalog.ts';
 import {
   type AiTriageRunRecord,
@@ -67,6 +68,12 @@ const supabaseAnonKey = readEnv('VITE_SUPABASE_ANON_KEY');
 
 export const liveProjectCode = DEFAULT_PROJECT_CODE;
 export const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+
+export function defaultSupabaseFunctionUrl(functionName: string): string {
+  const base = supabaseUrl.trim().replace(/\/+$/, '');
+  if (!base) return '';
+  return `${base}/functions/v1/${functionName}`;
+}
 
 let sharedClient: SupabaseClient | null = null;
 
@@ -2703,53 +2710,284 @@ export async function insertLiveAiTriageRun(
   return mapAiTriageRunRow(data as Record<string, unknown>);
 }
 
+export type LiveChatConnectionState = 'live' | 'reconnecting' | 'polling';
+
+let activeChatRealtimeChannel: RealtimeChannel | null = null;
+let activeChatRealtimeProjectId: string | null = null;
+
+/**
+ * Lightweight delta query: fetches only messages strictly newer than `sinceIso`.
+ * Used by fallback polling and instant visibility/focus catch-up so users never
+ * need to manually refresh the page even if a mobile WebSocket sleeps.
+ */
+export async function fetchLiveChatMessagesSince(
+  projectId: string,
+  sinceIso: string,
+): Promise<ChatMessage[]> {
+  if (!supabaseConfigured || !sinceIso) return [];
+  const db = client();
+  const { data, error } = await db
+    .from('chat_messages')
+    .select('*')
+    .eq('project_id', projectId)
+    .is('deleted_at', null)
+    .gt('created_at', sinceIso)
+    .order('created_at', { ascending: true })
+    .limit(80);
+  if (error) {
+    if (isMissingTableError(error) || error.code === '42501') return [];
+    throw error;
+  }
+  return ((data ?? []) as Array<Record<string, unknown>>).map(mapChatMessageRow);
+}
+
+/**
+ * Broadcasts a content-free wake ping ({ channelId, messageId }) over Supabase
+ * Realtime Broadcast (<50 ms) right after a message is committed to PostgreSQL.
+ * Peers immediately fetch the row via RLS-enforced SELECT so channel privacy is
+ * preserved while bypassing postgres_changes WAL/RLS lag.
+ */
+export async function sendChatRealtimePing(
+  projectId: string,
+  payload: { channelId: string; messageId: string },
+): Promise<void> {
+  if (!supabaseConfigured) return;
+  if (
+    activeChatRealtimeChannel &&
+    activeChatRealtimeProjectId === projectId
+  ) {
+    try {
+      await activeChatRealtimeChannel.send({
+        type: 'broadcast',
+        event: 'chat_ping',
+        payload,
+      });
+    } catch {
+      // Fallback polling and postgres_changes still deliver the message
+    }
+  }
+}
+
 export function subscribeLiveChat(
   projectId: string,
   onChange: () => void,
+  options?: {
+    accessToken?: string | null;
+    onStatusChange?: (state: LiveChatConnectionState) => void;
+  },
 ): () => void {
   if (!supabaseConfigured) return () => undefined;
   const database = client();
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (options?.accessToken) {
+    void database.realtime.setAuth(options.accessToken);
+  }
+
+  let disposed = false;
+  let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempt = 0;
+  let currentChannel: RealtimeChannel | null = null;
+
   const scheduleRefresh = () => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(onChange, 180);
+    if (disposed) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      if (!disposed) onChange();
+    }, 120);
   };
-  const channel: RealtimeChannel = database
-    .channel(`project-chat:${projectId}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'chat_channels',
-        filter: `project_id=eq.${projectId}`,
-      },
-      scheduleRefresh,
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'chat_messages',
-        filter: `project_id=eq.${projectId}`,
-      },
-      scheduleRefresh,
-    )
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'ai_triage_runs',
-        filter: `project_id=eq.${projectId}`,
-      },
-      scheduleRefresh,
-    )
-    .subscribe();
+
+  const connect = () => {
+    if (disposed) return;
+    if (currentChannel) {
+      void database.removeChannel(currentChannel);
+      currentChannel = null;
+    }
+
+    const ch: RealtimeChannel = database
+      .channel(`project-chat:${projectId}`, {
+        config: { broadcast: { self: false } },
+      })
+      .on('broadcast', { event: 'chat_ping' }, () => {
+        scheduleRefresh();
+      })
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_channels',
+          filter: `project_id=eq.${projectId}`,
+        },
+        scheduleRefresh,
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_messages',
+          filter: `project_id=eq.${projectId}`,
+        },
+        scheduleRefresh,
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'ai_triage_runs',
+          filter: `project_id=eq.${projectId}`,
+        },
+        scheduleRefresh,
+      )
+      .subscribe((status) => {
+        if (disposed) return;
+        if (status === 'SUBSCRIBED') {
+          retryAttempt = 0;
+          activeChatRealtimeChannel = ch;
+          activeChatRealtimeProjectId = projectId;
+          options?.onStatusChange?.('live');
+        } else if (
+          status === 'CHANNEL_ERROR' ||
+          status === 'TIMED_OUT' ||
+          status === 'CLOSED'
+        ) {
+          if (activeChatRealtimeChannel === ch) {
+            activeChatRealtimeChannel = null;
+            activeChatRealtimeProjectId = null;
+          }
+          options?.onStatusChange?.('reconnecting');
+          if (!reconnectTimer && !disposed) {
+            const delayMs = Math.min(2000 * 2 ** retryAttempt, 20000);
+            retryAttempt += 1;
+            reconnectTimer = setTimeout(() => {
+              reconnectTimer = null;
+              connect();
+            }, delayMs);
+          }
+        }
+      });
+
+    currentChannel = ch;
+  };
+
+  connect();
+
   return () => {
-    if (timer) clearTimeout(timer);
-    void database.removeChannel(channel);
+    disposed = true;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (currentChannel) {
+      if (activeChatRealtimeChannel === currentChannel) {
+        activeChatRealtimeChannel = null;
+        activeChatRealtimeProjectId = null;
+      }
+      void database.removeChannel(currentChannel);
+    }
   };
 }
+
+// =====================================================================
+// v1.6.0 · Web Push Subscriptions & Lock-Screen Notification Dispatch
+// =====================================================================
+
+export async function upsertLivePushSubscription(
+  projectId: string,
+  userEmail: string,
+  sub: PushSubscriptionPayload,
+): Promise<{ saved: boolean; missingTable?: boolean }> {
+  if (!supabaseConfigured) return { saved: false };
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) return { saved: false };
+  const db = client();
+  const { error } = await db.from('push_subscriptions').upsert(
+    {
+      project_id: projectId,
+      user_email: cleanEmail,
+      endpoint: sub.endpoint,
+      p256dh: sub.p256dh,
+      auth: sub.auth,
+      device_label: sub.deviceLabel,
+      user_agent: sub.userAgent,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'project_id,user_email,endpoint' },
+  );
+  if (isMissingTableError(error)) {
+    return { saved: false, missingTable: true };
+  }
+  if (error) throw error;
+  return { saved: true };
+}
+
+export async function deleteLivePushSubscription(
+  projectId: string,
+  userEmail: string,
+  endpoint: string,
+): Promise<void> {
+  if (!supabaseConfigured || !endpoint) return;
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) return;
+  const db = client();
+  await db
+    .from('push_subscriptions')
+    .delete()
+    .eq('project_id', projectId)
+    .eq('user_email', cleanEmail)
+    .eq('endpoint', endpoint);
+}
+
+export async function dispatchLiveChatPush(input: {
+  functionUrl?: string;
+  accessToken?: string | null;
+  projectId: string;
+  channelId?: string;
+  messageId?: string;
+  testOnly?: boolean;
+}): Promise<{ ok: boolean; sent?: number; message?: string }> {
+  const url =
+    input.functionUrl?.trim() || defaultSupabaseFunctionUrl('send-chat-push');
+  if (!url || !input.accessToken) {
+    return { ok: false, message: 'Push Edge Function URL veya oturum eksik.' };
+  }
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${input.accessToken}`,
+      },
+      body: JSON.stringify({
+        projectId: input.projectId,
+        channelId: input.channelId,
+        messageId: input.messageId,
+        testOnly: Boolean(input.testOnly),
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      sent?: number;
+      error?: string;
+      message?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        message: data.error || `Push servisi hatası (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      sent: data.sent ?? 0,
+      message: data.message,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message:
+        err instanceof Error ? err.message : 'Push servisine ulaşılamadı.',
+    };
+  }
+}
+
 

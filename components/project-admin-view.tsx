@@ -289,9 +289,11 @@ export function ProjectAdminView({
   aiTriageRuns,
   chatTableReady,
   supabaseAccessToken,
+  defaultPushFunctionUrl,
   onSaveAiChatConfig,
   onSaveChatChannel,
   onOpenChat,
+  onSendTestPush,
 }: {
   activeTab: AdminTab;
   onTabChange: (tab: AdminTab) => void;
@@ -378,11 +380,15 @@ export function ProjectAdminView({
   aiTriageRuns: AiTriageRunRecord[];
   chatTableReady: boolean;
   supabaseAccessToken?: string | null;
+  defaultPushFunctionUrl?: string;
   onSaveAiChatConfig: (next: AiChatSharedConfig) => Promise<void>;
   onSaveChatChannel: (
     channel: Omit<ChatChannel, 'id'> & { id?: string },
   ) => Promise<void>;
   onOpenChat: () => void;
+  onSendTestPush?: (
+    functionUrlOverride?: string,
+  ) => Promise<{ ok: boolean; message: string }>;
 }) {
   // Auto-load allowed editors when switching to Team or Permissions tab in live admin mode
   const editorsRequestedRef = useRef(false);
@@ -3199,9 +3205,11 @@ export function ProjectAdminView({
           isLive={isLive}
           chatTableReady={chatTableReady}
           supabaseAccessToken={supabaseAccessToken}
+          defaultPushFunctionUrl={defaultPushFunctionUrl}
           onSaveConfig={onSaveAiChatConfig}
           onSaveChannel={onSaveChatChannel}
           onOpenChat={onOpenChat}
+          onSendTestPush={onSendTestPush}
         />
       ) : null}
 

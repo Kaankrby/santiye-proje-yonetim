@@ -228,6 +228,20 @@ import {
   type AiChatSharedConfig,
 } from '@/lib/ai-chat-engine';
 import {
+  getActiveBrowserPushEndpoint,
+  getNotificationPermissionState,
+  isWebPushSupported,
+  loadChatNotificationPrefs,
+  playChatNotificationChime,
+  requestChatNotificationPermission,
+  saveChatNotificationPrefs,
+  showBrowserChatNotification,
+  subscribeBrowserToWebPush,
+  unsubscribeBrowserFromWebPush,
+  updateAppUnreadBadge,
+  type ChatNotificationPrefs,
+} from '@/lib/chat-notifications';
+import {
   buildBroadcastMirrorMessage,
   canActorReadChatChannel,
   createDemoChatState,
@@ -256,9 +270,13 @@ import {
   bulkUpsertLiveRoomHandovers,
   createLiveDrawingSignedUrls,
   createLiveRoomHandover,
+  defaultSupabaseFunctionUrl,
   deleteLiveAllowedEditor,
+  deleteLivePushSubscription,
+  dispatchLiveChatPush,
   fetchLiveAllowedEditors,
   fetchLiveAudits,
+  fetchLiveChatMessagesSince,
   fetchLiveChatState,
   fetchLiveRoomHandoverByCode,
   fetchLiveTeamEditors,
@@ -275,6 +293,7 @@ import {
   restoreLiveAudit,
   saveLiveRoomHandover,
   saveLiveTask,
+  sendChatRealtimePing,
   sendLiveChatMessage,
   signInWithGoogle,
   signOutLive,
@@ -291,8 +310,10 @@ import {
   upsertLiveChatReadCursor,
   upsertLiveDocument,
   upsertLiveProjectAppState,
+  upsertLivePushSubscription,
   type LiveAllowedEditor,
   type LiveAuditLog,
+  type LiveChatConnectionState,
   type LiveConfirmationPatch,
   type LiveWorkspace,
 } from '@/lib/supabase-live';
@@ -532,6 +553,12 @@ export default function Home() {
     );
   });
   const [deepLinkKanbanCode, setDeepLinkKanbanCode] = useState('');
+  const [deepLinkChatChannelSlug, setDeepLinkChatChannelSlug] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return (
+      new URLSearchParams(window.location.search).get('channel')?.trim() ?? ''
+    );
+  });
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator === 'undefined' ? true : navigator.onLine,
   );
@@ -577,6 +604,15 @@ export default function Home() {
     loadLocalAiChatConfig(),
   );
   const [chatTableReady, setChatTableReady] = useState(false);
+  const [chatConnectionState, setChatConnectionState] =
+    useState<LiveChatConnectionState>('polling');
+  const [chatNotifPrefs, setChatNotifPrefs] = useState<ChatNotificationPrefs>(
+    () => loadChatNotificationPrefs(),
+  );
+  const [notifPermission, setNotifPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() => getNotificationPermissionState());
+  const [pushBusy, setPushBusy] = useState(false);
   const [chatChannels, setChatChannels] = useState<ChatChannel[]>(() =>
     loadLocalChatChannels(),
   );
@@ -593,6 +629,14 @@ export default function Home() {
     loadLocalWebhookConfig(),
   );
   const webhookConfigRef = useRef(webhookConfig);
+  const chatNotifPrefsRef = useRef(chatNotifPrefs);
+  const activeViewRef = useRef(activeView);
+  const activeChatChannelIdRef = useRef('');
+  const chatChannelsRef = useRef(chatChannels);
+  const seenChatMessageIdsRef = useRef<Set<string>>(new Set());
+  const chatHydratedRef = useRef(false);
+  const latestChatTimestampRef = useRef('');
+  const chatDeltaInFlightRef = useRef(false);
   const autoWebhookAttemptedDateRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const kanbanArchiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
@@ -649,10 +693,6 @@ export default function Home() {
   }
 
   useEffect(() => {
-    document.title = APP_NAME;
-  }, []);
-
-  useEffect(() => {
     liveWorkspaceRef.current = liveWorkspace;
   }, [liveWorkspace]);
 
@@ -696,13 +736,38 @@ export default function Home() {
     webhookConfigRef.current = webhookConfig;
   }, [webhookConfig]);
 
-  // PWA Service Worker registration, online/offline tracking, pagehide draft guard & Ctrl/Cmd+B shortcut
+  useEffect(() => {
+    chatNotifPrefsRef.current = chatNotifPrefs;
+  }, [chatNotifPrefs]);
+
+  useEffect(() => {
+    activeViewRef.current = activeView;
+  }, [activeView]);
+
+  useEffect(() => {
+    chatChannelsRef.current = chatChannels;
+  }, [chatChannels]);
+
+  // PWA Service Worker registration, push notification deep-link bridge, online/offline tracking, pagehide draft guard & Ctrl/Cmd+B shortcut
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload = event.data as {
+        type?: string;
+        channelSlug?: string;
+        channelId?: string;
+      } | null;
+      if (payload?.type === 'OPEN_CHAT_CHANNEL') {
+        const target = payload.channelSlug || payload.channelId || '';
+        if (target) setDeepLinkChatChannelSlug(target);
+        setActiveView('chat');
+      }
+    };
     if ('serviceWorker' in navigator) {
       void navigator.serviceWorker
         .register(resolvePublicAssetUrl('sw.js'))
         .catch(() => undefined);
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
     }
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -746,6 +811,9 @@ export default function Home() {
     window.addEventListener('beforeunload', flushUnsavedDraftsToOfflineQueue);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('pagehide', flushUnsavedDraftsToOfflineQueue);
@@ -1283,22 +1351,131 @@ export default function Home() {
     refreshLiveWorkspace,
   ]);
 
+  const recordAndAlertIncomingChatMessages = useCallback(
+    (
+      incoming: ChatMessage[],
+      currentUserEmail?: string | null,
+      options?: { isInitialHydration?: boolean },
+    ) => {
+      const seen = seenChatMessageIdsRef.current;
+      const newlyArrived: ChatMessage[] = [];
+      let latestIso = latestChatTimestampRef.current;
+
+      for (const msg of incoming) {
+        if (msg.createdAt && (!latestIso || msg.createdAt > latestIso)) {
+          latestIso = msg.createdAt;
+        }
+        if (!seen.has(msg.id)) {
+          seen.add(msg.id);
+          newlyArrived.push(msg);
+        }
+      }
+      latestChatTimestampRef.current = latestIso;
+
+      if (options?.isInitialHydration) {
+        chatHydratedRef.current = true;
+        return;
+      }
+      if (!chatHydratedRef.current || newlyArrived.length === 0) {
+        return;
+      }
+
+      const myEmail = (currentUserEmail ?? '').trim().toLowerCase();
+      const actionable = newlyArrived.filter(
+        (m) =>
+          !m.deletedAt &&
+          !m.broadcastFromMessageId &&
+          m.messageType !== 'system_ai_receipt' &&
+          m.authorEmail.toLowerCase() !== myEmail,
+      );
+      if (actionable.length === 0) return;
+
+      const latest = actionable[actionable.length - 1];
+      const channel = chatChannelsRef.current.find(
+        (c) => c.id === latest.channelId,
+      );
+      const isHidden =
+        typeof document !== 'undefined' ? document.hidden : false;
+      const lookingAtSameChannel =
+        !isHidden &&
+        activeViewRef.current === 'chat' &&
+        activeChatChannelIdRef.current === latest.channelId;
+
+      const prefs = chatNotifPrefsRef.current;
+      if (prefs.soundEnabled && (isHidden || !lookingAtSameChannel)) {
+        playChatNotificationChime();
+      }
+      if (
+        prefs.browserAlertsEnabled &&
+        getNotificationPermissionState() === 'granted' &&
+        (isHidden || !lookingAtSameChannel)
+      ) {
+        const chName = channel?.name ?? 'Saha Sohbet';
+        const chSlug = channel?.slug ?? '';
+        void showBrowserChatNotification({
+          title: `${chName} · ${latest.authorName}`,
+          body: latest.body.slice(0, 140),
+          channelSlug: chSlug,
+          channelId: latest.channelId,
+          onFallbackClick: () => {
+            if (chSlug) setDeepLinkChatChannelSlug(chSlug);
+            setActiveView('chat');
+          },
+        });
+      }
+    },
+    [],
+  );
+
   const refreshLiveChat = useCallback(
     async (projectId: string, userEmail?: string | null) => {
       try {
         const res = await fetchLiveChatState(projectId, userEmail);
         setChatTableReady(res.chatTableReady);
         if (res.chatTableReady) {
+          chatChannelsRef.current = res.channels;
           setChatChannels(res.channels);
           setChatMessages(res.messages);
           setChatCursors((prev) => ({ ...prev, ...res.cursors }));
           setAiTriageRuns(res.runs);
+          recordAndAlertIncomingChatMessages(res.messages, userEmail);
         }
       } catch {
         // Keep current chat state on transient network hiccups
       }
     },
-    [],
+    [recordAndAlertIncomingChatMessages],
+  );
+
+  const syncChatDelta = useCallback(
+    async (projectId: string, userEmail?: string | null): Promise<number> => {
+      if (chatDeltaInFlightRef.current) return 0;
+      const sinceIso = latestChatTimestampRef.current;
+      if (!sinceIso) {
+        await refreshLiveChat(projectId, userEmail);
+        return 0;
+      }
+      chatDeltaInFlightRef.current = true;
+      try {
+        const delta = await fetchLiveChatMessagesSince(projectId, sinceIso);
+        if (delta.length === 0) return 0;
+        setChatMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const uniqueNew = delta.filter((m) => !existingIds.has(m.id));
+          if (uniqueNew.length === 0) return prev;
+          return [...prev, ...uniqueNew].sort((a, b) =>
+            a.createdAt.localeCompare(b.createdAt),
+          );
+        });
+        recordAndAlertIncomingChatMessages(delta, userEmail);
+        return delta.length;
+      } catch {
+        return 0;
+      } finally {
+        chatDeltaInFlightRef.current = false;
+      }
+    },
+    [recordAndAlertIncomingChatMessages, refreshLiveChat],
   );
 
   useEffect(() => {
@@ -1306,26 +1483,122 @@ export default function Home() {
     let active = true;
     const pid = liveWorkspace.projectId;
     const email = liveSession?.user.email ?? null;
+    const accessToken = liveSession?.access_token ?? null;
+    chatHydratedRef.current = false;
+    seenChatMessageIdsRef.current.clear();
+    latestChatTimestampRef.current = '';
+
     void fetchLiveChatState(pid, email)
       .then((res) => {
         if (!active) return;
         setChatTableReady(res.chatTableReady);
         if (res.chatTableReady) {
+          chatChannelsRef.current = res.channels;
           setChatChannels(res.channels);
           setChatMessages(res.messages);
           setChatCursors((prev) => ({ ...prev, ...res.cursors }));
           setAiTriageRuns(res.runs);
+          recordAndAlertIncomingChatMessages(res.messages, email, {
+            isInitialHydration: true,
+          });
         }
       })
       .catch(() => undefined);
-    const stopChatSub = subscribeLiveChat(pid, () => {
+
+    const stopChatSub = subscribeLiveChat(
+      pid,
+      () => {
+        void syncChatDelta(pid, email).then((added) => {
+          if (active && added === 0) {
+            void refreshLiveChat(pid, email);
+          }
+        });
+      },
+      {
+        accessToken,
+        onStatusChange: (nextState) => {
+          if (active) setChatConnectionState(nextState);
+        },
+      },
+    );
+
+    const handleWakeCatchup = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void syncChatDelta(pid, email);
       void refreshLiveChat(pid, email);
-    });
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        handleWakeCatchup();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleWakeCatchup);
+    window.addEventListener('online', handleWakeCatchup);
+
     return () => {
       active = false;
       stopChatSub();
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleWakeCatchup);
+      window.removeEventListener('online', handleWakeCatchup);
     };
-  }, [liveWorkspace?.projectId, liveSession?.user.email, refreshLiveChat]);
+  }, [
+    liveWorkspace?.projectId,
+    liveSession?.user.email,
+    liveSession?.access_token,
+    recordAndAlertIncomingChatMessages,
+    refreshLiveChat,
+    syncChatDelta,
+  ]);
+
+  // Smart foreground delta polling fallback (4s on chat screen or while reconnecting; 15s on other tabs)
+  useEffect(() => {
+    if (!liveWorkspace?.projectId || !chatTableReady || !isOnline) return;
+    const pid = liveWorkspace.projectId;
+    const email = liveSession?.user.email ?? null;
+    const intervalMs =
+      activeView === 'chat' || chatConnectionState !== 'live' ? 4000 : 15000;
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void syncChatDelta(pid, email);
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [
+    liveWorkspace?.projectId,
+    liveSession?.user.email,
+    chatTableReady,
+    isOnline,
+    activeView,
+    chatConnectionState,
+    syncChatDelta,
+  ]);
+
+  // Reconcile actual browser PushManager subscription with stored preference
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let active = true;
+    void getActiveBrowserPushEndpoint().then((endpoint) => {
+      if (!active) return;
+      const perm = getNotificationPermissionState();
+      setNotifPermission(perm);
+      setChatNotifPrefs((prev) => {
+        const nextPushActive = Boolean(endpoint) && perm === 'granted';
+        if (prev.webPushActive === nextPushActive) return prev;
+        const updated = {
+          ...prev,
+          webPushActive: nextPushActive,
+          browserAlertsEnabled: nextPushActive ? true : prev.browserAlertsEnabled,
+        };
+        saveChatNotificationPrefs(updated);
+        return updated;
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [liveWorkspace?.projectId, aiChatConfig.webPushEnabled]);
 
   useEffect(
     () => () => {
@@ -3542,6 +3815,173 @@ export default function Home() {
     return count;
   }, [chatChannels, chatMessages, chatCursors, chatActorAccess]);
 
+  useEffect(() => {
+    updateAppUnreadBadge(totalUnreadChatCount, APP_NAME);
+  }, [totalUnreadChatCount]);
+
+  const handleActiveChatChannelChange = useCallback((channelId: string) => {
+    activeChatChannelIdRef.current = channelId;
+  }, []);
+
+  const handleToggleChatSound = useCallback(() => {
+    setChatNotifPrefs((prev) => {
+      const next: ChatNotificationPrefs = {
+        ...prev,
+        soundEnabled: !prev.soundEnabled,
+      };
+      saveChatNotificationPrefs(next);
+      if (next.soundEnabled) {
+        playChatNotificationChime();
+      }
+      return next;
+    });
+  }, []);
+
+  const handleManualChatSync = useCallback(async () => {
+    if (!isCurrentProjectLive || !liveWorkspace || !chatTableReady) return;
+    await syncChatDelta(liveWorkspace.projectId, liveSession?.user.email);
+    await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
+  }, [
+    isCurrentProjectLive,
+    liveWorkspace,
+    chatTableReady,
+    liveSession,
+    syncChatDelta,
+    refreshLiveChat,
+  ]);
+
+  async function handleToggleChatNotifications() {
+    if (pushBusy) return;
+    const webPushReady = Boolean(
+      isCurrentProjectLive &&
+        liveWorkspace &&
+        liveSession?.user.email &&
+        aiChatConfig.webPushEnabled &&
+        aiChatConfig.webPushVapidPublicKey.trim() &&
+        isWebPushSupported(),
+    );
+
+    // If alerts are already on (and either push is already active or push is not configured), turn off cleanly
+    if (
+      chatNotifPrefs.browserAlertsEnabled &&
+      notifPermission === 'granted' &&
+      (chatNotifPrefs.webPushActive || !webPushReady)
+    ) {
+      setPushBusy(true);
+      try {
+        const oldEndpoint = await unsubscribeBrowserFromWebPush();
+        if (oldEndpoint && liveWorkspace && liveSession?.user.email) {
+          await deleteLivePushSubscription(
+            liveWorkspace.projectId,
+            liveSession.user.email,
+            oldEndpoint,
+          ).catch(() => undefined);
+        }
+        const next: ChatNotificationPrefs = {
+          ...chatNotifPrefs,
+          browserAlertsEnabled: false,
+          webPushActive: false,
+        };
+        setChatNotifPrefs(next);
+        saveChatNotificationPrefs(next);
+        setNotice('Sohbet masaüstü ve mobil push bildirimleri kapatıldı.');
+      } catch (err) {
+        setNotice(
+          `Bildirim kapatılırken hata oluştu: ${err instanceof Error ? err.message : 'bilinmeyen hata'}`,
+        );
+      } finally {
+        setPushBusy(false);
+      }
+      return;
+    }
+
+    setPushBusy(true);
+    try {
+      const perm = await requestChatNotificationPermission();
+      setNotifPermission(perm);
+      if (perm !== 'granted') {
+        setNotice(
+          perm === 'denied'
+            ? 'Tarayıcı bildirim izni engellenmiş. Adres çubuğundaki kilit simgesinden Bildirimler iznini açıp tekrar deneyin.'
+            : 'Bildirim izni verilmediği için sohbet uyarıları açılamadı.',
+        );
+        return;
+      }
+
+      if (webPushReady && liveWorkspace && liveSession?.user.email) {
+        const sub = await subscribeBrowserToWebPush(
+          aiChatConfig.webPushVapidPublicKey,
+        );
+        const saved = await upsertLivePushSubscription(
+          liveWorkspace.projectId,
+          liveSession.user.email,
+          sub,
+        );
+        const next: ChatNotificationPrefs = {
+          ...chatNotifPrefs,
+          browserAlertsEnabled: true,
+          webPushActive: saved.saved,
+        };
+        setChatNotifPrefs(next);
+        saveChatNotificationPrefs(next);
+        if (next.soundEnabled) playChatNotificationChime();
+        setNotice(
+          saved.missingTable
+            ? 'Tarayıcı bildirimleri açıldı; kilit ekranı mobil push için Supabase v1.6.0 push_subscriptions migrasyonunu çalıştırın.'
+            : 'Kilit ekranı mobil push ve anlık sohbet bildirimleri bu cihaz için etkinleştirildi.',
+        );
+        return;
+      }
+
+      const next: ChatNotificationPrefs = {
+        ...chatNotifPrefs,
+        browserAlertsEnabled: true,
+        webPushActive: false,
+      };
+      setChatNotifPrefs(next);
+      saveChatNotificationPrefs(next);
+      if (next.soundEnabled) playChatNotificationChime();
+      setNotice(
+        'Anlık tarayıcı sohbet bildirimleri açıldı. Telefon kilitliyken push için Yönetim → AI & Sohbet bölümünden VAPID anahtarını girebilirsiniz.',
+      );
+    } catch (err) {
+      setNotice(
+        `Bildirim aboneliği kurulamadı: ${err instanceof Error ? err.message : 'bilinmeyen hata'}`,
+      );
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleSendTestPush(
+    functionUrlOverride?: string,
+  ): Promise<{ ok: boolean; message: string }> {
+    if (!isCurrentProjectLive || !liveWorkspace || !liveSession?.access_token) {
+      return {
+        ok: false,
+        message: 'Test push yalnızca canlı Supabase oturumunda gönderilebilir.',
+      };
+    }
+    const res = await dispatchLiveChatPush({
+      functionUrl: functionUrlOverride || aiChatConfig.pushFunctionUrl,
+      accessToken: liveSession.access_token,
+      projectId: liveWorkspace.projectId,
+      testOnly: true,
+    });
+    if (res.ok) {
+      return {
+        ok: true,
+        message:
+          res.message ||
+          `Test push bildirimi ${res.sent ?? 0} kayıtlı cihaza iletildi.`,
+      };
+    }
+    return {
+      ok: false,
+      message: res.message || 'Test push bildirimi gönderilemedi.',
+    };
+  }
+
   const chatProjectContext = useMemo(
     () => ({
       project: {
@@ -3697,6 +4137,34 @@ export default function Home() {
         parsedManpower: input.parsedManpower ?? null,
         aiStatus: input.aiStatus ?? 'unprocessed',
       });
+      seenChatMessageIdsRef.current.add(created.id);
+      if (
+        created.createdAt &&
+        (!latestChatTimestampRef.current ||
+          created.createdAt > latestChatTimestampRef.current)
+      ) {
+        latestChatTimestampRef.current = created.createdAt;
+      }
+      setChatMessages((prev) =>
+        prev.some((m) => m.id === created.id) ? prev : [...prev, created],
+      );
+      void sendChatRealtimePing(liveWorkspace.projectId, {
+        channelId: input.channelId,
+        messageId: created.id,
+      });
+      if (
+        aiChatConfig.webPushEnabled &&
+        aiChatConfig.webPushVapidPublicKey.trim() &&
+        (input.messageType ?? 'text') === 'text'
+      ) {
+        void dispatchLiveChatPush({
+          functionUrl: aiChatConfig.pushFunctionUrl,
+          accessToken: liveSession?.access_token,
+          projectId: liveWorkspace.projectId,
+          channelId: input.channelId,
+          messageId: created.id,
+        });
+      }
       await refreshLiveChat(liveWorkspace.projectId, liveSession?.user.email);
       return created;
     }
@@ -6022,6 +6490,20 @@ export default function Home() {
               projectContext={chatProjectContext}
               isLive={isCurrentProjectLive}
               chatTableReady={chatTableReady}
+              connectionState={chatConnectionState}
+              initialChannelSlug={deepLinkChatChannelSlug}
+              onInitialChannelHandled={() => setDeepLinkChatChannelSlug('')}
+              notificationPrefs={chatNotifPrefs}
+              notificationPermission={notifPermission}
+              webPushConfigured={Boolean(
+                aiChatConfig.webPushEnabled &&
+                  aiChatConfig.webPushVapidPublicKey.trim(),
+              )}
+              pushBusy={pushBusy}
+              onToggleNotifications={handleToggleChatNotifications}
+              onToggleSound={handleToggleChatSound}
+              onManualSync={handleManualChatSync}
+              onActiveChannelChange={handleActiveChatChannelChange}
               canOpenAiSettings={
                 canRead('admin') && (!isCurrentProjectLive || liveIsAdmin)
               }
@@ -6114,9 +6596,11 @@ export default function Home() {
               aiTriageRuns={aiTriageRuns}
               chatTableReady={chatTableReady}
               supabaseAccessToken={liveSession?.access_token ?? null}
+              defaultPushFunctionUrl={defaultSupabaseFunctionUrl('send-chat-push')}
               onSaveAiChatConfig={handleSaveAiChatConfig}
               onSaveChatChannel={handleSaveChatChannel}
               onOpenChat={() => navigate('chat')}
+              onSendTestPush={handleSendTestPush}
             />
           ) : null}
         </div>

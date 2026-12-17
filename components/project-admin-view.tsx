@@ -9,6 +9,7 @@ import {
   CloudDownload,
   Download,
   ExternalLink,
+  Eye,
   FileSpreadsheet,
   FolderOpen,
   HardHat,
@@ -27,6 +28,7 @@ import {
   Search,
   Send,
   Settings2,
+  Shield,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
@@ -39,6 +41,7 @@ import {
   X,
 } from 'lucide-react';
 
+import { PermissionProfilesPanel } from '@/components/permission-profiles-panel';
 import { compressProjectCoverImage } from '@/components/project-hero-banner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -69,6 +72,20 @@ import {
 } from '@/lib/editor-access';
 import { formatAuditDate, formatDate, TEMPLATE_URL } from '@/lib/format';
 import {
+  ACCESS_LEVEL_META,
+  PERMISSION_MODULES,
+  PERMISSION_MODULE_IDS,
+  defaultModulesForAccessLevel,
+  normalizeAccessLevel,
+  normalizeModulePermissions,
+  summarizeModulePermissions,
+  type AccessLevel,
+  type ModulePermissionLevel,
+  type ModulePermissions,
+  type PermissionModuleId,
+  type PermissionProfile,
+} from '@/lib/permissions';
+import {
   COVER_FOCAL_POINTS,
   DEFAULT_HERO_EYEBROW,
   DEFAULT_HERO_SUBTITLE,
@@ -96,7 +113,12 @@ import {
 import type { LiveAllowedEditor } from '@/lib/supabase-live';
 import { cn } from '@/lib/utils';
 
-export type AdminTab = 'identity' | 'subcontractors' | 'team' | 'settings';
+export type AdminTab =
+  | 'identity'
+  | 'subcontractors'
+  | 'team'
+  | 'permissions'
+  | 'settings';
 
 type DisciplineOptionValue = '' | ApprovalRoleId | 'admin';
 
@@ -135,6 +157,10 @@ const DEMO_TEAM_MEMBERS: readonly LiveAllowedEditor[] = [
     roleKey: 'proje_muduru',
     roleTitle: 'Proje Müdürü',
     disciplineRole: 'project_manager',
+    accessLevel: 'admin',
+    permissionProfileId: 'admin',
+    modulePermissions: defaultModulesForAccessLevel('admin'),
+    companyName: '',
     createdAt: '2026-09-01T08:00:00Z',
   },
   {
@@ -144,24 +170,36 @@ const DEMO_TEAM_MEMBERS: readonly LiveAllowedEditor[] = [
     roleKey: 'saha_koordinatoru',
     roleTitle: 'Saha Koordinatörü',
     disciplineRole: 'site_coordinator',
+    accessLevel: 'editor',
+    permissionProfileId: 'editor',
+    modulePermissions: defaultModulesForAccessLevel('editor'),
+    companyName: '',
     createdAt: '2026-09-02T09:00:00Z',
   },
   {
     email: 'mekanik@example.com',
-    label: 'Mekanik Koordinatör',
+    label: 'Mekanik Alt Yüklenici Sorumlusu',
     isAdmin: false,
-    roleKey: 'mekanik_koordinator',
-    roleTitle: 'Mekanik Koordinatör',
+    roleKey: 'alt_yuklenici',
+    roleTitle: 'Alt Yüklenici / Taşeron Sorumlusu',
     disciplineRole: 'mechanical_coordinator',
+    accessLevel: 'subcontractor',
+    permissionProfileId: 'subcontractor',
+    modulePermissions: defaultModulesForAccessLevel('subcontractor'),
+    companyName: 'Örnek Mekanik Taşeron A.Ş.',
     createdAt: '2026-09-02T09:15:00Z',
   },
   {
     email: 'isveren@example.com',
     label: 'İşveren Temsilcisi',
     isAdmin: false,
-    roleKey: 'isveren',
-    roleTitle: 'İşveren',
-    disciplineRole: 'client',
+    roleKey: 'izleyici',
+    roleTitle: 'İzleyici / Danışman (Salt Okunur)',
+    disciplineRole: null,
+    accessLevel: 'viewer',
+    permissionProfileId: 'viewer',
+    modulePermissions: defaultModulesForAccessLevel('viewer'),
+    companyName: 'Örnek İşveren A.Ş.',
     createdAt: '2026-09-03T10:00:00Z',
   },
 ];
@@ -185,6 +223,10 @@ function getRoleBadgeClass(roleKey: string): string {
       return 'border-[#ecc3bc] bg-[#fff2ef] text-[#8f3325]';
     case 'tedarik_ihale':
       return 'border-[#cad9b8] bg-[#f4f9ee] text-[#3d5b24]';
+    case 'alt_yuklenici':
+      return 'border-[#edd29f] bg-[#fff7e4] text-[#8d5c16]';
+    case 'izleyici':
+      return 'border-[#bfd6ea] bg-[#eef6fc] text-[#1f527d]';
     default:
       return 'border-[#d4dfda] bg-[#f4f7f6] text-[#38524b]';
   }
@@ -208,6 +250,7 @@ export function ProjectAdminView({
   myRoleTitle,
   allowedEditors,
   editorsLoading,
+  permissionProfiles,
   roleLockConfig,
   dailyWebhookConfig,
   clientExecutiveMode,
@@ -217,6 +260,8 @@ export function ProjectAdminView({
   syncingOffline,
   archiveBusy,
   onSaveProfile,
+  onSavePermissionProfiles,
+  onSyncPermissionProfileMembers,
   onRefreshEditors,
   onAddEditor,
   onUpdateEditorRole,
@@ -256,6 +301,7 @@ export function ProjectAdminView({
   myRoleTitle?: string;
   allowedEditors: LiveAllowedEditor[];
   editorsLoading: boolean;
+  permissionProfiles: PermissionProfile[];
   roleLockConfig: RoleLockConfig;
   dailyWebhookConfig: DailyWebhookConfig;
   clientExecutiveMode: boolean;
@@ -265,6 +311,12 @@ export function ProjectAdminView({
   syncingOffline: boolean;
   archiveBusy: boolean;
   onSaveProfile: (next: ProjectProfile) => Promise<void> | void;
+  onSavePermissionProfiles: (
+    next: PermissionProfile[],
+  ) => Promise<void> | void;
+  onSyncPermissionProfileMembers?: (
+    profile: PermissionProfile,
+  ) => Promise<{ updatedCount: number }>;
   onRefreshEditors?: () => Promise<void>;
   onAddEditor: (input: {
     email: string;
@@ -273,14 +325,23 @@ export function ProjectAdminView({
     roleKey: string;
     roleTitle: string;
     disciplineRole: ApprovalRoleId | 'admin' | null;
+    accessLevel?: AccessLevel;
+    permissionProfileId?: string;
+    modulePermissions?: ModulePermissions | null;
+    companyName?: string;
   }) => Promise<void>;
   onUpdateEditorRole: (
     email: string,
     patch: {
       label: string;
+      isAdmin?: boolean;
       roleKey: string;
       roleTitle: string;
       disciplineRole: ApprovalRoleId | 'admin' | null;
+      accessLevel?: AccessLevel;
+      permissionProfileId?: string;
+      modulePermissions?: ModulePermissions | null;
+      companyName?: string;
     },
   ) => Promise<void>;
   onToggleAdmin: (editor: LiveAllowedEditor) => Promise<void>;
@@ -300,11 +361,11 @@ export function ProjectAdminView({
   onArchiveDocumentsToDrive?: () => void;
   onResetDemo?: () => void;
 }) {
-  // Auto-load allowed editors when switching to Team tab in live admin mode
+  // Auto-load allowed editors when switching to Team or Permissions tab in live admin mode
   const editorsRequestedRef = useRef(false);
   useEffect(() => {
     if (
-      activeTab === 'team' &&
+      (activeTab === 'team' || activeTab === 'permissions') &&
       isLive &&
       isAdmin &&
       onRefreshEditors &&
@@ -556,6 +617,10 @@ export function ProjectAdminView({
   ]);
   const activeTeamList = isLive ? allowedEditors : demoTeam;
   const canManageTeam = isLive ? isAdmin : canEdit;
+  const profileById = useMemo(
+    () => new Map(permissionProfiles.map((p) => [p.id, p])),
+    [permissionProfiles],
+  );
 
   const [newEmail, setNewEmail] = useState('');
   const [newLabel, setNewLabel] = useState('');
@@ -564,7 +629,8 @@ export function ProjectAdminView({
   const [newCustomRoleTitle, setNewCustomRoleTitle] = useState('');
   const [newDisciplineRole, setNewDisciplineRole] =
     useState<DisciplineOptionValue>(defaultAddRole.defaultDisciplineRole ?? '');
-  const [newIsAdmin, setNewIsAdmin] = useState(false);
+  const [newProfileId, setNewProfileId] = useState<string>('editor');
+  const [newCompanyName, setNewCompanyName] = useState('');
 
   const [editingMemberEmail, setEditingMemberEmail] = useState<string | null>(
     null,
@@ -575,6 +641,11 @@ export function ProjectAdminView({
   const [editCustomTitle, setEditCustomTitle] = useState('');
   const [editDisciplineRole, setEditDisciplineRole] =
     useState<DisciplineOptionValue>('');
+  const [editProfileId, setEditProfileId] = useState<string>('editor');
+  const [editCompanyName, setEditCompanyName] = useState('');
+  const [editCustomOverride, setEditCustomOverride] = useState(false);
+  const [editModuleOverrides, setEditModuleOverrides] =
+    useState<ModulePermissions>(() => defaultModulesForAccessLevel('editor'));
 
   const [teamBusy, setTeamBusy] = useState(false);
   const [teamBusyEmail, setTeamBusyEmail] = useState<string | null>(null);
@@ -598,11 +669,37 @@ export function ProjectAdminView({
     [activeTeamList],
   );
 
+  const selectedNewProfile =
+    profileById.get(newProfileId) ?? profileById.get('editor');
+  const newIsAdmin = selectedNewProfile?.baseLevel === 'admin';
+  const newIsViewer = selectedNewProfile?.baseLevel === 'viewer';
+
+  const selectedEditProfile =
+    profileById.get(editProfileId) ?? profileById.get('editor');
+  const editIsAdmin = selectedEditProfile?.baseLevel === 'admin';
+  const editIsViewer = selectedEditProfile?.baseLevel === 'viewer';
+
   function handleSelectNewRole(roleKey: PredefinedEditorRoleKey) {
     setNewRoleKey(roleKey);
     const preset = resolveEditorRole(roleKey);
     if (roleKey !== 'diger') {
       setNewDisciplineRole(preset.defaultDisciplineRole ?? '');
+      if (preset.defaultAccessLevel === 'subcontractor') {
+        setNewProfileId('subcontractor');
+      } else if (preset.defaultAccessLevel === 'viewer') {
+        setNewProfileId('viewer');
+        setNewDisciplineRole('');
+      } else if (newProfileId === 'viewer' || newProfileId === 'subcontractor') {
+        setNewProfileId('editor');
+      }
+    }
+  }
+
+  function handleSelectNewProfile(nextId: string) {
+    setNewProfileId(nextId);
+    const chosen = profileById.get(nextId);
+    if (chosen?.baseLevel === 'viewer') {
+      setNewDisciplineRole('');
     }
   }
 
@@ -619,9 +716,20 @@ export function ProjectAdminView({
       newRoleKey === 'diger'
         ? newCustomRoleTitle.trim() || 'Saha Görevlisi'
         : preset.roleTitle;
-    const resolvedDiscipline: ApprovalRoleId | 'admin' | null = newIsAdmin
+    const chosenProfile = profileById.get(newProfileId);
+    const nextIsAdmin = chosenProfile?.baseLevel === 'admin';
+    const nextAccessLevel: AccessLevel = nextIsAdmin
+      ? 'admin'
+      : chosenProfile?.baseLevel ?? 'editor';
+    const nextModules = nextIsAdmin
+      ? defaultModulesForAccessLevel('admin')
+      : normalizeModulePermissions(chosenProfile?.modules, nextAccessLevel);
+    const resolvedDiscipline: ApprovalRoleId | 'admin' | null = nextIsAdmin
       ? newDisciplineRole || 'admin'
-      : newDisciplineRole || null;
+      : nextAccessLevel === 'viewer'
+        ? null
+        : newDisciplineRole || null;
+    const cleanCompany = newCompanyName.trim();
 
     setTeamError(null);
     setTeamFeedback(null);
@@ -631,19 +739,27 @@ export function ProjectAdminView({
         await onAddEditor({
           email: normalized,
           label: newLabel.trim(),
-          isAdmin: newIsAdmin,
+          isAdmin: nextIsAdmin,
           roleKey: newRoleKey,
           roleTitle: resolvedTitle,
           disciplineRole: resolvedDiscipline,
+          accessLevel: nextAccessLevel,
+          permissionProfileId: nextIsAdmin ? 'admin' : newProfileId,
+          modulePermissions: nextIsAdmin ? null : nextModules,
+          companyName: cleanCompany,
         });
       } else {
         const entry: LiveAllowedEditor = {
           email: normalized,
           label: newLabel.trim() || resolvedTitle,
-          isAdmin: newIsAdmin,
+          isAdmin: nextIsAdmin,
           roleKey: newRoleKey,
           roleTitle: resolvedTitle,
           disciplineRole: resolvedDiscipline,
+          accessLevel: nextAccessLevel,
+          permissionProfileId: nextIsAdmin ? 'admin' : newProfileId,
+          modulePermissions: nextModules,
+          companyName: cleanCompany,
           createdAt: new Date().toISOString(),
         };
         setDemoTeam((cur) => [
@@ -672,8 +788,11 @@ export function ProjectAdminView({
       setNewRoleKey('saha_gorevlisi');
       setNewCustomRoleTitle('');
       setNewDisciplineRole(defaultAddRole.defaultDisciplineRole ?? '');
-      setNewIsAdmin(false);
-      setTeamFeedback(`${normalized} (${resolvedTitle}) ekibe eklendi.`);
+      setNewProfileId('editor');
+      setNewCompanyName('');
+      setTeamFeedback(
+        `${normalized} (${chosenProfile?.name ?? ACCESS_LEVEL_META[nextAccessLevel].shortLabel}) ekibe eklendi.`,
+      );
     } catch (error) {
       setTeamError(
         error instanceof Error ? error.message : 'Ekip üyesi eklenemedi.',
@@ -685,13 +804,63 @@ export function ProjectAdminView({
 
   function startEditingMember(editor: LiveAllowedEditor) {
     const inferred = inferRoleKeyFromTitle(editor.roleKey, editor.roleTitle);
+    const accessLevel = normalizeAccessLevel(editor.accessLevel, editor.isAdmin);
+    const assignedProfileId = editor.isAdmin
+      ? 'admin'
+      : editor.permissionProfileId && profileById.has(editor.permissionProfileId)
+        ? editor.permissionProfileId
+        : accessLevel;
+    const assignedProfile = profileById.get(assignedProfileId);
+    const effectiveModules = normalizeModulePermissions(
+      editor.modulePermissions ?? assignedProfile?.modules,
+      accessLevel,
+    );
+    const hasOverride =
+      !editor.isAdmin &&
+      Boolean(assignedProfile) &&
+      PERMISSION_MODULE_IDS.some(
+        (id) => effectiveModules[id] !== assignedProfile?.modules[id],
+      );
+
     setEditingMemberEmail(editor.email);
     setEditLabel(editor.label);
     setEditRoleKey(inferred);
     setEditCustomTitle(inferred === 'diger' ? editor.roleTitle : '');
-    setEditDisciplineRole(editor.disciplineRole ?? '');
+    setEditDisciplineRole(
+      accessLevel === 'viewer' ? '' : (editor.disciplineRole ?? ''),
+    );
+    setEditProfileId(assignedProfileId);
+    setEditCompanyName(editor.companyName ?? '');
+    setEditCustomOverride(hasOverride);
+    setEditModuleOverrides(effectiveModules);
     setTeamError(null);
     setTeamFeedback(null);
+  }
+
+  function handleEditProfileChange(nextId: string) {
+    setEditProfileId(nextId);
+    const chosen = profileById.get(nextId);
+    if (chosen) {
+      setEditModuleOverrides({ ...chosen.modules });
+      if (chosen.baseLevel === 'viewer') {
+        setEditDisciplineRole('');
+      }
+      if (chosen.baseLevel === 'admin') {
+        setEditCustomOverride(false);
+      }
+    }
+  }
+
+  function handleEditOverrideModule(
+    moduleId: PermissionModuleId,
+    level: ModulePermissionLevel,
+  ) {
+    const baseLevel = selectedEditProfile?.baseLevel ?? 'editor';
+    if (baseLevel === 'admin') return;
+    if (baseLevel === 'viewer' && level === 'edit') return;
+    const modMeta = PERMISSION_MODULES.find((m) => m.id === moduleId);
+    if (modMeta && !modMeta.allowEdit && level === 'edit') return;
+    setEditModuleOverrides((prev) => ({ ...prev, [moduleId]: level }));
   }
 
   async function saveEditingMember(editor: LiveAllowedEditor) {
@@ -701,8 +870,34 @@ export function ProjectAdminView({
       editRoleKey === 'diger'
         ? editCustomTitle.trim() || 'Saha Görevlisi'
         : preset.roleTitle;
+    const chosenProfile = profileById.get(editProfileId);
+    const nextIsAdmin = chosenProfile?.baseLevel === 'admin';
+
+    if (editor.isAdmin && !nextIsAdmin && isLive) {
+      const check = canMutateEditorEntry(
+        activeTeamList,
+        editor.email,
+        currentUserEmail,
+        'demote',
+      );
+      if (!check.allowed) {
+        setTeamError(check.reason ?? 'Bu yönetici yetkisi düşürülemez.');
+        return;
+      }
+    }
+
+    const nextAccessLevel: AccessLevel = nextIsAdmin
+      ? 'admin'
+      : chosenProfile?.baseLevel ?? 'editor';
+    const nextModules = nextIsAdmin
+      ? defaultModulesForAccessLevel('admin')
+      : normalizeModulePermissions(
+          editCustomOverride ? editModuleOverrides : chosenProfile?.modules,
+          nextAccessLevel,
+        );
     const resolvedDiscipline: ApprovalRoleId | 'admin' | null =
-      editDisciplineRole || null;
+      nextAccessLevel === 'viewer' ? null : editDisciplineRole || null;
+    const cleanCompany = editCompanyName.trim();
 
     setTeamError(null);
     setTeamFeedback(null);
@@ -711,9 +906,14 @@ export function ProjectAdminView({
       if (isLive) {
         await onUpdateEditorRole(editor.email, {
           label: editLabel.trim(),
+          isAdmin: nextIsAdmin,
           roleKey: editRoleKey,
           roleTitle: resolvedTitle,
           disciplineRole: resolvedDiscipline,
+          accessLevel: nextAccessLevel,
+          permissionProfileId: nextIsAdmin ? 'admin' : editProfileId,
+          modulePermissions: nextIsAdmin ? null : nextModules,
+          companyName: cleanCompany,
         });
       } else {
         setDemoTeam((cur) =>
@@ -722,16 +922,23 @@ export function ProjectAdminView({
               ? {
                   ...item,
                   label: editLabel.trim(),
+                  isAdmin: nextIsAdmin,
                   roleKey: editRoleKey,
                   roleTitle: resolvedTitle,
                   disciplineRole: resolvedDiscipline,
+                  accessLevel: nextAccessLevel,
+                  permissionProfileId: nextIsAdmin ? 'admin' : editProfileId,
+                  modulePermissions: nextModules,
+                  companyName: cleanCompany,
                 }
               : item,
           ),
         );
       }
       setEditingMemberEmail(null);
-      setTeamFeedback(`${editor.email} görevi güncellendi.`);
+      setTeamFeedback(
+        `${editor.email} (${chosenProfile?.name ?? ACCESS_LEVEL_META[nextAccessLevel].shortLabel}) güncellendi.`,
+      );
     } catch (error) {
       setTeamError(
         error instanceof Error ? error.message : 'Görev güncellenemedi.',
@@ -751,11 +958,18 @@ export function ProjectAdminView({
         await onToggleAdmin(editor);
       } else {
         setDemoTeam((cur) =>
-          cur.map((item) =>
-            item.email === editor.email
-              ? { ...item, isAdmin: !item.isAdmin }
-              : item,
-          ),
+          cur.map((item) => {
+            if (item.email !== editor.email) return item;
+            const nextAdmin = !item.isAdmin;
+            const nextLevel: AccessLevel = nextAdmin ? 'admin' : 'editor';
+            return {
+              ...item,
+              isAdmin: nextAdmin,
+              accessLevel: nextLevel,
+              permissionProfileId: nextLevel,
+              modulePermissions: defaultModulesForAccessLevel(nextLevel),
+            };
+          }),
         );
       }
     } catch (error) {
@@ -786,6 +1000,46 @@ export function ProjectAdminView({
     } finally {
       setTeamBusyEmail(null);
     }
+  }
+
+  async function handleSyncProfileMembers(
+    profileItem: PermissionProfile,
+  ): Promise<{ updatedCount: number }> {
+    if (isLive && onSyncPermissionProfileMembers) {
+      return onSyncPermissionProfileMembers(profileItem);
+    }
+    let updatedCount = 0;
+    setDemoTeam((cur) =>
+      cur.map((member) => {
+        if (member.isAdmin) return member;
+        const pid =
+          member.permissionProfileId ||
+          normalizeAccessLevel(member.accessLevel, false);
+        if (pid !== profileItem.id) return member;
+        updatedCount += 1;
+        return {
+          ...member,
+          accessLevel: profileItem.baseLevel,
+          modulePermissions: normalizeModulePermissions(
+            profileItem.modules,
+            profileItem.baseLevel,
+          ),
+          disciplineRole:
+            profileItem.baseLevel === 'viewer' ? null : member.disciplineRole,
+        };
+      }),
+    );
+    return { updatedCount };
+  }
+
+  function handleJumpToTeamMember(email: string) {
+    const target = activeTeamList.find(
+      (item) => normalizeEditorEmail(item.email) === normalizeEditorEmail(email),
+    );
+    if (target) {
+      startEditingMember(target);
+    }
+    onTabChange('team');
   }
 
   async function handleToggleRoleLock(enforced: boolean) {
@@ -968,6 +1222,12 @@ export function ProjectAdminView({
       label: 'Ekip & Görevli Atama',
       icon: Users,
       badge: activeTeamList.length,
+    },
+    {
+      id: 'permissions',
+      label: 'İzin Profilleri',
+      icon: Shield,
+      badge: permissionProfiles.length,
     },
     { id: 'settings', label: 'Portal Ayarları & Entegrasyon', icon: Settings2 },
   ];
@@ -2133,6 +2393,14 @@ export function ProjectAdminView({
       {/* ================================================================= */}
       {activeTab === 'team' ? (
         <div className="space-y-5">
+          <datalist id="admin-team-subcontractors-list">
+            {profile.subcontractors.map((sub) => (
+              <option key={sub.id} value={sub.companyName}>
+                {sub.companyName}
+              </option>
+            ))}
+          </datalist>
+
           {teamFeedback ? (
             <div className="flex items-center justify-between gap-2 rounded-xl border border-[#b9dbc9] bg-[#ecf8f2] px-4 py-2.5 text-xs font-semibold text-[#1f5c4a]">
               <span>{teamFeedback}</span>
@@ -2163,39 +2431,51 @@ export function ProjectAdminView({
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h3 className="text-base font-bold text-[#18352e]">
-                  Proje Ekibi, Yetkili Kişiler &amp; Görevli Atama
+                  Proje Ekibi, Yetkili Kişiler &amp; İzin Profili Atama
                 </h3>
                 <p className="mt-0.5 text-xs text-[#5d736c]">
                   {isLive
-                    ? 'Google OAuth erişim listesi, şantiye görev unvanları ve 4-disiplin imza yetkileri tek merkezden yönetilir.'
-                    : 'Demo modunda yerel örnek şantiye organizasyonu üzerinde görevli ekleme ve disiplin atamasını deneyebilirsiniz.'}
+                    ? 'Google OAuth erişim listesi, izin profilleri (Yönetici / Düzenleyici / Alt Yüklenici / İzleyici) ve 4-disiplin imza yetkileri tek merkezden yönetilir.'
+                    : 'Demo modunda yerel örnek şantiye organizasyonu üzerinde izin profili, taşeron firma ve görevli atamasını deneyebilirsiniz.'}
                 </p>
               </div>
-              {isLive && isAdmin && onRefreshEditors ? (
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={editorsLoading}
-                  onClick={() => void onRefreshEditors()}
-                  className="h-8 gap-1.5 text-xs"
+                  onClick={() => onTabChange('permissions')}
+                  className="h-8 gap-1.5 border-[#c6dcd2] bg-[#f5faf7] text-xs font-bold text-[#1f5c4a] hover:bg-[#e8f4ee]"
                 >
-                  <RefreshCw
-                    className={cn(
-                      'h-3.5 w-3.5',
-                      editorsLoading && 'animate-spin',
-                    )}
-                  />
-                  Listeyi Yenile
+                  <Shield className="h-3.5 w-3.5" />
+                  İzin Profilleri &amp; Denetim
                 </Button>
-              ) : null}
+                {isLive && isAdmin && onRefreshEditors ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={editorsLoading}
+                    onClick={() => void onRefreshEditors()}
+                    className="h-8 gap-1.5 text-xs"
+                  >
+                    <RefreshCw
+                      className={cn(
+                        'h-3.5 w-3.5',
+                        editorsLoading && 'animate-spin',
+                      )}
+                    />
+                    Listeyi Yenile
+                  </Button>
+                ) : null}
+              </div>
             </div>
 
             {isLive && !isAdmin ? (
               <div className="mt-4 rounded-xl border border-[#edd29f] bg-[#fffaf0] p-4 text-xs text-[#7c5114]">
                 <p className="font-bold">
-                  Yetkili ekip ekleme/çıkarma yalnızca Yönetici (`is_admin`)
-                  hesaplara açıktır.
+                  Ekip üyesi ekleme, çıkarma ve izin profili değişikliği
+                  yalnızca Yönetici hesaplarına açıktır.
                 </p>
                 <p className="mt-1">
                   Aktif hesabınız:{' '}
@@ -2203,210 +2483,324 @@ export function ProjectAdminView({
                   {myRoleTitle ? ` · Görev: ${myRoleTitle}` : ''}
                 </p>
               </div>
-            ) : (
-              <>
-                {/* Add New Member Form */}
-                <form
-                  onSubmit={(e) => void handleSubmitNewMember(e)}
-                  className="mt-4 space-y-3 rounded-xl border border-[#dce7e2] bg-[#f8fbf9] p-4"
-                >
+            ) : canManageTeam ? (
+              /* Add New Member Form */
+              <form
+                onSubmit={(e) => void handleSubmitNewMember(e)}
+                className="mt-4 space-y-3 rounded-xl border border-[#dce7e2] bg-[#f8fbf9] p-4"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="flex items-center gap-1.5 text-xs font-bold text-[#18352e]">
                     <UserPlus className="h-3.5 w-3.5 text-[#236b58]" />
-                    Yeni Görevli / Yetkili Ekle
+                    Yeni Görevli / Alt Yüklenici / İzleyici Ekle
                   </p>
-                  <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
-                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                      <span>Google E-posta *</span>
-                      <input
-                        type="email"
-                        required
-                        placeholder="muhendis@firma.com"
-                        value={newEmail}
-                        onChange={(e) => setNewEmail(e.target.value)}
-                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
-                      />
-                    </label>
-                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                      <span>Ad Soyad / Etiket</span>
-                      <input
-                        type="text"
-                        placeholder="Örn: Saha Mühendisi"
-                        value={newLabel}
-                        onChange={(e) => setNewLabel(e.target.value)}
-                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
-                      />
-                    </label>
-                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                      <span>Şantiye Görevi / Unvanı</span>
-                      <select
-                        value={newRoleKey}
-                        onChange={(e) =>
-                          handleSelectNewRole(
-                            e.target.value as PredefinedEditorRoleKey,
-                          )
-                        }
-                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
-                      >
-                        {PREDEFINED_EDITOR_ROLES.map((role) => (
-                          <option key={role.key} value={role.key}>
-                            {role.title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                      <span>4-Disiplin İmza Yetkisi</span>
-                      <select
-                        value={newDisciplineRole}
-                        onChange={(e) =>
-                          setNewDisciplineRole(
-                            e.target.value as DisciplineOptionValue,
-                          )
-                        }
-                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
-                      >
-                        {DISCIPLINE_OPTIONS.map((opt) => (
+                  {selectedNewProfile ? (
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold',
+                        ACCESS_LEVEL_META[selectedNewProfile.baseLevel]
+                          .badgeClass,
+                      )}
+                    >
+                      {newIsViewer ? (
+                        <Eye className="h-2.5 w-2.5" />
+                      ) : (
+                        <ShieldCheck className="h-2.5 w-2.5" />
+                      )}
+                      {selectedNewProfile.name}
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+                  <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>Google E-posta *</span>
+                    <input
+                      type="email"
+                      required
+                      placeholder="muhendis@firma.com"
+                      value={newEmail}
+                      onChange={(e) => setNewEmail(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>Ad Soyad / Etiket</span>
+                    <input
+                      type="text"
+                      placeholder="Örn: Saha Mühendisi"
+                      value={newLabel}
+                      onChange={(e) => setNewLabel(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>İzin Profili (Erişim Seviyesi) *</span>
+                    <select
+                      value={newProfileId}
+                      onChange={(e) => handleSelectNewProfile(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs font-semibold text-[#18352e]"
+                    >
+                      {permissionProfiles.map((prof) => (
+                        <option key={prof.id} value={prof.id}>
+                          {prof.name} (
+                          {ACCESS_LEVEL_META[prof.baseLevel].shortLabel})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>Şantiye Görevi / Unvanı</span>
+                    <select
+                      value={newRoleKey}
+                      onChange={(e) =>
+                        handleSelectNewRole(
+                          e.target.value as PredefinedEditorRoleKey,
+                        )
+                      }
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                    >
+                      {PREDEFINED_EDITOR_ROLES.map((role) => (
+                        <option key={role.key} value={role.key}>
+                          {role.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>Firma / Alt Yüklenici (Opsiyonel)</span>
+                    <input
+                      type="text"
+                      list="admin-team-subcontractors-list"
+                      placeholder="Örn: Mekanik Taşeron A.Ş. veya İşveren"
+                      value={newCompanyName}
+                      onChange={(e) => setNewCompanyName(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                    />
+                  </label>
+                  <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>4-Disiplin İmza Yetkisi</span>
+                    <select
+                      disabled={newIsViewer}
+                      value={newIsViewer ? '' : newDisciplineRole}
+                      onChange={(e) =>
+                        setNewDisciplineRole(
+                          e.target.value as DisciplineOptionValue,
+                        )
+                      }
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs disabled:bg-[#f2f6f4] disabled:text-[#7c8f88]"
+                    >
+                      {newIsViewer ? (
+                        <option value="">
+                          Salt Okunur İzleyici (İmza Yetkisi Yok)
+                        </option>
+                      ) : (
+                        DISCIPLINE_OPTIONS.map((opt) => (
                           <option key={opt.value || 'auto'} value={opt.value}>
                             {opt.label}
                           </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-                  {newRoleKey === 'diger' ? (
-                    <label className="block max-w-sm space-y-1 text-xs font-semibold text-[#2b4941]">
-                      <span>Özel Görev Unvanı</span>
-                      <input
-                        type="text"
-                        placeholder="Örn: BIM Koordinatörü"
-                        value={newCustomRoleTitle}
-                        onChange={(e) => setNewCustomRoleTitle(e.target.value)}
-                        className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
-                      />
-                    </label>
-                  ) : null}
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold text-[#2b4941]">
-                      <input
-                        type="checkbox"
-                        checked={newIsAdmin}
-                        onChange={(e) => setNewIsAdmin(e.target.checked)}
-                        className="h-4 w-4 accent-[#236b58]"
-                      />
-                      <span>
-                        Yönetici (Admin) yetkisi ver — ekip ve ayarları
-                        yönetebilir
-                      </span>
-                    </label>
-                    <Button
-                      type="submit"
-                      size="sm"
-                      disabled={teamBusy}
-                      className="h-9 gap-1.5 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1a5243]"
+                        ))
+                      )}
+                    </select>
+                  </label>
+                </div>
+
+                {newRoleKey === 'diger' ? (
+                  <label className="block max-w-sm space-y-1 text-xs font-semibold text-[#2b4941]">
+                    <span>Özel Görev Unvanı</span>
+                    <input
+                      type="text"
+                      placeholder="Örn: BIM Koordinatörü"
+                      value={newCustomRoleTitle}
+                      onChange={(e) => setNewCustomRoleTitle(e.target.value)}
+                      className="h-9 w-full rounded-lg border border-[#d6e1dc] bg-white px-3 text-xs"
+                    />
+                  </label>
+                ) : null}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <p className="text-[11px] text-[#556f66]">
+                    {selectedNewProfile
+                      ? `${selectedNewProfile.description}`
+                      : 'Kişi seçilen izin profilindeki modül yetkileriyle oturum açar.'}
+                    {newIsAdmin
+                      ? ' (Yönetici profili ekip & izin yönetimi yetkisi verir.)'
+                      : ''}
+                  </p>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={teamBusy}
+                    className="h-9 gap-1.5 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1a5243]"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    {teamBusy ? 'Ekleniyor…' : 'Ekibe Ekle'}
+                  </Button>
+                </div>
+              </form>
+            ) : null}
+
+            {/* Member List (visible to admins for management, and read-only to other project members) */}
+            <div className="mt-4 space-y-2.5">
+              {editorsLoading && isLive ? (
+                <p className="py-4 text-center text-xs text-[#5d736c]">
+                  Yetkili listesi yükleniyor…
+                </p>
+              ) : sortedTeam.length === 0 ? (
+                <p className="py-4 text-center text-xs text-[#5d736c]">
+                  Henüz kayıtlı ekip üyesi bulunmuyor.
+                </p>
+              ) : (
+                sortedTeam.map((editor) => {
+                  const isEditing =
+                    canManageTeam && editingMemberEmail === editor.email;
+                  const isBusy = teamBusyEmail === editor.email;
+                  const accessLevel = normalizeAccessLevel(
+                    editor.accessLevel,
+                    editor.isAdmin,
+                  );
+                  const assignedProfileId = editor.isAdmin
+                    ? 'admin'
+                    : editor.permissionProfileId || accessLevel;
+                  const assignedProfile = profileById.get(assignedProfileId);
+                  const effectiveModules = normalizeModulePermissions(
+                    editor.modulePermissions ?? assignedProfile?.modules,
+                    accessLevel,
+                  );
+                  const modSummary =
+                    summarizeModulePermissions(effectiveModules);
+                  const hasCustomOverride =
+                    !editor.isAdmin &&
+                    Boolean(assignedProfile) &&
+                    PERMISSION_MODULE_IDS.some(
+                      (id) =>
+                        effectiveModules[id] !== assignedProfile?.modules[id],
+                    );
+
+                  const mutationGuard: {
+                    allowed: boolean;
+                    reason?: string;
+                  } = isLive
+                    ? canMutateEditorEntry(
+                        activeTeamList,
+                        editor.email,
+                        currentUserEmail,
+                        'delete',
+                      )
+                    : { allowed: true };
+                  const demoteGuard: {
+                    allowed: boolean;
+                    reason?: string;
+                  } = isLive
+                    ? canMutateEditorEntry(
+                        activeTeamList,
+                        editor.email,
+                        currentUserEmail,
+                        'demote',
+                      )
+                    : { allowed: true };
+
+                  return (
+                    <div
+                      key={editor.email}
+                      className="rounded-xl border border-[#dce7e2] bg-[#fcfefd] p-3.5"
                     >
-                      <UserPlus className="h-3.5 w-3.5" />
-                      {teamBusy ? 'Ekleniyor…' : 'Ekibe Ekle'}
-                    </Button>
-                  </div>
-                </form>
-
-                {/* Member List */}
-                <div className="mt-4 space-y-2.5">
-                  {editorsLoading && isLive ? (
-                    <p className="py-4 text-center text-xs text-[#5d736c]">
-                      Yetkili listesi yükleniyor…
-                    </p>
-                  ) : sortedTeam.length === 0 ? (
-                    <p className="py-4 text-center text-xs text-[#5d736c]">
-                      Henüz kayıtlı ekip üyesi bulunmuyor.
-                    </p>
-                  ) : (
-                    sortedTeam.map((editor) => {
-                      const isEditing = editingMemberEmail === editor.email;
-                      const isBusy = teamBusyEmail === editor.email;
-                      const mutationGuard: {
-                        allowed: boolean;
-                        reason?: string;
-                      } = isLive
-                        ? canMutateEditorEntry(
-                            activeTeamList,
-                            editor.email,
-                            currentUserEmail,
-                            'delete',
-                          )
-                        : { allowed: true };
-                      const demoteGuard: {
-                        allowed: boolean;
-                        reason?: string;
-                      } = isLive
-                        ? canMutateEditorEntry(
-                            activeTeamList,
-                            editor.email,
-                            currentUserEmail,
-                            'demote',
-                          )
-                        : { allowed: true };
-
-                      return (
-                        <div
-                          key={editor.email}
-                          className="rounded-xl border border-[#dce7e2] bg-[#fcfefd] p-3.5"
-                        >
-                          {isEditing ? (
-                            <div className="space-y-3">
-                              <div className="grid gap-2.5 md:grid-cols-3">
-                                <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                                  <span>Ad Soyad / Etiket</span>
-                                  <input
-                                    type="text"
-                                    value={editLabel}
-                                    onChange={(e) =>
-                                      setEditLabel(e.target.value)
+                      {isEditing ? (
+                        <div className="space-y-3">
+                          <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
+                            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                              <span>Ad Soyad / Etiket</span>
+                              <input
+                                type="text"
+                                value={editLabel}
+                                onChange={(e) => setEditLabel(e.target.value)}
+                                className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
+                              />
+                            </label>
+                            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                              <span>İzin Profili</span>
+                              <select
+                                value={editProfileId}
+                                disabled={editor.isAdmin && !demoteGuard.allowed}
+                                onChange={(e) =>
+                                  handleEditProfileChange(e.target.value)
+                                }
+                                className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs font-semibold disabled:bg-[#f2f6f4]"
+                              >
+                                {permissionProfiles.map((prof) => (
+                                  <option key={prof.id} value={prof.id}>
+                                    {prof.name} (
+                                    {
+                                      ACCESS_LEVEL_META[prof.baseLevel]
+                                        .shortLabel
                                     }
-                                    className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
-                                  />
-                                </label>
-                                <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                                  <span>Şantiye Görevi</span>
-                                  <select
-                                    value={editRoleKey}
-                                    onChange={(e) =>
-                                      setEditRoleKey(
-                                        e.target.value as PredefinedEditorRoleKey,
-                                      )
-                                    }
-                                    className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
-                                  >
-                                    {PREDEFINED_EDITOR_ROLES.map((role) => (
-                                      <option key={role.key} value={role.key}>
-                                        {role.title}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
-                                <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
-                                  <span>4-Disiplin İmza Yetkisi</span>
-                                  <select
-                                    value={editDisciplineRole}
-                                    onChange={(e) =>
-                                      setEditDisciplineRole(
-                                        e.target.value as DisciplineOptionValue,
-                                      )
-                                    }
-                                    className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
-                                  >
-                                    {DISCIPLINE_OPTIONS.map((opt) => (
-                                      <option
-                                        key={opt.value || 'auto'}
-                                        value={opt.value}
-                                      >
-                                        {opt.label}
-                                      </option>
-                                    ))}
-                                  </select>
-                                </label>
-                              </div>
-                              {editRoleKey === 'diger' ? (
+                                    )
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                              <span>Firma / Alt Yüklenici</span>
+                              <input
+                                type="text"
+                                list="admin-team-subcontractors-list"
+                                placeholder="Firma adı (opsiyonel)"
+                                value={editCompanyName}
+                                onChange={(e) =>
+                                  setEditCompanyName(e.target.value)
+                                }
+                                className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
+                              />
+                            </label>
+                            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                              <span>Şantiye Görevi</span>
+                              <select
+                                value={editRoleKey}
+                                onChange={(e) =>
+                                  setEditRoleKey(
+                                    e.target.value as PredefinedEditorRoleKey,
+                                  )
+                                }
+                                className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
+                              >
+                                {PREDEFINED_EDITOR_ROLES.map((role) => (
+                                  <option key={role.key} value={role.key}>
+                                    {role.title}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                              <span>4-Disiplin İmza Yetkisi</span>
+                              <select
+                                disabled={editIsViewer}
+                                value={editIsViewer ? '' : editDisciplineRole}
+                                onChange={(e) =>
+                                  setEditDisciplineRole(
+                                    e.target.value as DisciplineOptionValue,
+                                  )
+                                }
+                                className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs disabled:bg-[#f2f6f4] disabled:text-[#7c8f88]"
+                              >
+                                {editIsViewer ? (
+                                  <option value="">
+                                    Salt Okunur İzleyici (İmza Yetkisi Yok)
+                                  </option>
+                                ) : (
+                                  DISCIPLINE_OPTIONS.map((opt) => (
+                                    <option
+                                      key={opt.value || 'auto'}
+                                      value={opt.value}
+                                    >
+                                      {opt.label}
+                                    </option>
+                                  ))
+                                )}
+                              </select>
+                            </label>
+                            {editRoleKey === 'diger' ? (
+                              <label className="space-y-1 text-xs font-semibold text-[#2b4941]">
+                                <span>Özel Görev Unvanı</span>
                                 <input
                                   type="text"
                                   placeholder="Özel görev unvanı"
@@ -2414,131 +2808,217 @@ export function ProjectAdminView({
                                   onChange={(e) =>
                                     setEditCustomTitle(e.target.value)
                                   }
-                                  className="h-8 w-full max-w-xs rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
+                                  className="h-8 w-full rounded-lg border border-[#d6e1dc] bg-white px-2.5 text-xs"
                                 />
-                              ) : null}
-                              <div className="flex justify-end gap-2">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-8 text-xs"
-                                  onClick={() => setEditingMemberEmail(null)}
-                                >
-                                  Vazgeç
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  disabled={isBusy}
-                                  className="h-8 gap-1 bg-[#236b58] text-xs text-white"
-                                  onClick={() => void saveEditingMember(editor)}
-                                >
-                                  <Check className="h-3.5 w-3.5" />
-                                  Kaydet
-                                </Button>
-                              </div>
-                            </div>
-                          ) : (
-                            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-bold text-[#18352e]">
-                                    {editor.label || editor.email}
-                                  </span>
-                                  <span
-                                    className={cn(
-                                      'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold',
-                                      getRoleBadgeClass(editor.roleKey),
-                                    )}
-                                  >
-                                    <Briefcase className="h-2.5 w-2.5" />
-                                    {editor.roleTitle}
-                                  </span>
-                                  {editor.isAdmin ? (
-                                    <Badge
-                                      variant="outline"
-                                      className="border-[#b9dbc9] bg-[#ecf8f2] text-[10px] font-bold text-[#1f5c4a]"
-                                    >
-                                      Yönetici
-                                    </Badge>
-                                  ) : null}
-                                  {editor.disciplineRole ? (
-                                    <span className="inline-flex items-center gap-1 rounded-full border border-[#d8e3de] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#415d55]">
-                                      <ShieldCheck className="h-2.5 w-2.5 text-[#236b58]" />
-                                      İmza:{' '}
-                                      {DISCIPLINE_LABELS[editor.disciplineRole]}
-                                    </span>
-                                  ) : null}
+                              </label>
+                            ) : null}
+                          </div>
+
+                          {/* Optional Per-User Module Override */}
+                          {!editIsAdmin ? (
+                            <div className="rounded-xl border border-[#dfe9e4] bg-[#f7fbf9] p-3">
+                              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-bold text-[#24493f]">
+                                <input
+                                  type="checkbox"
+                                  checked={editCustomOverride}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setEditCustomOverride(checked);
+                                    if (!checked && selectedEditProfile) {
+                                      setEditModuleOverrides({
+                                        ...selectedEditProfile.modules,
+                                      });
+                                    }
+                                  }}
+                                  className="h-3.5 w-3.5 accent-[#236b58]"
+                                />
+                                <span>
+                                  Bu kişi için profil dışı özel modül istisnası
+                                  tanımla
+                                </span>
+                              </label>
+                              {editCustomOverride ? (
+                                <div className="mt-2.5 grid gap-1.5 sm:grid-cols-3">
+                                  {PERMISSION_MODULES.map((mod) => {
+                                    const cur = editModuleOverrides[mod.id];
+                                    const forbidEdit =
+                                      !mod.allowEdit || editIsViewer;
+                                    return (
+                                      <label
+                                        key={mod.id}
+                                        className="flex items-center justify-between gap-2 rounded-lg border border-[#e0ebe5] bg-white px-2.5 py-1.5 text-[11px]"
+                                      >
+                                        <span className="truncate font-semibold text-[#223e36]">
+                                          {mod.shortLabel}
+                                        </span>
+                                        <select
+                                          value={cur}
+                                          onChange={(e) =>
+                                            handleEditOverrideModule(
+                                              mod.id,
+                                              e.target
+                                                .value as ModulePermissionLevel,
+                                            )
+                                          }
+                                          className="h-6 rounded border border-[#d0ded7] bg-[#fbfdfb] px-1.5 text-[10px] font-bold text-[#1f3b34]"
+                                        >
+                                          <option value="none">Gizli</option>
+                                          <option value="view">İzleyici</option>
+                                          {!forbidEdit ? (
+                                            <option value="edit">
+                                              Düzenleyici
+                                            </option>
+                                          ) : null}
+                                        </select>
+                                      </label>
+                                    );
+                                  })}
                                 </div>
-                                <p className="mt-1 text-xs text-[#5d736c]">
-                                  {editor.email}
-                                  {editor.createdAt
-                                    ? ` · Eklendi: ${formatAuditDate(editor.createdAt)}`
-                                    : ''}
-                                </p>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={isBusy}
-                                  className="h-8 gap-1 text-xs"
-                                  onClick={() => startEditingMember(editor)}
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                  Görevi Düzenle
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={
-                                    isBusy ||
-                                    (editor.isAdmin && !demoteGuard.allowed)
-                                  }
-                                  title={
-                                    editor.isAdmin && !demoteGuard.allowed
-                                      ? demoteGuard.reason
-                                      : undefined
-                                  }
-                                  className="h-8 gap-1 text-xs"
-                                  onClick={() =>
-                                    void handleMemberToggleAdmin(editor)
-                                  }
-                                >
-                                  <UserCheck className="h-3 w-3" />
-                                  {editor.isAdmin ? 'Admin Kaldır' : 'Admin Yap'}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={isBusy || !mutationGuard.allowed}
-                                  title={
-                                    !mutationGuard.allowed
-                                      ? mutationGuard.reason
-                                      : undefined
-                                  }
-                                  className="h-8 border-[#efc4b8] text-xs text-[#9e3322] hover:bg-[#fff1ed]"
-                                  onClick={() =>
-                                    void handleMemberRemove(editor)
-                                  }
-                                  aria-label={`${editor.email} kaldır`}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
-                              </div>
+                              ) : null}
                             </div>
-                          )}
+                          ) : null}
+
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 text-xs"
+                              onClick={() => setEditingMemberEmail(null)}
+                            >
+                              Vazgeç
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isBusy}
+                              className="h-8 gap-1 bg-[#236b58] text-xs text-white"
+                              onClick={() => void saveEditingMember(editor)}
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              Kaydet
+                            </Button>
+                          </div>
                         </div>
-                      );
-                    })
-                  )}
-                </div>
-              </>
-            )}
+                      ) : (
+                        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-bold text-[#18352e]">
+                                {editor.label || editor.email}
+                              </span>
+                              <span
+                                className={cn(
+                                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-extrabold',
+                                  ACCESS_LEVEL_META[accessLevel].badgeClass,
+                                )}
+                              >
+                                {accessLevel === 'viewer' ? (
+                                  <Eye className="h-2.5 w-2.5" />
+                                ) : (
+                                  <Shield className="h-2.5 w-2.5" />
+                                )}
+                                {assignedProfile?.name ??
+                                  ACCESS_LEVEL_META[accessLevel].shortLabel}
+                              </span>
+                              {editor.companyName ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-[#e4d7be] bg-[#fdfaf1] px-2 py-0.5 text-[10px] font-bold text-[#7c5821]">
+                                  <Building2 className="h-2.5 w-2.5" />
+                                  {editor.companyName}
+                                </span>
+                              ) : null}
+                              <span
+                                className={cn(
+                                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold',
+                                  getRoleBadgeClass(editor.roleKey),
+                                )}
+                              >
+                                <Briefcase className="h-2.5 w-2.5" />
+                                {editor.roleTitle}
+                              </span>
+                              {editor.disciplineRole &&
+                              accessLevel !== 'viewer' ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-[#d8e3de] bg-white px-2 py-0.5 text-[10px] font-semibold text-[#415d55]">
+                                  <ShieldCheck className="h-2.5 w-2.5 text-[#236b58]" />
+                                  İmza: {DISCIPLINE_LABELS[editor.disciplineRole]}
+                                </span>
+                              ) : null}
+                              {hasCustomOverride ? (
+                                <span className="rounded-full border border-[#d6cde8] bg-[#f5f1fc] px-2 py-0.5 text-[10px] font-bold text-[#523980]">
+                                  Kişisel İstisna
+                                </span>
+                              ) : null}
+                            </div>
+                            <p className="mt-1 text-xs text-[#5d736c]">
+                              {editor.email}
+                              {' · '}
+                              {accessLevel === 'viewer'
+                                ? `${modSummary.viewCount} modül salt okunur`
+                                : `${modSummary.editCount} düzenle · ${modSummary.viewCount} izle${modSummary.noneCount > 0 ? ` · ${modSummary.noneCount} gizli` : ''}`}
+                              {editor.createdAt
+                                ? ` · Eklendi: ${formatAuditDate(editor.createdAt)}`
+                                : ''}
+                            </p>
+                          </div>
+                          {canManageTeam ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={isBusy}
+                                className="h-8 gap-1 text-xs"
+                                onClick={() => startEditingMember(editor)}
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Profil &amp; Görev
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={
+                                  isBusy ||
+                                  (editor.isAdmin && !demoteGuard.allowed)
+                                }
+                                title={
+                                  editor.isAdmin && !demoteGuard.allowed
+                                    ? demoteGuard.reason
+                                    : undefined
+                                }
+                                className="h-8 gap-1 text-xs"
+                                onClick={() =>
+                                  void handleMemberToggleAdmin(editor)
+                                }
+                              >
+                                <UserCheck className="h-3 w-3" />
+                                {editor.isAdmin ? 'Admin Kaldır' : 'Admin Yap'}
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={isBusy || !mutationGuard.allowed}
+                                title={
+                                  !mutationGuard.allowed
+                                    ? mutationGuard.reason
+                                    : undefined
+                                }
+                                className="h-8 border-[#efc4b8] text-xs text-[#9e3322] hover:bg-[#fff1ed]"
+                                onClick={() => void handleMemberRemove(editor)}
+                                aria-label={`${editor.email} kaldır`}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </Button>
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
 
           {/* 4-Discipline Approval Lock Card */}
@@ -2560,7 +3040,7 @@ export function ProjectAdminView({
                 <Lock className="h-3.5 w-3.5 text-[#236b58]" />
                 <input
                   type="checkbox"
-                  disabled={!canEdit || lockSaving}
+                  disabled={!canManageTeam || lockSaving}
                   checked={roleLockConfig.enforced}
                   onChange={(e) => void handleToggleRoleLock(e.target.checked)}
                   className="h-4 w-4 accent-[#236b58]"
@@ -2573,7 +3053,7 @@ export function ProjectAdminView({
               </label>
             </div>
 
-            {canEdit ? (
+            {canManageTeam ? (
               <form
                 onSubmit={(e) => void handleAddRoleLockAssignment(e)}
                 className="mt-4 grid gap-2.5 rounded-xl border border-[#e3ece7] bg-[#f9fcfa] p-3.5 sm:grid-cols-12"
@@ -2642,7 +3122,7 @@ export function ProjectAdminView({
                     >
                       {DISCIPLINE_LABELS[entry.role]}
                     </Badge>
-                    {canEdit ? (
+                    {canManageTeam ? (
                       <button
                         type="button"
                         onClick={() =>
@@ -2660,6 +3140,21 @@ export function ProjectAdminView({
             </div>
           </div>
         </div>
+      ) : null}
+
+      {/* ================================================================= */}
+      {/* TAB 4: İZİN PROFİLLERİ & MODÜL ERİŞİM DENETİM MERKEZİ             */}
+      {/* ================================================================= */}
+      {activeTab === 'permissions' ? (
+        <PermissionProfilesPanel
+          profiles={permissionProfiles}
+          teamMembers={sortedTeam}
+          canManage={canManageTeam}
+          isLive={isLive}
+          onSaveProfiles={onSavePermissionProfiles}
+          onSyncProfileMembers={handleSyncProfileMembers}
+          onJumpToTeamMember={canManageTeam ? handleJumpToTeamMember : undefined}
+        />
       ) : null}
 
       {/* ================================================================= */}

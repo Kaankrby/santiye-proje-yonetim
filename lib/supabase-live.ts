@@ -13,6 +13,14 @@ import {
   type MyEditorProfile,
 } from './editor-access.ts';
 import {
+  hasAnyWritePermission,
+  normalizeAccessLevel,
+  normalizeModulePermissions,
+  toDbAccessLevel,
+  type AccessLevel,
+  type ModulePermissions,
+} from './permissions.ts';
+import {
   CONFIRMATION_STATUSES,
   PLAN_STATUSES,
   type ConfirmationImport,
@@ -63,7 +71,8 @@ export type ProjectAppStateKey =
   | 'role_access_config'
   | 'webhook_config'
   | 'project_drawings'
-  | 'project_profile';
+  | 'project_profile'
+  | 'permission_profiles';
 
 export type LiveProjectAppState = Partial<Record<ProjectAppStateKey, unknown>>;
 
@@ -109,8 +118,14 @@ export type LiveAllowedEditor = AllowedEditorRecord;
 
 type Row = Record<string, unknown>;
 
-const ALLOWED_EDITORS_SELECT =
+const ALLOWED_EDITORS_SELECT_EXTENDED =
+  'email, label, is_admin, role_key, role_title, discipline_role, access_level, permission_profile_id, module_permissions, company_name, created_at';
+
+const ALLOWED_EDITORS_SELECT_LEGACY =
   'email, label, is_admin, role_key, role_title, discipline_role, created_at';
+
+const RBAC_MIGRATION_HINT =
+  'İzleyici / Alt Yüklenici ve İzin Profili özellikleri için Supabase SQL Editor’de supabase/migrations/20261217_add_permission_profiles_rbac.sql dosyasını bir kez çalıştırın.';
 
 const VALID_DISCIPLINE_ROLES = new Set<ApprovalRoleId | 'admin'>([
   'client',
@@ -200,6 +215,38 @@ export async function getLiveSession(): Promise<Session | null> {
   return data.session;
 }
 
+function isMissingRbacColumnError(
+  error: {
+    code?: string;
+    message?: string;
+    details?: string | null;
+    hint?: string | null;
+  } | null,
+): boolean {
+  if (!error) return false;
+  if (error.code !== '42703' && error.code !== 'PGRST204') return false;
+  const combined =
+    `${error.message ?? ''} ${error.details ?? ''} ${error.hint ?? ''}`.toLowerCase();
+  return (
+    combined.includes('access_level') ||
+    combined.includes('permission_profile_id') ||
+    combined.includes('module_permissions') ||
+    combined.includes('company_name')
+  );
+}
+
+export async function hasLiveMemberAccess(): Promise<boolean> {
+  if (!supabaseConfigured) return false;
+  const { data, error } = await client().rpc('is_project_member');
+  if (error) {
+    if (error.code === 'PGRST202' || error.code === '42883') {
+      return hasLiveEditorAccess();
+    }
+    throw error;
+  }
+  return data === true;
+}
+
 export async function hasLiveEditorAccess(): Promise<boolean> {
   if (!supabaseConfigured) return false;
   const { data, error } = await client().rpc('is_editor');
@@ -223,19 +270,23 @@ export async function fetchMyLiveEditorProfile(): Promise<MyEditorProfile> {
   if (!supabaseConfigured) {
     return {
       authorized: false,
+      canEdit: false,
       isAdmin: false,
       email: '',
       label: '',
       roleKey: '',
       roleTitle: '',
       disciplineRole: null,
+      accessLevel: 'viewer',
+      permissionProfileId: '',
+      companyName: '',
     };
   }
   const { data, error } = await client().rpc('get_my_editor_profile');
   if (error) {
     if (error.code === 'PGRST202' || error.code === '42883') {
       const [authorized, isAdmin, session] = await Promise.all([
-        hasLiveEditorAccess(),
+        hasLiveMemberAccess(),
         hasLiveAdminAccess(),
         getLiveSession(),
       ]);
@@ -243,8 +294,13 @@ export async function fetchMyLiveEditorProfile(): Promise<MyEditorProfile> {
       const fallbackRole = isAdmin
         ? resolveEditorRole('proje_muduru')
         : resolveEditorRole('saha_gorevlisi');
+      const fallbackLevel: AccessLevel = isAdmin ? 'admin' : 'editor';
+      const fallbackModules = authorized
+        ? normalizeModulePermissions(null, fallbackLevel)
+        : undefined;
       return {
         authorized,
+        canEdit: authorized,
         isAdmin,
         email,
         label: '',
@@ -255,6 +311,10 @@ export async function fetchMyLiveEditorProfile(): Promise<MyEditorProfile> {
             ? 'admin'
             : fallbackRole.defaultDisciplineRole
           : null,
+        accessLevel: authorized ? fallbackLevel : 'viewer',
+        permissionProfileId: authorized ? fallbackLevel : '',
+        modulePermissions: fallbackModules,
+        companyName: '',
       };
     }
     throw error;
@@ -262,60 +322,108 @@ export async function fetchMyLiveEditorProfile(): Promise<MyEditorProfile> {
 
   const row = (data && typeof data === 'object' ? data : {}) as Row;
   const authorized = row.authorized === true;
+  const isAdmin = authorized && row.isAdmin === true;
+  const accessLevel = authorized
+    ? normalizeAccessLevel(row.accessLevel, isAdmin)
+    : 'viewer';
+  const modulePermissions = authorized
+    ? normalizeModulePermissions(row.modulePermissions, accessLevel)
+    : undefined;
+  const canEdit = authorized
+    ? typeof row.canEdit === 'boolean'
+      ? row.canEdit
+      : hasAnyWritePermission(modulePermissions, isAdmin, accessLevel)
+    : false;
   const rawRoleKey = text(row.roleKey).trim() || 'saha_gorevlisi';
   const rawRoleTitle = text(row.roleTitle).trim();
   const resolved = resolveEditorRole(rawRoleKey, rawRoleTitle);
+  const rawProfileId = text(row.permissionProfileId).trim();
 
   return {
     authorized,
-    isAdmin: authorized && row.isAdmin === true,
+    canEdit,
+    isAdmin,
     email: normalizeEditorEmail(text(row.email)),
     label: text(row.label),
     roleKey: authorized ? rawRoleKey || resolved.roleKey : '',
     roleTitle: authorized ? rawRoleTitle || resolved.roleTitle : '',
-    disciplineRole: authorized ? parseDisciplineRole(row.disciplineRole) : null,
+    disciplineRole:
+      authorized && accessLevel !== 'viewer'
+        ? parseDisciplineRole(row.disciplineRole)
+        : null,
+    accessLevel,
+    permissionProfileId: authorized
+      ? isAdmin
+        ? 'admin'
+        : rawProfileId || accessLevel
+      : '',
+    modulePermissions,
+    companyName: authorized ? text(row.companyName).trim() : '',
   };
 }
 
 function parseAllowedEditorRow(row: Row): LiveAllowedEditor {
+  const isAdmin = row.is_admin === true;
+  const accessLevel = normalizeAccessLevel(row.access_level, isAdmin);
   const rawRoleKey = text(row.role_key).trim() || 'saha_gorevlisi';
   const rawRoleTitle = text(row.role_title).trim();
   const resolved = resolveEditorRole(rawRoleKey, rawRoleTitle);
+  const rawProfileId = text(row.permission_profile_id).trim();
   return {
     email: text(row.email),
     label: text(row.label),
-    isAdmin: row.is_admin === true,
+    isAdmin,
     createdAt: text(row.created_at),
     roleKey: rawRoleKey || resolved.roleKey,
     roleTitle: rawRoleTitle || resolved.roleTitle,
-    disciplineRole: parseDisciplineRole(row.discipline_role),
+    disciplineRole:
+      accessLevel === 'viewer'
+        ? null
+        : parseDisciplineRole(row.discipline_role),
+    accessLevel,
+    permissionProfileId: isAdmin ? 'admin' : rawProfileId || accessLevel,
+    modulePermissions: normalizeModulePermissions(
+      row.module_permissions,
+      accessLevel,
+    ),
+    companyName: text(row.company_name).trim(),
   };
 }
 
-export async function fetchLiveTeamEditors(): Promise<LiveAllowedEditor[]> {
-  if (!(await hasLiveEditorAccess())) {
-    throw new Error('Ekip listesini görmek için yetkili erişimi gerekir.');
-  }
-  const { data, error } = await client()
+async function selectAllowedEditorsRows(): Promise<LiveAllowedEditor[]> {
+  const database = client();
+  const first = await database
     .from('allowed_editors')
-    .select(ALLOWED_EDITORS_SELECT)
+    .select(ALLOWED_EDITORS_SELECT_EXTENDED)
     .order('is_admin', { ascending: false })
     .order('created_at', { ascending: true });
-  if (error) throw error;
-  return ((data ?? []) as Row[]).map(parseAllowedEditorRow);
+  if (!first.error) {
+    return ((first.data ?? []) as Row[]).map(parseAllowedEditorRow);
+  }
+  if (!isMissingRbacColumnError(first.error)) {
+    throw first.error;
+  }
+  const fallback = await database
+    .from('allowed_editors')
+    .select(ALLOWED_EDITORS_SELECT_LEGACY)
+    .order('is_admin', { ascending: false })
+    .order('created_at', { ascending: true });
+  if (fallback.error) throw fallback.error;
+  return ((fallback.data ?? []) as Row[]).map(parseAllowedEditorRow);
+}
+
+export async function fetchLiveTeamEditors(): Promise<LiveAllowedEditor[]> {
+  if (!(await hasLiveMemberAccess())) {
+    throw new Error('Ekip listesini görmek için proje üyesi erişimi gerekir.');
+  }
+  return selectAllowedEditorsRows();
 }
 
 export async function fetchLiveAllowedEditors(): Promise<LiveAllowedEditor[]> {
   if (!(await hasLiveAdminAccess())) {
     throw new Error('Yetkili listesini görmek için yönetici yetkisi gerekir.');
   }
-  const { data, error } = await client()
-    .from('allowed_editors')
-    .select(ALLOWED_EDITORS_SELECT)
-    .order('is_admin', { ascending: false })
-    .order('created_at', { ascending: true });
-  if (error) throw error;
-  return ((data ?? []) as Row[]).map(parseAllowedEditorRow);
+  return selectAllowedEditorsRows();
 }
 
 export async function upsertLiveAllowedEditor(input: {
@@ -325,6 +433,10 @@ export async function upsertLiveAllowedEditor(input: {
   roleKey?: string;
   roleTitle?: string;
   disciplineRole?: ApprovalRoleId | 'admin' | null;
+  accessLevel?: AccessLevel;
+  permissionProfileId?: string;
+  modulePermissions?: ModulePermissions | null;
+  companyName?: string;
 }): Promise<LiveAllowedEditor> {
   const email = normalizeEditorEmail(input.email);
   if (!isValidEditorEmail(email)) {
@@ -339,27 +451,76 @@ export async function upsertLiveAllowedEditor(input: {
     input.roleKey ?? 'saha_gorevlisi',
     input.roleTitle,
   );
+  const isAdmin = Boolean(input.isAdmin);
+  const effectiveAccessLevel = normalizeAccessLevel(
+    input.accessLevel ?? resolved.defaultAccessLevel,
+    isAdmin,
+  );
   const nextDiscipline =
-    input.disciplineRole !== undefined
-      ? input.disciplineRole
-      : resolved.defaultDisciplineRole;
-  const { data, error } = await client()
+    effectiveAccessLevel === 'viewer'
+      ? null
+      : input.disciplineRole !== undefined
+        ? input.disciplineRole
+        : resolved.defaultDisciplineRole;
+  const profileId = isAdmin
+    ? 'admin'
+    : input.permissionProfileId?.trim() || effectiveAccessLevel;
+  const normalizedModules = isAdmin
+    ? null
+    : input.modulePermissions
+      ? normalizeModulePermissions(
+          input.modulePermissions,
+          effectiveAccessLevel,
+        )
+      : normalizeModulePermissions(null, effectiveAccessLevel);
+  const cleanCompany = input.companyName?.trim() || null;
+
+  const basePayload = {
+    email,
+    label: input.label?.trim() || null,
+    is_admin: isAdmin,
+    role_key: resolved.roleKey,
+    role_title: resolved.roleTitle,
+    discipline_role: nextDiscipline,
+  };
+
+  const extendedPayload = {
+    ...basePayload,
+    access_level: toDbAccessLevel(effectiveAccessLevel),
+    permission_profile_id: profileId,
+    module_permissions: normalizedModules,
+    company_name: cleanCompany,
+  };
+
+  const first = await client()
     .from('allowed_editors')
-    .upsert(
-      {
-        email,
-        label: input.label?.trim() || null,
-        is_admin: Boolean(input.isAdmin),
-        role_key: resolved.roleKey,
-        role_title: resolved.roleTitle,
-        discipline_role: nextDiscipline,
-      },
-      { onConflict: 'email' },
-    )
-    .select(ALLOWED_EDITORS_SELECT)
+    .upsert(extendedPayload, { onConflict: 'email' })
+    .select(ALLOWED_EDITORS_SELECT_EXTENDED)
     .single();
-  if (error) throw error;
-  return parseAllowedEditorRow(data as Row);
+  if (!first.error) {
+    return parseAllowedEditorRow(first.data as Row);
+  }
+  if (!isMissingRbacColumnError(first.error)) {
+    throw first.error;
+  }
+
+  const requiresRbacColumns =
+    !isAdmin &&
+    (effectiveAccessLevel !== 'editor' ||
+      profileId !== 'editor' ||
+      Boolean(input.modulePermissions) ||
+      Boolean(cleanCompany));
+  if (requiresRbacColumns) {
+    throw new Error(RBAC_MIGRATION_HINT);
+  }
+
+  const fallback = await client()
+    .from('allowed_editors')
+    .upsert(basePayload, { onConflict: 'email' })
+    .select(ALLOWED_EDITORS_SELECT_LEGACY)
+    .single();
+  if (fallback.error) throw fallback.error;
+  return parseAllowedEditorRow(fallback.data as Row);
 }
 
 export async function updateLiveAllowedEditor(
@@ -370,6 +531,10 @@ export async function updateLiveAllowedEditor(
     roleKey?: string;
     roleTitle?: string;
     disciplineRole?: ApprovalRoleId | 'admin' | null;
+    accessLevel?: AccessLevel;
+    permissionProfileId?: string;
+    modulePermissions?: ModulePermissions | null;
+    companyName?: string;
   },
 ): Promise<LiveAllowedEditor> {
   const cleanEmail = normalizeEditorEmail(email);
@@ -379,32 +544,129 @@ export async function updateLiveAllowedEditor(
   if (!(await hasLiveAdminAccess())) {
     throw new Error('Yetkili güncellemek için yönetici yetkisi gerekir.');
   }
-  const updates: Record<string, unknown> = {};
+  const baseUpdates: Record<string, unknown> = {};
   if (patch.label !== undefined) {
-    updates.label = patch.label.trim() || null;
+    baseUpdates.label = patch.label.trim() || null;
   }
   if (patch.isAdmin !== undefined) {
-    updates.is_admin = patch.isAdmin;
+    baseUpdates.is_admin = patch.isAdmin;
   }
   if (patch.roleKey !== undefined || patch.roleTitle !== undefined) {
     const resolved = resolveEditorRole(
       patch.roleKey ?? 'diger',
       patch.roleTitle,
     );
-    updates.role_key = resolved.roleKey;
-    updates.role_title = resolved.roleTitle;
+    baseUpdates.role_key = resolved.roleKey;
+    baseUpdates.role_title = resolved.roleTitle;
   }
   if (patch.disciplineRole !== undefined) {
-    updates.discipline_role = patch.disciplineRole;
+    baseUpdates.discipline_role =
+      patch.accessLevel === 'viewer' && !patch.isAdmin
+        ? null
+        : patch.disciplineRole;
+  }
+
+  const rbacUpdates: Record<string, unknown> = {};
+  if (patch.isAdmin === true) {
+    rbacUpdates.access_level = 'editor';
+    rbacUpdates.permission_profile_id = 'admin';
+    rbacUpdates.module_permissions = null;
+  } else {
+    if (patch.accessLevel !== undefined) {
+      rbacUpdates.access_level = toDbAccessLevel(patch.accessLevel);
+      if (patch.accessLevel === 'viewer') {
+        baseUpdates.discipline_role = null;
+      }
+    }
+    if (patch.permissionProfileId !== undefined) {
+      rbacUpdates.permission_profile_id =
+        patch.permissionProfileId.trim() || 'editor';
+    }
+    if (patch.modulePermissions !== undefined) {
+      const targetLevel = patch.accessLevel ?? 'editor';
+      rbacUpdates.module_permissions = patch.modulePermissions
+        ? normalizeModulePermissions(patch.modulePermissions, targetLevel)
+        : null;
+    }
+  }
+  if (patch.companyName !== undefined) {
+    rbacUpdates.company_name = patch.companyName.trim() || null;
+  }
+
+  const first = await client()
+    .from('allowed_editors')
+    .update({ ...baseUpdates, ...rbacUpdates })
+    .eq('email', cleanEmail)
+    .select(ALLOWED_EDITORS_SELECT_EXTENDED)
+    .single();
+  if (!first.error) {
+    return parseAllowedEditorRow(first.data as Row);
+  }
+  if (!isMissingRbacColumnError(first.error)) {
+    throw first.error;
+  }
+
+  const requiresRbacColumns =
+    !patch.isAdmin &&
+    ((patch.accessLevel !== undefined && patch.accessLevel !== 'editor') ||
+      (patch.permissionProfileId !== undefined &&
+        patch.permissionProfileId !== 'editor' &&
+        patch.permissionProfileId !== 'admin') ||
+      patch.modulePermissions !== undefined ||
+      Boolean(patch.companyName?.trim()));
+  if (requiresRbacColumns) {
+    throw new Error(RBAC_MIGRATION_HINT);
+  }
+
+  if (Object.keys(baseUpdates).length === 0) {
+    throw new Error(RBAC_MIGRATION_HINT);
+  }
+
+  const fallback = await client()
+    .from('allowed_editors')
+    .update(baseUpdates)
+    .eq('email', cleanEmail)
+    .select(ALLOWED_EDITORS_SELECT_LEGACY)
+    .single();
+  if (fallback.error) throw fallback.error;
+  return parseAllowedEditorRow(fallback.data as Row);
+}
+
+export async function bulkSyncPermissionProfileMembers(
+  profileId: string,
+  baseLevel: AccessLevel,
+  modules: ModulePermissions,
+): Promise<{ updatedCount: number }> {
+  const cleanId = profileId.trim();
+  if (!cleanId || cleanId === 'admin') {
+    return { updatedCount: 0 };
+  }
+  if (!(await hasLiveAdminAccess())) {
+    throw new Error(
+      'İzin profili değişikliklerini kullanıcılara uygulamak için yönetici yetkisi gerekir.',
+    );
+  }
+  const normalized = normalizeModulePermissions(modules, baseLevel);
+  const updates: Record<string, unknown> = {
+    access_level: toDbAccessLevel(baseLevel),
+    module_permissions: normalized,
+  };
+  if (baseLevel === 'viewer') {
+    updates.discipline_role = null;
   }
   const { data, error } = await client()
     .from('allowed_editors')
     .update(updates)
-    .eq('email', cleanEmail)
-    .select(ALLOWED_EDITORS_SELECT)
-    .single();
-  if (error) throw error;
-  return parseAllowedEditorRow(data as Row);
+    .eq('permission_profile_id', cleanId)
+    .eq('is_admin', false)
+    .select('email');
+  if (error) {
+    if (isMissingRbacColumnError(error)) {
+      throw new Error(RBAC_MIGRATION_HINT);
+    }
+    throw error;
+  }
+  return { updatedCount: (data ?? []).length };
 }
 
 export async function deleteLiveAllowedEditor(email: string): Promise<void> {
@@ -1069,6 +1331,15 @@ export async function upsertLiveProjectAppState(
       'Proje künyesi buluta yazılamadı: Supabase SQL Editor’de supabase/migrations/20261216_add_project_profile_state.sql dosyasını bir kez çalıştırın (yerel kopya tarayıcıda korundu).',
     );
   }
+  if (
+    error &&
+    stateKey === 'permission_profiles' &&
+    error.code === '23514'
+  ) {
+    throw new Error(
+      `İzin profilleri buluta yazılamadı: ${RBAC_MIGRATION_HINT} (yerel kopya tarayıcıda korundu).`,
+    );
+  }
   if (error) throw error;
 }
 
@@ -1182,12 +1453,17 @@ export async function fetchLiveWorkspace(
           tableReady: true,
         }),
   ]);
-  if (phaseResult.error) throw phaseResult.error;
-  if (taskResult.error) throw taskResult.error;
+  if (phaseResult.error && phaseResult.error.code !== '42501') {
+    throw phaseResult.error;
+  }
+  if (taskResult.error && taskResult.error.code !== '42501') {
+    throw taskResult.error;
+  }
 
-  const phases = (phaseResult.data ?? []) as Row[];
+  const phases = (phaseResult.error ? [] : (phaseResult.data ?? [])) as Row[];
   const phaseById = new Map(phases.map((phase) => [text(phase.id), phase]));
-  const tasks: TaskImport[] = ((taskResult.data ?? []) as Row[]).map((row) => {
+  const rawTasks = (taskResult.error ? [] : (taskResult.data ?? [])) as Row[];
+  const tasks: TaskImport[] = rawTasks.map((row) => {
     const phase = phaseById.get(text(row.phase_id));
     return {
       phase: text(phase?.name) || 'Faz teyit bekliyor',
@@ -1576,7 +1852,10 @@ export async function fetchLiveAudits(
     .eq('project_id', projectId)
     .order('created_at', { ascending: false })
     .limit(80);
-  if (error) throw error;
+  if (error) {
+    if (error.code === '42501') return [];
+    throw error;
+  }
   return ((data ?? []) as Row[]).map((row) => ({
     id: numberOr(row.id, 0),
     projectId: text(row.project_id),

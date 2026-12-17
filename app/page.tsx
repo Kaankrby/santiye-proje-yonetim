@@ -18,6 +18,7 @@ import {
   ClipboardList,
   CloudDownload,
   ExternalLink,
+  Eye,
   FileStack,
   FileText,
   History,
@@ -31,6 +32,7 @@ import {
   RefreshCw,
   RotateCcw,
   Settings2,
+  Shield,
   ShieldCheck,
   Truck,
   Upload,
@@ -101,6 +103,21 @@ import {
   normalizeEditorEmail,
   type MyEditorProfile,
 } from '@/lib/editor-access';
+import {
+  ACCESS_LEVEL_META,
+  canReadModule,
+  canWriteModule,
+  firstReadableView,
+  hasAnyWritePermission,
+  loadLocalPermissionProfiles,
+  normalizeAccessLevel,
+  normalizePermissionProfiles,
+  saveLocalPermissionProfiles,
+  type AccessLevel,
+  type ModulePermissions,
+  type PermissionModuleId,
+  type PermissionProfile,
+} from '@/lib/permissions';
 import {
   buildWhatsAppExecutiveSummary,
   exportExecutiveWorkbookXlsx,
@@ -205,6 +222,7 @@ import {
   applyLiveAiTaskUpdates,
   bulkSeedLiveConfirmations,
   bulkSeedLiveRoomHandovers,
+  bulkSyncPermissionProfileMembers,
   bulkUpsertLiveDocuments,
   bulkUpsertLiveRoomHandovers,
   createLiveDrawingSignedUrls,
@@ -513,6 +531,9 @@ export default function Home() {
   const [roleLockConfig, setRoleLockConfig] = useState<RoleLockConfig>(() =>
     loadRoleLockConfig(),
   );
+  const [permissionProfiles, setPermissionProfiles] = useState<
+    PermissionProfile[]
+  >(() => loadLocalPermissionProfiles());
   const [webhookConfig, setWebhookConfig] = useState<DailyWebhookConfig>(() =>
     loadLocalWebhookConfig(),
   );
@@ -525,6 +546,7 @@ export default function Home() {
   const authSeqRef = useRef(0);
   const authGateStateRef = useRef<HomeAuthGateState>(authGateState);
   const liveSessionRef = useRef<Session | null>(null);
+  const myEditorProfileRef = useRef<MyEditorProfile | null>(null);
   const manpowerEntriesRef = useRef(manpowerEntries);
   const procurementPackagesRef = useRef(procurementPackages);
   const docDriveLinksRef = useRef(docDriveLinks);
@@ -582,6 +604,10 @@ export default function Home() {
   useEffect(() => {
     liveCanEditRef.current = liveCanEdit;
   }, [liveCanEdit]);
+
+  useEffect(() => {
+    myEditorProfileRef.current = myEditorProfile;
+  }, [myEditorProfile]);
 
   useEffect(() => {
     liveSessionRef.current = liveSession;
@@ -683,6 +709,7 @@ export default function Home() {
     ) => {
       liveCanEditRef.current = false;
       liveWorkspaceRef.current = null;
+      myEditorProfileRef.current = null;
       setLiveWorkspace(null);
       setActivePackage(null);
       setAllowedEditors([]);
@@ -722,61 +749,100 @@ export default function Home() {
   );
 
   const syncCloudAppState = useCallback(
-    (workspace: LiveWorkspace, canEdit: boolean) => {
-      if (!canEdit || !workspace.appStateReady) return;
+    (workspace: LiveWorkspace, profile: MyEditorProfile | null) => {
+      if (!workspace.appStateReady) return;
       const actorEmail = liveSessionRef.current?.user.email;
+      const isAdminActor = Boolean(profile?.isAdmin);
+      const accessLevel = normalizeAccessLevel(
+        profile?.accessLevel,
+        isAdminActor,
+      );
+      const perms = profile?.modulePermissions;
+
+      const canWriteReports = canWriteModule(
+        perms,
+        'reports',
+        isAdminActor,
+        accessLevel,
+      );
+      const canWriteProcurement = canWriteModule(
+        perms,
+        'procurement',
+        isAdminActor,
+        accessLevel,
+      );
+      const canWriteDocuments = canWriteModule(
+        perms,
+        'documents',
+        isAdminActor,
+        accessLevel,
+      );
+      const canWriteDrawings = canWriteModule(
+        perms,
+        'drawings',
+        isAdminActor,
+        accessLevel,
+      );
 
       const serverManpowerRaw = workspace.appState.manpower_log;
       const serverManpower = Array.isArray(serverManpowerRaw)
         ? (serverManpowerRaw as DailyManpowerEntry[])
         : [];
-      const localManpower = manpowerEntriesRef.current.filter(
-        (entry) => !isDemoManpowerEntry(entry),
-      );
+      const localManpower = canWriteReports
+        ? manpowerEntriesRef.current.filter(
+            (entry) => !isDemoManpowerEntry(entry),
+          )
+        : [];
       const mergedManpower =
         serverManpower.length > 0
           ? mergeManpowerLogs(serverManpower, localManpower)
           : localManpower;
       manpowerEntriesRef.current = mergedManpower;
       setManpowerEntries(mergedManpower);
-      saveManpowerLog(mergedManpower);
-      if (
-        mergedManpower.length > 0 &&
-        (serverManpower.length === 0 ||
-          mergedManpower.length > serverManpower.length)
-      ) {
-        void upsertLiveProjectAppState(
-          workspace.projectId,
-          'manpower_log',
-          mergedManpower,
-          actorEmail,
-        ).catch(() => undefined);
+      if (canWriteReports) {
+        saveManpowerLog(mergedManpower);
+        if (
+          mergedManpower.length > 0 &&
+          (serverManpower.length === 0 ||
+            mergedManpower.length > serverManpower.length)
+        ) {
+          void upsertLiveProjectAppState(
+            workspace.projectId,
+            'manpower_log',
+            mergedManpower,
+            actorEmail,
+          ).catch(() => undefined);
+        }
       }
 
       const serverProcRaw = workspace.appState.procurement_packages;
       const serverProc = Array.isArray(serverProcRaw)
         ? (serverProcRaw as ProcurementPackage[])
         : [];
-      const localProc = procurementPackagesRef.current.filter(
-        (pkg) => !isDemoProcurementPackage(pkg),
-      );
+      const localProc = canWriteProcurement
+        ? procurementPackagesRef.current.filter(
+            (pkg) => !isDemoProcurementPackage(pkg),
+          )
+        : [];
       const mergedProc =
         serverProc.length > 0
           ? mergeProcurementPackages(serverProc, localProc)
           : localProc;
       procurementPackagesRef.current = mergedProc;
       setProcurementPackages(mergedProc);
-      saveProcurementPackages(mergedProc);
-      if (
-        mergedProc.length > 0 &&
-        (serverProc.length === 0 || mergedProc.length > serverProc.length)
-      ) {
-        void upsertLiveProjectAppState(
-          workspace.projectId,
-          'procurement_packages',
-          mergedProc,
-          actorEmail,
-        ).catch(() => undefined);
+      if (canWriteProcurement) {
+        saveProcurementPackages(mergedProc);
+        if (
+          mergedProc.length > 0 &&
+          (serverProc.length === 0 || mergedProc.length > serverProc.length)
+        ) {
+          void upsertLiveProjectAppState(
+            workspace.projectId,
+            'procurement_packages',
+            mergedProc,
+            actorEmail,
+          ).catch(() => undefined);
+        }
       }
 
       const serverLinksRaw = workspace.appState.document_drive_links;
@@ -786,20 +852,21 @@ export default function Home() {
         !Array.isArray(serverLinksRaw)
           ? (serverLinksRaw as Record<string, string>)
           : {};
-      const mergedLinks = mergeDocumentDriveLinks(
-        serverLinks,
-        docDriveLinksRef.current,
-      );
+      const mergedLinks = canWriteDocuments
+        ? mergeDocumentDriveLinks(serverLinks, docDriveLinksRef.current)
+        : serverLinks;
       docDriveLinksRef.current = mergedLinks;
       setDocDriveLinks(mergedLinks);
-      saveDocDriveLinks(mergedLinks);
-      if (Object.keys(mergedLinks).length > Object.keys(serverLinks).length) {
-        void upsertLiveProjectAppState(
-          workspace.projectId,
-          'document_drive_links',
-          mergedLinks,
-          actorEmail,
-        ).catch(() => undefined);
+      if (canWriteDocuments) {
+        saveDocDriveLinks(mergedLinks);
+        if (Object.keys(mergedLinks).length > Object.keys(serverLinks).length) {
+          void upsertLiveProjectAppState(
+            workspace.projectId,
+            'document_drive_links',
+            mergedLinks,
+            actorEmail,
+          ).catch(() => undefined);
+        }
       }
 
       const serverDrawingsRaw = workspace.appState.project_drawings;
@@ -809,11 +876,13 @@ export default function Home() {
       const serverDrawings = supabaseConfigured
         ? stripDemoDrawingSheets(rawServerDrawings)
         : rawServerDrawings;
-      const localDrawings = supabaseConfigured
-        ? stripDemoDrawingSheets(drawingSheetsRef.current)
-        : drawingSheetsRef.current.length > 0
-          ? drawingSheetsRef.current
-          : [...DEFAULT_DRAWING_SHEETS];
+      const localDrawings = !canWriteDrawings
+        ? []
+        : supabaseConfigured
+          ? stripDemoDrawingSheets(drawingSheetsRef.current)
+          : drawingSheetsRef.current.length > 0
+            ? drawingSheetsRef.current
+            : [...DEFAULT_DRAWING_SHEETS];
       const mergedDrawings = mergeProjectDrawings(
         serverDrawings,
         localDrawings,
@@ -824,10 +893,11 @@ export default function Home() {
         supabaseConfigured &&
         rawServerDrawings.length !== serverDrawings.length;
       if (
-        strippedDemoFromServer ||
-        (mergedDrawings.length > 0 &&
-          (serverDrawings.length === 0 ||
-            mergedDrawings.length > serverDrawings.length))
+        canWriteDrawings &&
+        (strippedDemoFromServer ||
+          (mergedDrawings.length > 0 &&
+            (serverDrawings.length === 0 ||
+              mergedDrawings.length > serverDrawings.length)))
       ) {
         void upsertLiveProjectAppState(
           workspace.projectId,
@@ -844,12 +914,22 @@ export default function Home() {
       setRoleLockConfig(mergedRoleConfig);
       saveRoleLockConfig(mergedRoleConfig);
 
-      const mergedWebhook = normalizeWebhookConfig(
-        workspace.appState.webhook_config ?? loadLocalWebhookConfig(),
+      const mergedPermProfiles = normalizePermissionProfiles(
+        workspace.appState.permission_profiles,
       );
-      webhookConfigRef.current = mergedWebhook;
-      setWebhookConfig(mergedWebhook);
-      saveLocalWebhookConfig(mergedWebhook);
+      setPermissionProfiles(mergedPermProfiles);
+      saveLocalPermissionProfiles(mergedPermProfiles);
+
+      if (workspace.appState.webhook_config !== undefined || isAdminActor) {
+        const mergedWebhook = normalizeWebhookConfig(
+          workspace.appState.webhook_config ?? loadLocalWebhookConfig(),
+        );
+        webhookConfigRef.current = mergedWebhook;
+        setWebhookConfig(mergedWebhook);
+        if (isAdminActor) {
+          saveLocalWebhookConfig(mergedWebhook);
+        }
+      }
 
       const profileFallback = createEmptyProjectProfile({
         projectCode: workspace.package.project.code,
@@ -876,13 +956,14 @@ export default function Home() {
 
   const refreshLiveWorkspace = useCallback(
     async (code = liveProjectCode) => {
-      if (!supabaseConfigured || !liveCanEditRef.current) return null;
+      if (!supabaseConfigured || authGateStateRef.current !== 'authorized') {
+        return null;
+      }
       try {
-        const canEdit = liveCanEditRef.current;
         const workspace = await fetchLiveWorkspace(code, {
           includePrivate: true,
         });
-        if (!liveCanEditRef.current) return null;
+        if (authGateStateRef.current !== 'authorized') return null;
         if (workspace) {
           const mergedRooms = workspace.roomHandovers.map((room) => {
             const pending = pendingRoomSaves.current.get(room.code);
@@ -907,27 +988,25 @@ export default function Home() {
               tasks: mergedTasks,
             };
           });
-          syncCloudAppState(mergedWorkspace, canEdit);
-          if (canEdit) {
-            void fetchLiveAudits(workspace.projectId)
-              .then(setAudits)
-              .catch(() => undefined);
-            void fetchLiveTeamEditors()
-              .then((team) => {
-                setAllowedEditors(team);
-                const baseRoleConfig = normalizeRoleLockConfig(
-                  mergedWorkspace.appState.role_access_config,
-                  loadRoleLockConfig(),
-                );
-                const mergedRole = mergeEditorRolesIntoRoleLockConfig(
-                  baseRoleConfig,
-                  team,
-                );
-                setRoleLockConfig(mergedRole);
-                saveRoleLockConfig(mergedRole);
-              })
-              .catch(() => undefined);
-          }
+          syncCloudAppState(mergedWorkspace, myEditorProfileRef.current);
+          void fetchLiveAudits(workspace.projectId)
+            .then(setAudits)
+            .catch(() => undefined);
+          void fetchLiveTeamEditors()
+            .then((team) => {
+              setAllowedEditors(team);
+              const baseRoleConfig = normalizeRoleLockConfig(
+                mergedWorkspace.appState.role_access_config,
+                loadRoleLockConfig(),
+              );
+              const mergedRole = mergeEditorRolesIntoRoleLockConfig(
+                baseRoleConfig,
+                team,
+              );
+              setRoleLockConfig(mergedRole);
+              saveRoleLockConfig(mergedRole);
+            })
+            .catch(() => undefined);
           setLiveStatus((current) =>
             current === 'saving' ? current : 'connected',
           );
@@ -989,16 +1068,29 @@ export default function Home() {
         return;
       }
 
-      liveCanEditRef.current = true;
+      const accessLevel = normalizeAccessLevel(
+        profile.accessLevel,
+        profile.isAdmin,
+      );
+      const canEditAny =
+        typeof profile.canEdit === 'boolean'
+          ? profile.canEdit
+          : hasAnyWritePermission(
+              profile.modulePermissions,
+              profile.isAdmin,
+              accessLevel,
+            );
+
+      myEditorProfileRef.current = profile;
+      liveCanEditRef.current = canEditAny;
       setMyEditorProfile(profile);
-      setLiveCanEdit(true);
+      setLiveCanEdit(canEditAny);
       setLiveIsAdmin(profile.isAdmin);
       if (!profile.isAdmin) {
-        setAllowedEditors([]);
         setEditorsOpen(false);
       }
 
-      if (profile.email && profile.disciplineRole) {
+      if (profile.email && profile.disciplineRole && accessLevel !== 'viewer') {
         const curRoleConfig = loadRoleLockConfig();
         saveRoleLockConfig(
           mergeEditorRolesIntoRoleLockConfig(curRoleConfig, [
@@ -1251,6 +1343,45 @@ export default function Home() {
   const isCurrentProjectLive = Boolean(
     liveWorkspace && activeProject.code === liveWorkspace.package.project.code,
   );
+  const myAccessLevel: AccessLevel = normalizeAccessLevel(
+    myEditorProfile?.accessLevel,
+    liveIsAdmin,
+  );
+  const isLiveViewer =
+    isCurrentProjectLive && !liveIsAdmin && myAccessLevel === 'viewer';
+  const isLiveSubcontractor =
+    isCurrentProjectLive && !liveIsAdmin && myAccessLevel === 'subcontractor';
+  const canRead = useCallback(
+    (mod: PermissionModuleId): boolean =>
+      !isCurrentProjectLive
+        ? true
+        : canReadModule(myEditorProfile?.modulePermissions, mod, liveIsAdmin),
+    [isCurrentProjectLive, myEditorProfile?.modulePermissions, liveIsAdmin],
+  );
+  const canWrite = useCallback(
+    (mod: PermissionModuleId): boolean =>
+      !isCurrentProjectLive
+        ? true
+        : canWriteModule(
+            myEditorProfile?.modulePermissions,
+            mod,
+            liveIsAdmin,
+            myAccessLevel,
+          ),
+    [
+      isCurrentProjectLive,
+      myEditorProfile?.modulePermissions,
+      liveIsAdmin,
+      myAccessLevel,
+    ],
+  );
+  const visibleNavItems = useMemo(
+    () => navItems.filter((item) => canRead(item.id)),
+    [canRead],
+  );
+  const effectiveView: View = canRead(activeView)
+    ? activeView
+    : firstReadableView(myEditorProfile?.modulePermissions, liveIsAdmin);
   const activeRooms = useMemo(() => {
     if (isCurrentProjectLive) {
       return liveWorkspace?.roomTableReady ? liveWorkspace.roomHandovers : [];
@@ -1452,6 +1583,9 @@ export default function Home() {
   }
 
   async function handleSaveProjectProfile(next: ProjectProfile) {
+    if (isCurrentProjectLive && !canWrite('admin')) {
+      throw new Error('Proje künyesini güncellemek için Künye düzenleme yetkisi gerekir.');
+    }
     const stamped: ProjectProfile = {
       ...next,
       updatedAt: next.updatedAt || new Date().toISOString(),
@@ -1459,7 +1593,7 @@ export default function Home() {
     projectProfileRef.current = stamped;
     setProjectProfile(stamped);
     saveLocalProjectProfile(stamped, activeProject.code);
-    if (isCurrentProjectLive && liveWorkspace && liveCanEdit && isOnline) {
+    if (isCurrentProjectLive && liveWorkspace && canWrite('admin') && isOnline) {
       setLiveStatus('saving');
       try {
         await upsertLiveProjectAppState(
@@ -1505,9 +1639,12 @@ export default function Home() {
   }
 
   async function handleSaveRoleLockConfig(next: RoleLockConfig) {
+    if (isCurrentProjectLive && !liveIsAdmin) {
+      throw new Error('4-Disiplin onay kilidini değiştirmek için yönetici yetkisi gerekir.');
+    }
     setRoleLockConfig(next);
     saveRoleLockConfig(next);
-    if (isCurrentProjectLive && liveWorkspace && liveCanEdit && isOnline) {
+    if (isCurrentProjectLive && liveWorkspace && liveIsAdmin && isOnline) {
       await upsertLiveProjectAppState(
         liveWorkspace.projectId,
         'role_access_config',
@@ -1540,6 +1677,81 @@ export default function Home() {
     setNotice('4-Disiplin onay kilidi ayarları yerel olarak kaydedildi.');
   }
 
+  async function handleSavePermissionProfiles(next: PermissionProfile[]) {
+    if (isCurrentProjectLive && !liveIsAdmin) {
+      throw new Error(
+        'İzin profillerini değiştirmek için yönetici yetkisi gerekir.',
+      );
+    }
+    const normalized = normalizePermissionProfiles(next);
+    setPermissionProfiles(normalized);
+    saveLocalPermissionProfiles(normalized);
+    if (isCurrentProjectLive && liveWorkspace && liveIsAdmin && isOnline) {
+      setLiveStatus('saving');
+      try {
+        await upsertLiveProjectAppState(
+          liveWorkspace.projectId,
+          'permission_profiles',
+          normalized,
+          liveSession?.user.email,
+        );
+        setLiveWorkspace((current) =>
+          current
+            ? {
+                ...current,
+                appState: {
+                  ...current.appState,
+                  permission_profiles: normalized,
+                },
+              }
+            : current,
+        );
+        if (liveWorkspaceRef.current) {
+          liveWorkspaceRef.current = {
+            ...liveWorkspaceRef.current,
+            appState: {
+              ...liveWorkspaceRef.current.appState,
+              permission_profiles: normalized,
+            },
+          };
+        }
+        setLiveStatus('connected');
+        setNotice('İzin profilleri Supabase bulutuna kaydedildi.');
+      } catch (error) {
+        setLiveStatus('error');
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'İzin profilleri buluta kaydedilemedi.';
+        setNotice(msg);
+        throw error;
+      }
+      return;
+    }
+    setNotice('İzin profilleri yerel olarak kaydedildi.');
+  }
+
+  async function handleSyncPermissionProfileMembers(
+    profileItem: PermissionProfile,
+  ): Promise<{ updatedCount: number }> {
+    if (!isCurrentProjectLive || !liveIsAdmin) {
+      return { updatedCount: 0 };
+    }
+    const result = await bulkSyncPermissionProfileMembers(
+      profileItem.id,
+      profileItem.baseLevel,
+      profileItem.modules,
+    );
+    const updatedList = await fetchLiveAllowedEditors();
+    setAllowedEditors(updatedList);
+    if (result.updatedCount > 0) {
+      setNotice(
+        `"${profileItem.name}" profili bağlı ${result.updatedCount} kullanıcıya uygulandı.`,
+      );
+    }
+    return result;
+  }
+
   async function refreshAllowedEditorsList() {
     if (!liveIsAdmin || !liveWorkspace) return;
     setEditorsLoading(true);
@@ -1557,7 +1769,11 @@ export default function Home() {
   function openAdminSection(tab: AdminTab = 'identity') {
     setAdminTab(tab);
     navigate('admin');
-    if (tab === 'team' && liveIsAdmin && liveWorkspace) {
+    if (
+      (tab === 'team' || tab === 'permissions') &&
+      liveIsAdmin &&
+      liveWorkspace
+    ) {
       void refreshAllowedEditorsList();
     }
   }
@@ -1932,10 +2148,14 @@ export default function Home() {
   ]);
 
   function handleUpdateProcurementPackages(next: ProcurementPackage[]) {
+    if (isCurrentProjectLive && !canWrite('procurement')) {
+      setNotice('Tedarik paketlerini düzenleme yetkiniz bulunmuyor.');
+      return;
+    }
     procurementPackagesRef.current = next;
     setProcurementPackages(next);
     saveProcurementPackages(next);
-    if (isCurrentProjectLive && liveWorkspace && liveCanEdit) {
+    if (isCurrentProjectLive && liveWorkspace && canWrite('procurement')) {
       void upsertLiveProjectAppState(
         liveWorkspace.projectId,
         'procurement_packages',
@@ -1951,11 +2171,17 @@ export default function Home() {
   }
 
   async function handleSaveDocDriveLinks(next: Record<string, string>) {
+    if (isCurrentProjectLive && !canWrite('documents')) return;
     const merged = mergeDocumentDriveLinks(next, docDriveLinksRef.current);
     docDriveLinksRef.current = merged;
     setDocDriveLinks(merged);
     saveDocDriveLinks(merged);
-    if (isCurrentProjectLive && liveWorkspace && liveCanEdit && isOnline) {
+    if (
+      isCurrentProjectLive &&
+      liveWorkspace &&
+      canWrite('documents') &&
+      isOnline
+    ) {
       await upsertLiveProjectAppState(
         liveWorkspace.projectId,
         'document_drive_links',
@@ -1972,7 +2198,9 @@ export default function Home() {
 
   const handleRequestDrawingSignedUrls = useCallback(
     async (paths: string[]): Promise<Record<string, string>> => {
-      if (!supabaseConfigured || !liveCanEditRef.current) return {};
+      if (!supabaseConfigured || authGateStateRef.current !== 'authorized') {
+        return {};
+      }
       const uniquePaths = Array.from(
         new Set(paths.map((path) => path.trim()).filter(Boolean)),
       );
@@ -1997,10 +2225,10 @@ export default function Home() {
 
   useEffect(() => {
     if (
-      activeView !== 'drawings' ||
+      effectiveView !== 'drawings' ||
       !supabaseConfigured ||
       authGateState !== 'authorized' ||
-      !liveCanEdit
+      !canRead('drawings')
     ) {
       return;
     }
@@ -2036,14 +2264,18 @@ export default function Home() {
       }
     });
   }, [
-    activeView,
     authGateState,
+    canRead,
     drawingSheets,
+    effectiveView,
     handleRequestDrawingSignedUrls,
-    liveCanEdit,
   ]);
 
   async function handleUpdateDrawingSheets(nextSheets: ProjectDrawingSheet[]) {
+    if (isCurrentProjectLive && !canWrite('drawings')) {
+      setNotice('Paftaları düzenleme yetkiniz bulunmuyor.');
+      return;
+    }
     const liveOnly = isCurrentProjectLive || supabaseConfigured;
     const sanitizedIncoming = liveOnly
       ? stripDemoDrawingSheets(nextSheets)
@@ -2054,7 +2286,7 @@ export default function Home() {
     const merged = mergeProjectDrawings(sanitizedIncoming, sanitizedCurrent);
     drawingSheetsRef.current = merged;
     setDrawingSheets(merged);
-    if (isCurrentProjectLive && liveWorkspace && liveCanEdit) {
+    if (isCurrentProjectLive && liveWorkspace && canWrite('drawings')) {
       setLiveStatus('saving');
       try {
         await upsertLiveProjectAppState(
@@ -2361,6 +2593,10 @@ export default function Home() {
   }
 
   function navigate(view: View) {
+    if (!canRead(view)) {
+      setNotice('Bu modüle erişim izniniz bulunmuyor.');
+      return;
+    }
     setActiveView(view);
     setMobileMenuOpen(false);
     setNotice(null);
@@ -3845,8 +4081,8 @@ export default function Home() {
   }
 
   async function openHistory() {
-    if (!liveCanEdit || !liveWorkspace) {
-      setNotice('Değişiklik geçmişi yalnızca düzenleyicilere açıktır.');
+    if (!liveWorkspace || (!liveIsAdmin && !canRead('reports'))) {
+      setNotice('Değişiklik geçmişini görüntüleme yetkiniz bulunmuyor.');
       return;
     }
     setHistoryOpen(true);
@@ -3886,7 +4122,7 @@ export default function Home() {
     );
     setRoleLockConfig(nextConfig);
     saveRoleLockConfig(nextConfig);
-    if (ws && liveCanEditRef.current) {
+    if (ws && liveIsAdmin) {
       const updatedWs: LiveWorkspace = {
         ...ws,
         appState: {
@@ -3915,15 +4151,30 @@ export default function Home() {
       currentEmail &&
       normalizeEditorEmail(saved.email) === normalizeEditorEmail(currentEmail)
     ) {
-      setMyEditorProfile({
+      const nextLevel = normalizeAccessLevel(saved.accessLevel, saved.isAdmin);
+      const nextCanEdit = hasAnyWritePermission(
+        saved.modulePermissions,
+        saved.isAdmin,
+        nextLevel,
+      );
+      const nextProfile: MyEditorProfile = {
         authorized: true,
+        canEdit: nextCanEdit,
         isAdmin: saved.isAdmin,
         email: saved.email,
         label: saved.label,
         roleKey: saved.roleKey,
         roleTitle: saved.roleTitle,
         disciplineRole: saved.disciplineRole,
-      });
+        accessLevel: nextLevel,
+        permissionProfileId: saved.permissionProfileId,
+        modulePermissions: saved.modulePermissions,
+        companyName: saved.companyName,
+      };
+      myEditorProfileRef.current = nextProfile;
+      liveCanEditRef.current = nextCanEdit;
+      setMyEditorProfile(nextProfile);
+      setLiveCanEdit(nextCanEdit);
       setLiveIsAdmin(saved.isAdmin);
     }
   }
@@ -3935,22 +4186,36 @@ export default function Home() {
     roleKey: string;
     roleTitle: string;
     disciplineRole: ApprovalRoleId | 'admin' | null;
+    accessLevel?: AccessLevel;
+    permissionProfileId?: string;
+    modulePermissions?: ModulePermissions | null;
+    companyName?: string;
   }) {
     const saved = await upsertLiveAllowedEditor(input);
     const updatedList = await fetchLiveAllowedEditors();
     setAllowedEditors(updatedList);
     await syncRoleAccessConfigAfterEditorMutation(updatedList);
     syncSelfProfileIfMatched(saved);
-    setNotice(`${saved.email} (${saved.roleTitle}) yetkili listesine eklendi.`);
+    const levelLabel =
+      ACCESS_LEVEL_META[normalizeAccessLevel(saved.accessLevel, saved.isAdmin)]
+        .shortLabel;
+    setNotice(
+      `${saved.email} (${levelLabel} · ${saved.roleTitle}) ekip listesine eklendi.`,
+    );
   }
 
   async function handleUpdateAllowedEditorRole(
     email: string,
     patch: {
       label: string;
+      isAdmin?: boolean;
       roleKey: string;
       roleTitle: string;
       disciplineRole: ApprovalRoleId | 'admin' | null;
+      accessLevel?: AccessLevel;
+      permissionProfileId?: string;
+      modulePermissions?: ModulePermissions | null;
+      companyName?: string;
     },
   ) {
     const saved = await updateLiveAllowedEditor(email, patch);
@@ -3958,12 +4223,21 @@ export default function Home() {
     setAllowedEditors(updatedList);
     await syncRoleAccessConfigAfterEditorMutation(updatedList);
     syncSelfProfileIfMatched(saved);
-    setNotice(`${saved.email} için görev (${saved.roleTitle}) güncellendi.`);
+    const levelLabel =
+      ACCESS_LEVEL_META[normalizeAccessLevel(saved.accessLevel, saved.isAdmin)]
+        .shortLabel;
+    setNotice(
+      `${saved.email} (${levelLabel} · ${saved.roleTitle}) güncellendi.`,
+    );
   }
 
   async function handleToggleAllowedEditorAdmin(editor: LiveAllowedEditor) {
+    const nextAdmin = !editor.isAdmin;
     const saved = await updateLiveAllowedEditor(editor.email, {
-      isAdmin: !editor.isAdmin,
+      isAdmin: nextAdmin,
+      accessLevel: nextAdmin ? 'admin' : 'editor',
+      permissionProfileId: nextAdmin ? 'admin' : 'editor',
+      modulePermissions: null,
     });
     const updatedList = await fetchLiveAllowedEditors();
     setAllowedEditors(updatedList);
@@ -4113,16 +4387,16 @@ export default function Home() {
           <p className="mb-3 px-3 text-[10px] font-bold uppercase tracking-[0.14em] text-[#b8cdc6]">
             Çalışma alanı
           </p>
-          {navItems.map(({ id, label, icon: Icon }) => (
+          {visibleNavItems.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
               onClick={() => navigate(id)}
               className={cn(
                 'sidebar-nav-item',
-                activeView === id && 'sidebar-nav-item-active',
+                effectiveView === id && 'sidebar-nav-item-active',
               )}
-              aria-current={activeView === id ? 'page' : undefined}
+              aria-current={effectiveView === id ? 'page' : undefined}
             >
               <Icon className="h-4 w-4" />
               <span>{label}</span>
@@ -4143,37 +4417,39 @@ export default function Home() {
           ))}
         </nav>
         <div className="mt-auto space-y-3">
-          <div className="sidebar-template-card">
-            <div className="flex items-center gap-2 text-[#e6c581]">
-              <ClipboardList className="h-4 w-4" />
-              <span className="text-[10px] font-bold uppercase tracking-[0.1em]">
-                Kurulum şablonu
-              </span>
+          {canWrite('plan') ? (
+            <div className="sidebar-template-card">
+              <div className="flex items-center gap-2 text-[#e6c581]">
+                <ClipboardList className="h-4 w-4" />
+                <span className="text-[10px] font-bold uppercase tracking-[0.1em]">
+                  Kurulum şablonu
+                </span>
+              </div>
+              <p className="mt-2 text-xs font-medium leading-5 text-[#d1e0da]">
+                Excel’i yeni proje başlangıcında doldur; aynı faz, Gantt ve
+                takip matrisi otomatik açılsın.
+              </p>
+              <div className="mt-3 grid gap-2">
+                <a
+                  href={TEMPLATE_URL}
+                  download
+                  className="inline-flex h-7 items-center justify-between rounded-lg bg-[#e4eee8] px-2.5 text-xs font-semibold text-[#285b4d] transition hover:bg-white"
+                >
+                  <span>Excel şablonunu indir</span>
+                  <CloudDownload className="h-3.5 w-3.5" />
+                </a>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="w-full justify-between bg-[#d0e3d9] text-[#285b4d] hover:bg-white"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <span>Kurulum dosyası yükle</span>
+                  <Upload className="h-3.5 w-3.5" />
+                </Button>
+              </div>
             </div>
-            <p className="mt-2 text-xs font-medium leading-5 text-[#d1e0da]">
-              Excel’i yeni proje başlangıcında doldur; aynı faz, Gantt ve takip
-              matrisi otomatik açılsın.
-            </p>
-            <div className="mt-3 grid gap-2">
-              <a
-                href={TEMPLATE_URL}
-                download
-                className="inline-flex h-7 items-center justify-between rounded-lg bg-[#e4eee8] px-2.5 text-xs font-semibold text-[#285b4d] transition hover:bg-white"
-              >
-                <span>Excel şablonunu indir</span>
-                <CloudDownload className="h-3.5 w-3.5" />
-              </a>
-              <Button
-                size="sm"
-                variant="secondary"
-                className="w-full justify-between bg-[#d0e3d9] text-[#285b4d] hover:bg-white"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                <span>Kurulum dosyası yükle</span>
-                <Upload className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
+          ) : null}
           <div className="space-y-2 border-t border-[#304b44] pt-3">
             {myEditorProfile?.roleTitle ? (
               <div className="flex items-center gap-2 rounded-lg border border-[#325449] bg-[#204238] px-2.5 py-2">
@@ -4184,12 +4460,28 @@ export default function Home() {
                   <p className="truncate text-[11px] font-semibold text-[#eef5f2]">
                     {myEditorProfile.label || currentActorName}
                   </p>
-                  <span className="mt-0.5 inline-flex max-w-full items-center gap-1 rounded-full border border-[#dcbf7a]/35 bg-[#294e43] px-2 py-0.5 text-[10px] font-bold text-[#efd194]">
-                    <Briefcase className="h-2.5 w-2.5 shrink-0" />
-                    <span className="truncate">
-                      {myEditorProfile.roleTitle}
-                    </span>
-                  </span>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                    {isLiveViewer ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#8ab7dc]/45 bg-[#1e3d56] px-2 py-0.5 text-[9px] font-bold text-[#c7e2f7]">
+                        <Eye className="h-2.5 w-2.5 shrink-0" />
+                        <span>İzleyici · Salt Okunur</span>
+                      </span>
+                    ) : isLiveSubcontractor ? (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#e2bd78]/45 bg-[#46361a] px-2 py-0.5 text-[9px] font-bold text-[#f4d79b]">
+                        <Shield className="h-2.5 w-2.5 shrink-0" />
+                        <span>
+                          {myEditorProfile.companyName || 'Alt Yüklenici'}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#dcbf7a]/35 bg-[#294e43] px-2 py-0.5 text-[10px] font-bold text-[#efd194]">
+                        <Briefcase className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">
+                          {myEditorProfile.roleTitle}
+                        </span>
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             ) : null}
@@ -4209,7 +4501,9 @@ export default function Home() {
             <div className="flex items-center gap-2 text-[10px] text-[#b8cdc6]">
               <ShieldCheck className="h-3.5 w-3.5 text-[#86b69e]" />
               {liveWorkspace
-                ? 'Supabase canlı kayıt ve audit açık'
+                ? isLiveViewer
+                  ? 'Supabase canlı izleme (Salt okunur)'
+                  : 'Supabase canlı kayıt ve audit açık'
                 : supabaseConfigured
                   ? 'Supabase bağlantısı hazır'
                   : 'Yerel kurulum modu'}
@@ -4269,23 +4563,31 @@ export default function Home() {
           </p>
           {myEditorProfile?.roleTitle ? (
             <span className="mt-2 inline-flex max-w-full items-center gap-1 rounded-full border border-[#dcbf7a]/35 bg-[#294e43] px-2 py-0.5 text-[10px] font-bold text-[#efd194]">
-              <Briefcase className="h-2.5 w-2.5 shrink-0" />
-              <span className="truncate">{myEditorProfile.roleTitle}</span>
+              {isLiveViewer ? (
+                <Eye className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <Briefcase className="h-2.5 w-2.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {isLiveViewer
+                  ? 'İzleyici (Salt Okunur)'
+                  : myEditorProfile.roleTitle}
+              </span>
             </span>
           ) : null}
         </div>
 
         <nav className="mt-5 space-y-1" aria-label="Mobil bölüm menüsü">
-          {navItems.map(({ id, label, icon: Icon }) => (
+          {visibleNavItems.map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
               onClick={() => navigate(id)}
               className={cn(
                 'sidebar-nav-item min-h-[42px]',
-                activeView === id && 'sidebar-nav-item-active',
+                effectiveView === id && 'sidebar-nav-item-active',
               )}
-              aria-current={activeView === id ? 'page' : undefined}
+              aria-current={effectiveView === id ? 'page' : undefined}
             >
               <Icon className="h-4 w-4 shrink-0" />
               <span>{label}</span>
@@ -4324,26 +4626,30 @@ export default function Home() {
               <ChevronRight className="h-4 w-4 text-[#9bc0b3]" />
             </Button>
           ) : null}
-          <a
-            href={TEMPLATE_URL}
-            download
-            className="inline-flex h-10 w-full items-center justify-between rounded-lg bg-[#e4eee8] px-3 text-xs font-semibold text-[#285b4d]"
-          >
-            <span>Excel şablonunu indir</span>
-            <CloudDownload className="h-4 w-4" />
-          </a>
-          <Button
-            size="sm"
-            variant="secondary"
-            className="h-10 w-full justify-between bg-[#d0e3d9] text-xs text-[#285b4d]"
-            onClick={() => {
-              setMobileMenuOpen(false);
-              fileInputRef.current?.click();
-            }}
-          >
-            <span>Kurulum dosyası yükle</span>
-            <Upload className="h-4 w-4" />
-          </Button>
+          {canWrite('plan') ? (
+            <>
+              <a
+                href={TEMPLATE_URL}
+                download
+                className="inline-flex h-10 w-full items-center justify-between rounded-lg bg-[#e4eee8] px-3 text-xs font-semibold text-[#285b4d]"
+              >
+                <span>Excel şablonunu indir</span>
+                <CloudDownload className="h-4 w-4" />
+              </a>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-10 w-full justify-between bg-[#d0e3d9] text-xs text-[#285b4d]"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  fileInputRef.current?.click();
+                }}
+              >
+                <span>Kurulum dosyası yükle</span>
+                <Upload className="h-4 w-4" />
+              </Button>
+            </>
+          ) : null}
         </div>
       </aside>
 
@@ -4442,13 +4748,15 @@ export default function Home() {
               />
               {syncText}
             </span>
-            <a
-              href={TEMPLATE_URL}
-              download
-              className="hidden items-center gap-1.5 rounded-lg border border-[#d6dfdc] bg-white px-2.5 py-1.5 text-[10px] font-bold text-[#365a50] transition hover:bg-[#f5faf7] sm:inline-flex"
-            >
-              <CloudDownload className="h-3.5 w-3.5" /> Şablonu indir
-            </a>
+            {canWrite('plan') ? (
+              <a
+                href={TEMPLATE_URL}
+                download
+                className="hidden items-center gap-1.5 rounded-lg border border-[#d6dfdc] bg-white px-2.5 py-1.5 text-[10px] font-bold text-[#365a50] transition hover:bg-[#f5faf7] sm:inline-flex"
+              >
+                <CloudDownload className="h-3.5 w-3.5" /> Şablonu indir
+              </a>
+            ) : null}
             <button
               id="topbar-daily-alerts-button"
               type="button"
@@ -4488,7 +4796,7 @@ export default function Home() {
                 <span className="hidden sm:inline">Yetkililer</span>
               </button>
             ) : null}
-            {liveCanEdit && liveWorkspace ? (
+            {liveWorkspace && (liveIsAdmin || canRead('reports')) ? (
               <button
                 type="button"
                 className="history-top-button"
@@ -4501,7 +4809,25 @@ export default function Home() {
             {supabaseConfigured ? (
               liveSession ? (
                 <div className="flex items-center gap-1.5">
-                  {myEditorProfile?.roleTitle ? (
+                  {isLiveViewer ? (
+                    <span
+                      title={`${myEditorProfile?.email ?? ''} · İzleyici (Salt Okunur)`}
+                      className="hidden items-center gap-1 rounded-full border border-[#bfd6ea] bg-[#eef6fc] px-2.5 py-1 text-[10px] font-extrabold text-[#1f527d] md:inline-flex"
+                    >
+                      <Eye className="h-3 w-3 shrink-0" />
+                      <span>İzleyici (Salt Okunur)</span>
+                    </span>
+                  ) : isLiveSubcontractor ? (
+                    <span
+                      title={`${myEditorProfile?.email ?? ''} · Alt Yüklenici${myEditorProfile?.companyName ? ` · ${myEditorProfile.companyName}` : ''}`}
+                      className="hidden items-center gap-1 rounded-full border border-[#edd29f] bg-[#fff7e4] px-2.5 py-1 text-[10px] font-extrabold text-[#8d5c16] md:inline-flex"
+                    >
+                      <Shield className="h-3 w-3 shrink-0" />
+                      <span className="max-w-[160px] truncate">
+                        {myEditorProfile?.companyName || 'Alt Yüklenici'}
+                      </span>
+                    </span>
+                  ) : myEditorProfile?.roleTitle ? (
                     <span
                       title={`${myEditorProfile.email}${myEditorProfile.label ? ` · ${myEditorProfile.label}` : ''} · ${myEditorProfile.roleTitle}`}
                       className="hidden items-center gap-1 rounded-full border border-[#c8dfd3] bg-[#eef8f3] px-2.5 py-1 text-[10px] font-bold text-[#1f5c4a] md:inline-flex"
@@ -4594,8 +4920,10 @@ export default function Home() {
             projectCode={activeProject.code}
             projectLocation={activeProject.location}
             hasActivePackage={Boolean(activePackage)}
-            isOverview={activeView === 'overview'}
-            canEdit={!isCurrentProjectLive || liveCanEdit}
+            isOverview={effectiveView === 'overview'}
+            canEdit={canWrite('admin')}
+            canOpenPlan={canRead('plan')}
+            canCreateRecord={canWrite('reports')}
             onOpenPlan={() => navigate('plan')}
             onOpenNewRecord={() => {
               navigate('reports');
@@ -4631,7 +4959,9 @@ export default function Home() {
                     variant="outline"
                     className="h-5 rounded-full border-[#c4d9cc] bg-[#eef8f0] px-2 text-[9px] font-bold text-[#36784a]"
                   >
-                    Çalışma alanı açık
+                    {isLiveViewer
+                      ? 'Canlı izleme · Salt okunur'
+                      : 'Çalışma alanı açık'}
                   </Badge>
                 </div>
                 <p className="mt-1 break-words text-[14px] font-semibold leading-5 text-[#213431] sm:truncate sm:text-[15px]">
@@ -4658,7 +4988,32 @@ export default function Home() {
               <span>Canlı proje verileri Supabase’den yükleniyor…</span>
             </div>
           ) : null}
-          {isCurrentProjectLive && !liveCanEdit && liveStatus !== 'loading' ? (
+          {isLiveViewer && liveStatus !== 'loading' ? (
+            <output className="mb-4 flex flex-col gap-2 rounded-xl border border-[#bfd6ea] bg-[#eef6fc] px-4 py-3 text-xs text-[#1f425f] sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <Eye className="mt-0.5 h-4 w-4 shrink-0 text-[#1f527d]" />
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-bold text-[#183853]">
+                    İzleyici (Salt Okunur) Oturumu — Tüm canlı şantiye
+                    verilerini, paftaları ve raporları anlık inceleyebilir ve
+                    dışa aktarabilirsiniz.
+                  </p>
+                  <p className="text-[11px] leading-relaxed text-[#385b78]">
+                    Veri düzenleme, yeni kayıt ekleme ve onay işlemleri bu hesap
+                    için Supabase veritabanı (RLS) düzeyinde kilitlidir.
+                  </p>
+                </div>
+              </div>
+              <span className="shrink-0 rounded-full border border-[#a9c8e3] bg-white px-2.5 py-1 text-[10px] font-extrabold text-[#1f527d]">
+                Salt Okunur Erişim
+              </span>
+            </output>
+          ) : null}
+          {isCurrentProjectLive &&
+          !liveCanEdit &&
+          !isLiveViewer &&
+          authGateState !== 'authorized' &&
+          liveStatus !== 'loading' ? (
             <output className="mb-4 flex flex-col gap-3 rounded-xl border border-[#ecd3a1] bg-[#fffaf0] px-4 py-3 text-xs text-[#4b3e22] sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-start gap-2.5">
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#9a6b2b]" />
@@ -4692,7 +5047,7 @@ export default function Home() {
             </output>
           ) : null}
 
-          {activeView === 'overview' ? (
+          {effectiveView === 'overview' && canRead('overview') ? (
             <div className="mt-5 space-y-5">
               <MyFieldDesk
                 profile={myEditorProfile}
@@ -4727,34 +5082,36 @@ export default function Home() {
                   onCopyWhatsApp={handleCopyWhatsAppSummary}
                   onArchiveAllToDrive={handleArchiveAllToDrive}
                   archiveBusy={archiveBusy}
-                  canArchiveToDrive={!isCurrentProjectLive || liveCanEdit}
-                  onOpenWeeklyAi={openWeeklyAiPanel}
+                  canArchiveToDrive={canWrite('reports')}
+                  onOpenWeeklyAi={
+                    canRead('reports') ? openWeeklyAiPanel : undefined
+                  }
                 />
               ) : null}
             </div>
           ) : null}
-          {activeView === 'drawings' ? (
+          {effectiveView === 'drawings' && canRead('drawings') ? (
             <ProjectDrawingsView
               sheets={drawingSheets}
               rooms={activeRooms}
               signedUrls={drawingSignedUrls}
               loadingUrls={drawingUrlsLoading}
               actorLabel={currentActorName}
-              canEdit={!isCurrentProjectLive || liveCanEdit}
+              canEdit={canWrite('drawings')}
               isLive={isCurrentProjectLive || supabaseConfigured}
               onRequestSignedUrls={
-                isCurrentProjectLive && liveCanEdit
+                isCurrentProjectLive && canRead('drawings')
                   ? handleRequestDrawingSignedUrls
                   : undefined
               }
               onUpdateSheets={handleUpdateDrawingSheets}
               onUploadSheetAsset={
-                isCurrentProjectLive && liveCanEdit
+                isCurrentProjectLive && canWrite('drawings')
                   ? uploadLiveDrawingAsset
                   : undefined
               }
               onUploadSourcePdfToDrive={
-                isDriveBridgeConfigured()
+                isDriveBridgeConfigured() && canWrite('drawings')
                   ? handleUploadDrawingSourcePdfToDrive
                   : undefined
               }
@@ -4764,7 +5121,7 @@ export default function Home() {
               onOpenKanbanIssue={handleOpenKanbanIssue}
             />
           ) : null}
-          {activeView === 'plan' ? (
+          {effectiveView === 'plan' && canRead('plan') ? (
             <PlanView
               filter={filter}
               filterOptions={filterOptions}
@@ -4778,11 +5135,11 @@ export default function Home() {
               onApplyImport={applyImport}
               isImported={Boolean(activePackage)}
               isLive={isCurrentProjectLive}
-              canEdit={!isCurrentProjectLive || liveCanEdit}
+              canEdit={canWrite('plan')}
               onTaskUpdate={updateTask}
             />
           ) : null}
-          {activeView === 'rooms' ? (
+          {effectiveView === 'rooms' && canRead('rooms') ? (
             <RoomHandoverView
               key={deepLinkRoomCode || 'rooms'}
               rooms={activeRooms}
@@ -4798,10 +5155,10 @@ export default function Home() {
               actorLabel={currentActorName}
               actorEmail={liveSession?.user.email ?? ''}
               isLive={isCurrentProjectLive}
-              canEdit={!isCurrentProjectLive || liveCanEdit}
+              canEdit={canWrite('rooms')}
               canFastTrack={canActorFastTrackHandover({
                 isLive: isCurrentProjectLive,
-                canEdit: !isCurrentProjectLive || liveCanEdit,
+                canEdit: canWrite('rooms'),
                 isAdmin: liveIsAdmin,
                 roleKey: myEditorProfile?.roleKey,
                 disciplineRole: myEditorProfile?.disciplineRole,
@@ -4820,16 +5177,16 @@ export default function Home() {
               onBulkSyncOpenPunchesToKanban={handleBulkSyncRoomPunchesToKanban}
             />
           ) : null}
-          {activeView === 'procurement' ? (
+          {effectiveView === 'procurement' && canRead('procurement') ? (
             <ProcurementView
               packages={procurementPackages}
-              readOnly={isCurrentProjectLive && !liveCanEdit}
+              readOnly={!canWrite('procurement')}
               onUpdatePackages={handleUpdateProcurementPackages}
               rooms={activeRooms}
               projectName={activeProject.name}
             />
           ) : null}
-          {activeView === 'reports' ? (
+          {effectiveView === 'reports' && canRead('reports') ? (
             <div className="space-y-5">
               {weeklyAiPanel.open ? (
                 <WeeklyReportAiPanel
@@ -4853,7 +5210,9 @@ export default function Home() {
                   isLive={isCurrentProjectLive}
                   canWriteLive={
                     !isCurrentProjectLive ||
-                    (liveCanEdit && liveStatus === 'connected' && isOnline)
+                    (canWrite('reports') &&
+                      liveStatus === 'connected' &&
+                      isOnline)
                   }
                   onSaveWeeklyReport={handleSaveAutoWeeklyReport}
                   onApplyAiMasterPlan={handleApplyAiMasterPlan}
@@ -4862,13 +5221,13 @@ export default function Home() {
                   }
                 />
               ) : null}
-              {reportWizardOpen && (
+              {reportWizardOpen && canWrite('reports') && (
                 <ReportImportWizard
                   key={activeProject.code}
                   existing={activeReports}
                   projectName={activeProject.name}
                   canSave={Boolean(
-                    liveCanEdit &&
+                    canWrite('reports') &&
                     liveWorkspace &&
                     liveStatus === 'connected' &&
                     activeProject.code === liveWorkspace.package.project.code,
@@ -4876,13 +5235,13 @@ export default function Home() {
                   onClose={() => setReportWizardOpen(false)}
                   onSave={async (reports) => {
                     if (
-                      !liveCanEdit ||
+                      !canWrite('reports') ||
                       !liveWorkspace ||
                       liveStatus !== 'connected' ||
                       activeProject.code !== liveWorkspace.package.project.code
                     )
                       throw new Error(
-                        'Canlı proje ve düzenleyici girişi gerekir.',
+                        'Canlı proje ve Rapor düzenleme yetkisi gerekir.',
                       );
                     await insertLiveReports(liveWorkspace.projectId, reports);
                     setActivePackage((current) =>
@@ -4924,7 +5283,7 @@ export default function Home() {
               <ReportsView
                 reports={activeReports}
                 isImported={Boolean(activePackage)}
-                readOnly={isCurrentProjectLive && !liveCanEdit}
+                readOnly={!canWrite('reports')}
                 manpowerEntries={manpowerEntries}
                 onNew={() => {
                   setWeeklyAiPanel((cur) => ({ ...cur, open: false }));
@@ -4937,14 +5296,14 @@ export default function Home() {
               />
             </div>
           ) : null}
-          {activeView === 'documents' ? (
+          {effectiveView === 'documents' && canRead('documents') ? (
             <DocumentsView
               items={activeDocuments}
               rawDocuments={rawDocuments}
               projectCode={activeProject.code}
               tasks={activeTasks}
               confirmations={activeConfirmations}
-              readOnly={isCurrentProjectLive && !liveCanEdit}
+              readOnly={!canWrite('documents')}
               actorLabel={currentActorName}
               driveLinks={docDriveLinks}
               onSaveDriveLinks={handleSaveDocDriveLinks}
@@ -4957,7 +5316,7 @@ export default function Home() {
               onImportDocumentsCatalog={handleImportDocumentsCatalog}
             />
           ) : null}
-          {activeView === 'coordination' ? (
+          {effectiveView === 'coordination' && canRead('coordination') ? (
             <CoordinationView
               key={deepLinkKanbanCode || 'coordination'}
               confirmations={activeConfirmations}
@@ -4974,7 +5333,8 @@ export default function Home() {
               isLive={isCurrentProjectLive}
               canSave={
                 !isCurrentProjectLive ||
-                (liveCanEdit && (liveStatus === 'connected' || !isOnline))
+                (canWrite('coordination') &&
+                  (liveStatus === 'connected' || !isOnline))
               }
               initialSelectedCode={deepLinkKanbanCode}
               onInitialSelectedHandled={() => setDeepLinkKanbanCode('')}
@@ -4988,7 +5348,7 @@ export default function Home() {
               }
             />
           ) : null}
-          {activeView === 'admin' ? (
+          {effectiveView === 'admin' && canRead('admin') ? (
             <ProjectAdminView
               activeTab={adminTab}
               onTabChange={setAdminTab}
@@ -5004,13 +5364,14 @@ export default function Home() {
               }}
               isLive={isCurrentProjectLive}
               isAdmin={liveIsAdmin}
-              canEdit={!isCurrentProjectLive || liveCanEdit}
+              canEdit={canWrite('admin')}
               supabaseConfigured={supabaseConfigured}
               driveBridgeConfigured={isDriveBridgeConfigured()}
               currentUserEmail={liveSession?.user.email ?? ''}
               myRoleTitle={myEditorProfile?.roleTitle}
               allowedEditors={allowedEditors}
               editorsLoading={editorsLoading}
+              permissionProfiles={permissionProfiles}
               roleLockConfig={roleLockConfig}
               dailyWebhookConfig={webhookConfig}
               clientExecutiveMode={clientExecutiveMode}
@@ -5020,6 +5381,8 @@ export default function Home() {
               syncingOffline={syncingOffline}
               archiveBusy={archiveBusy}
               onSaveProfile={handleSaveProjectProfile}
+              onSavePermissionProfiles={handleSavePermissionProfiles}
+              onSyncPermissionProfileMembers={handleSyncPermissionProfileMembers}
               onRefreshEditors={refreshAllowedEditorsList}
               onAddEditor={handleAddAllowedEditor}
               onUpdateEditorRole={handleUpdateAllowedEditorRole}
@@ -5080,26 +5443,28 @@ export default function Home() {
             badge?: number;
             badgeClass?: string;
           }>
-        ).map(({ id, label, icon: Icon, badge, badgeClass }) => (
-          <button
-            key={id}
-            type="button"
-            onClick={() => navigate(id)}
-            aria-current={activeView === id ? 'page' : undefined}
-            className={cn(
-              'mobile-bottom-item',
-              activeView === id && 'mobile-bottom-item-active',
-            )}
-          >
-            <Icon className="h-4 w-4" />
-            <span>{label}</span>
-            {typeof badge === 'number' && badge > 0 ? (
-              <span className={cn('mobile-bottom-badge', badgeClass)}>
-                {badge}
-              </span>
-            ) : null}
-          </button>
-        ))}
+        )
+          .filter((item) => canRead(item.id))
+          .map(({ id, label, icon: Icon, badge, badgeClass }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => navigate(id)}
+              aria-current={effectiveView === id ? 'page' : undefined}
+              className={cn(
+                'mobile-bottom-item',
+                effectiveView === id && 'mobile-bottom-item-active',
+              )}
+            >
+              <Icon className="h-4 w-4" />
+              <span>{label}</span>
+              {typeof badge === 'number' && badge > 0 ? (
+                <span className={cn('mobile-bottom-badge', badgeClass)}>
+                  {badge}
+                </span>
+              ) : null}
+            </button>
+          ))}
       </nav>
 
       <DailyAlertsPanel
@@ -5108,7 +5473,7 @@ export default function Home() {
         digest={dailyDigest}
         projectName={activeProject.name}
         webhookConfig={webhookConfig}
-        canEdit={!isCurrentProjectLive || liveCanEdit}
+        canEdit={!isCurrentProjectLive || liveIsAdmin}
         onSaveWebhookConfig={handleSaveWebhookConfig}
         onTriggerSendWebhook={handleTriggerSendWebhook}
         onOpenRoom={handleOpenRoomFromKanban}
@@ -5119,6 +5484,7 @@ export default function Home() {
         open={historyOpen}
         loading={historyLoading}
         audits={audits}
+        canRestore={liveCanEdit}
         onClose={() => setHistoryOpen(false)}
         onRestore={(audit) => void restoreAudit(audit)}
       />
@@ -5128,6 +5494,10 @@ export default function Home() {
         loading={editorsLoading}
         editors={allowedEditors}
         currentUserEmail={liveSession?.user.email ?? ''}
+        permissionProfiles={permissionProfiles}
+        subcontractorCompanies={projectProfile.subcontractors.map(
+          (sub) => sub.companyName,
+        )}
         onClose={() => setEditorsOpen(false)}
         onAddEditor={handleAddAllowedEditor}
         onToggleAdmin={handleToggleAllowedEditorAdmin}

@@ -773,43 +773,49 @@ export function PlanView({
           >
             <CloudDownload className="h-4 w-4" /> Excel şablonunu indir
           </a>
-          <Button
-            className="h-10 bg-[#236b58] text-white hover:bg-[#1d594a] sm:h-9"
-            onClick={onUpload}
-          >
-            <Upload className="h-4 w-4" />{' '}
-            {selectedFile ? 'Dosyayı değiştir' : 'Kurulum dosyası yükle'}
-          </Button>
+          {canEdit ? (
+            <Button
+              className="h-10 bg-[#236b58] text-white hover:bg-[#1d594a] sm:h-9"
+              onClick={onUpload}
+            >
+              <Upload className="h-4 w-4" />{' '}
+              {selectedFile ? 'Dosyayı değiştir' : 'Kurulum dosyası yükle'}
+            </Button>
+          ) : null}
         </div>
       </div>
 
-      <Card className="border-0 bg-[#edf6f1] shadow-none">
-        <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-[#43816c]">
-            <CloudUpload className="h-4 w-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <p className="text-xs font-bold text-[#326450]">
-              {selectedFile
-                ? `Seçilen dosya: ${selectedFile}`
-                : 'Başlangıç Excel şablonu hazır'}
-            </p>
-            <p className="mt-0.5 text-[11px] leading-5 text-[#668478]">
-              PROJE + PLAN zorunlu · BELGELER, TEYİTLER, RAPORLAR isteğe bağlı ·
-              Excel içe aktarma yeni proje / revizyon başlangıcında kullanılır;
-              canlı takip için tekrar yükleme gerekmez.
-            </p>
-          </div>
-          <span className="w-fit rounded-full border border-[#c7dfd2] bg-white px-2.5 py-1 text-[10px] font-bold text-[#4c806d]">
-            .xlsx · .csv · .json
-          </span>
-        </CardContent>
-      </Card>
-      <ImportReview
-        result={importResult}
-        isReading={isReading}
-        onApplyImport={onApplyImport}
-      />
+      {canEdit ? (
+        <>
+          <Card className="border-0 bg-[#edf6f1] shadow-none">
+            <CardContent className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-[#43816c]">
+                <CloudUpload className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-bold text-[#326450]">
+                  {selectedFile
+                    ? `Seçilen dosya: ${selectedFile}`
+                    : 'Başlangıç Excel şablonu hazır'}
+                </p>
+                <p className="mt-0.5 text-[11px] leading-5 text-[#668478]">
+                  PROJE + PLAN zorunlu · BELGELER, TEYİTLER, RAPORLAR isteğe
+                  bağlı · Excel içe aktarma yeni proje / revizyon başlangıcında
+                  kullanılır; canlı takip için tekrar yükleme gerekmez.
+                </p>
+              </div>
+              <span className="w-fit rounded-full border border-[#c7dfd2] bg-white px-2.5 py-1 text-[10px] font-bold text-[#4c806d]">
+                .xlsx · .csv · .json
+              </span>
+            </CardContent>
+          </Card>
+          <ImportReview
+            result={importResult}
+            isReading={isReading}
+            onApplyImport={onApplyImport}
+          />
+        </>
+      ) : null}
       <MainGantt schedule={schedule} />
       <div className="no-scrollbar flex items-center gap-2 overflow-x-auto rounded-xl border border-[#dfe9e4] bg-[#f8fbf9] p-2">
         {filterOptions.map((item) => (
@@ -1001,14 +1007,16 @@ export function ReportsView({
               >
                 <Sparkles className="h-4 w-4" /> Otomatik Haftalık Rapor
               </Button>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => onOpenWeeklyAi('ai-sync')}
-                className="h-10 border-[#edd39f] bg-[#fffaf0] text-xs font-bold text-[#8b5b14] hover:bg-[#fff2d6] sm:h-9"
-              >
-                <Bot className="h-4 w-4" /> AI Master Güncelleme
-              </Button>
+              {!readOnly ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => onOpenWeeklyAi('ai-sync')}
+                  className="h-10 border-[#edd39f] bg-[#fffaf0] text-xs font-bold text-[#8b5b14] hover:bg-[#fff2d6] sm:h-9"
+                >
+                  <Bot className="h-4 w-4" /> AI Master Güncelleme
+                </Button>
+              ) : null}
             </>
           ) : null}
           {DRIVE_REPORTS_ROOT_FOLDER_URL ? (
@@ -1021,12 +1029,14 @@ export function ReportsView({
               <FolderOpen className="h-4 w-4" /> Drive Klasörü
             </a>
           ) : null}
-          <Button
-            onClick={onNew}
-            className="h-10 w-fit bg-[#236b58] text-white hover:bg-[#1d594a] sm:h-9"
-          >
-            <Plus className="h-4 w-4" /> Yeni saha raporu
-          </Button>
+          {!readOnly ? (
+            <Button
+              onClick={onNew}
+              className="h-10 w-fit bg-[#236b58] text-white hover:bg-[#1d594a] sm:h-9"
+            >
+              <Plus className="h-4 w-4" /> Yeni saha raporu
+            </Button>
+          ) : null}
         </div>
       </div>
 

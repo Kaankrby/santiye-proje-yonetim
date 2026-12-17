@@ -18,6 +18,10 @@ create table if not exists public.allowed_editors (
   role_key text not null default 'saha_gorevlisi',
   role_title text not null default 'Saha Görevlisi',
   discipline_role text,
+  access_level text not null default 'editor' check (access_level in ('viewer', 'subcontractor', 'editor')),
+  permission_profile_id text not null default 'editor',
+  module_permissions jsonb,
+  company_name text,
   created_at timestamptz not null default now()
 );
 
@@ -29,6 +33,34 @@ alter table public.allowed_editors
   add column if not exists role_title text not null default 'Saha Görevlisi';
 alter table public.allowed_editors
   add column if not exists discipline_role text;
+alter table public.allowed_editors
+  add column if not exists access_level text not null default 'editor';
+alter table public.allowed_editors
+  add column if not exists permission_profile_id text not null default 'editor';
+alter table public.allowed_editors
+  add column if not exists module_permissions jsonb;
+alter table public.allowed_editors
+  add column if not exists company_name text;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'public.allowed_editors'::regclass
+      and conname = 'allowed_editors_access_level_check'
+  ) then
+    alter table public.allowed_editors
+      add constraint allowed_editors_access_level_check
+      check (access_level in ('viewer', 'subcontractor', 'editor'));
+  end if;
+end;
+$$;
+
+update public.allowed_editors
+set permission_profile_id = 'admin',
+    access_level = 'editor'
+where is_admin = true
+  and (permission_profile_id is distinct from 'admin' or access_level is distinct from 'editor');
 
 create table if not exists public.projects (
   id uuid primary key default gen_random_uuid(),
@@ -185,7 +217,8 @@ create table if not exists public.project_app_state (
     'role_access_config',
     'webhook_config',
     'project_drawings',
-    'project_profile'
+    'project_profile',
+    'permission_profiles'
   )),
   payload jsonb not null default '{}'::jsonb,
   version integer not null default 1,
@@ -221,7 +254,8 @@ begin
       'role_access_config',
       'webhook_config',
       'project_drawings',
-      'project_profile'
+      'project_profile',
+      'permission_profiles'
     ));
 end;
 $$;
@@ -269,7 +303,7 @@ begin
 end;
 $$;
 
-create or replace function public.is_editor()
+create or replace function public.is_project_member()
 returns boolean
 language sql
 stable
@@ -283,7 +317,150 @@ as $$
   );
 $$;
 
-revoke all on function public.is_editor() from public;
+revoke all on function public.is_project_member() from public, anon;
+grant execute on function public.is_project_member() to authenticated;
+
+create or replace function public.effective_module_permission(p_module text)
+returns text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_email text := lower(coalesce(auth.jwt()->>'email', ''));
+  v_is_admin boolean;
+  v_access_level text;
+  v_modules jsonb;
+  v_raw text;
+  v_level text;
+begin
+  if v_email = '' then
+    return 'none';
+  end if;
+
+  select ae.is_admin, ae.access_level, ae.module_permissions
+  into v_is_admin, v_access_level, v_modules
+  from public.allowed_editors as ae
+  where ae.email = v_email
+  limit 1;
+
+  if not found then
+    return 'none';
+  end if;
+
+  if coalesce(v_is_admin, false) then
+    if p_module = 'overview' then
+      return 'view';
+    end if;
+    return 'edit';
+  end if;
+
+  v_access_level := coalesce(nullif(trim(v_access_level), ''), 'editor');
+  if v_access_level not in ('viewer', 'subcontractor', 'editor') then
+    v_access_level := 'editor';
+  end if;
+
+  if v_modules is not null and jsonb_typeof(v_modules) = 'object' then
+    v_raw := nullif(trim(coalesce(v_modules->>p_module, '')), '');
+  end if;
+
+  if v_raw in ('none', 'view', 'edit') then
+    v_level := v_raw;
+  elsif v_access_level = 'viewer' then
+    v_level := 'view';
+  elsif v_access_level = 'subcontractor' then
+    if p_module in ('rooms', 'coordination') then
+      v_level := 'edit';
+    elsif p_module in ('overview', 'drawings', 'plan', 'documents') then
+      v_level := 'view';
+    else
+      v_level := 'none';
+    end if;
+  else
+    if p_module = 'overview' then
+      v_level := 'view';
+    else
+      v_level := 'edit';
+    end if;
+  end if;
+
+  -- Sert güvenlik kuralı: Genel Bakış asla yazılamaz; İzleyici hiçbir modülde yazamaz.
+  if p_module = 'overview' and v_level = 'edit' then
+    v_level := 'view';
+  end if;
+  if v_access_level = 'viewer' and v_level = 'edit' then
+    v_level := 'view';
+  end if;
+
+  return v_level;
+end;
+$$;
+
+revoke all on function public.effective_module_permission(text) from public, anon;
+grant execute on function public.effective_module_permission(text) to authenticated;
+
+create or replace function public.can_read_module(p_module text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select public.effective_module_permission(p_module) in ('view', 'edit');
+$$;
+
+revoke all on function public.can_read_module(text) from public, anon;
+grant execute on function public.can_read_module(text) to authenticated;
+
+create or replace function public.can_write_module(p_module text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select public.effective_module_permission(p_module) = 'edit';
+$$;
+
+revoke all on function public.can_write_module(text) from public, anon;
+grant execute on function public.can_write_module(text) to authenticated;
+
+create or replace function public.is_editor()
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select exists (
+    select 1
+    from public.allowed_editors as ae
+    where ae.email = lower(coalesce(auth.jwt()->>'email', ''))
+      and (
+        coalesce(ae.is_admin, false) = true
+        or (
+          coalesce(ae.access_level, 'editor') <> 'viewer'
+          and exists (
+            select 1
+            from unnest(array[
+              'drawings',
+              'plan',
+              'rooms',
+              'procurement',
+              'reports',
+              'documents',
+              'coordination',
+              'admin'
+            ]) as m(mod)
+            where public.effective_module_permission(m.mod) = 'edit'
+          )
+        )
+      )
+  );
+$$;
+
+revoke all on function public.is_editor() from public, anon;
 grant execute on function public.is_editor() to authenticated;
 
 create or replace function public.is_admin()
@@ -301,7 +478,7 @@ as $$
   );
 $$;
 
-revoke all on function public.is_admin() from public;
+revoke all on function public.is_admin() from public, anon;
 grant execute on function public.is_admin() to authenticated;
 
 create or replace function public.get_my_editor_profile()
@@ -315,12 +492,38 @@ as $$
     (
       select jsonb_build_object(
         'authorized', true,
+        'canEdit', public.is_editor(),
         'isAdmin', coalesce(ae.is_admin, false),
         'email', ae.email,
         'label', coalesce(ae.label, ''),
         'roleKey', coalesce(nullif(trim(ae.role_key), ''), 'saha_gorevlisi'),
         'roleTitle', coalesce(nullif(trim(ae.role_title), ''), 'Saha Görevlisi'),
-        'disciplineRole', ae.discipline_role
+        'disciplineRole', case
+          when coalesce(ae.is_admin, false) then ae.discipline_role
+          when coalesce(ae.access_level, 'editor') = 'viewer' then null::text
+          else ae.discipline_role
+        end,
+        'accessLevel', case
+          when coalesce(ae.is_admin, false) then 'admin'
+          when ae.access_level in ('viewer', 'subcontractor', 'editor') then ae.access_level
+          else 'editor'
+        end,
+        'permissionProfileId', case
+          when coalesce(ae.is_admin, false) then 'admin'
+          else coalesce(nullif(trim(ae.permission_profile_id), ''), coalesce(ae.access_level, 'editor'))
+        end,
+        'modulePermissions', jsonb_build_object(
+          'overview', public.effective_module_permission('overview'),
+          'drawings', public.effective_module_permission('drawings'),
+          'plan', public.effective_module_permission('plan'),
+          'rooms', public.effective_module_permission('rooms'),
+          'procurement', public.effective_module_permission('procurement'),
+          'reports', public.effective_module_permission('reports'),
+          'documents', public.effective_module_permission('documents'),
+          'coordination', public.effective_module_permission('coordination'),
+          'admin', public.effective_module_permission('admin')
+        ),
+        'companyName', coalesce(ae.company_name, '')
       )
       from public.allowed_editors as ae
       where ae.email = lower(coalesce(auth.jwt()->>'email', ''))
@@ -328,12 +531,17 @@ as $$
     ),
     jsonb_build_object(
       'authorized', false,
+      'canEdit', false,
       'isAdmin', false,
       'email', lower(coalesce(auth.jwt()->>'email', '')),
       'label', '',
       'roleKey', '',
       'roleTitle', '',
-      'disciplineRole', null::text
+      'disciplineRole', null::text,
+      'accessLevel', 'viewer',
+      'permissionProfileId', '',
+      'modulePermissions', null::jsonb,
+      'companyName', ''
     )
   );
 $$;
@@ -359,13 +567,24 @@ begin
         using errcode = '42501';
     end if;
   end if;
+
+  if tg_op in ('INSERT', 'UPDATE') then
+    if coalesce(new.is_admin, false) then
+      new.access_level := 'editor';
+      new.permission_profile_id := 'admin';
+      new.module_permissions := null;
+    elsif coalesce(new.access_level, 'editor') = 'viewer' then
+      new.discipline_role := null;
+    end if;
+  end if;
+
   return coalesce(new, old);
 end;
 $$;
 
 drop trigger if exists allowed_editors_guard_admin on public.allowed_editors;
 create trigger allowed_editors_guard_admin
-before update or delete on public.allowed_editors
+before insert or update or delete on public.allowed_editors
 for each row execute function public.guard_allowed_editors_admin();
 
 drop trigger if exists on_auth_user_created on auth.users;
@@ -526,111 +745,187 @@ drop policy if exists "own profile update" on public.profiles;
 create policy "own profile update" on public.profiles
 for update to authenticated using (id = auth.uid()) with check (id = auth.uid());
 
--- Sıfır Silme Politikaları: Tüm proje tablolarında yalnızca SELECT / INSERT / UPDATE izinli, DELETE yasaktır.
+-- Sıfır Silme & Modül Bazlı RBAC Politikaları:
+-- Tüm proje tablolarında yalnızca SELECT / INSERT / UPDATE izinli, DELETE yasaktır.
+-- Okuma/yazma erişimi allowed_editors.access_level ve module_permissions üzerinden RLS düzeyinde zorlanır.
 drop policy if exists "authenticated projects" on public.projects;
 drop policy if exists "editors select projects" on public.projects;
 create policy "editors select projects" on public.projects
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.is_project_member()));
 drop policy if exists "editors insert projects" on public.projects;
 create policy "editors insert projects" on public.projects
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated
+with check ((select public.can_write_module('plan')) or (select public.can_write_module('admin')));
 drop policy if exists "editors update projects" on public.projects;
 create policy "editors update projects" on public.projects
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('plan')) or (select public.can_write_module('admin')))
+with check ((select public.can_write_module('plan')) or (select public.can_write_module('admin')));
 
 drop policy if exists "authenticated revisions" on public.project_revisions;
 drop policy if exists "editors select revisions" on public.project_revisions;
 create policy "editors select revisions" on public.project_revisions
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.is_project_member()));
 drop policy if exists "editors insert revisions" on public.project_revisions;
 create policy "editors insert revisions" on public.project_revisions
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('plan')));
 drop policy if exists "editors update revisions" on public.project_revisions;
 create policy "editors update revisions" on public.project_revisions
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('plan')))
+with check ((select public.can_write_module('plan')));
 
 drop policy if exists "authenticated phases" on public.phases;
 drop policy if exists "editors select phases" on public.phases;
 create policy "editors select phases" on public.phases
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.can_read_module('plan')));
 drop policy if exists "editors insert phases" on public.phases;
 create policy "editors insert phases" on public.phases
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('plan')));
 drop policy if exists "editors update phases" on public.phases;
 create policy "editors update phases" on public.phases
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('plan')))
+with check ((select public.can_write_module('plan')));
 
 drop policy if exists "authenticated tasks" on public.tasks;
 drop policy if exists "editors select all tasks" on public.tasks;
 create policy "editors select all tasks" on public.tasks
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.can_read_module('plan')));
 drop policy if exists "editors insert tasks" on public.tasks;
 create policy "editors insert tasks" on public.tasks
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('plan')));
 drop policy if exists "editors update tasks" on public.tasks;
 create policy "editors update tasks" on public.tasks
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('plan')))
+with check ((select public.can_write_module('plan')));
 
 drop policy if exists "authenticated documents" on public.documents;
 drop policy if exists "editors select documents" on public.documents;
 create policy "editors select documents" on public.documents
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.can_read_module('documents')));
 drop policy if exists "editors insert documents" on public.documents;
 create policy "editors insert documents" on public.documents
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('documents')));
 drop policy if exists "editors update documents" on public.documents;
 create policy "editors update documents" on public.documents
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('documents')))
+with check ((select public.can_write_module('documents')));
 
 drop policy if exists "authenticated confirmations" on public.confirmations;
 drop policy if exists "editors select confirmations" on public.confirmations;
 create policy "editors select confirmations" on public.confirmations
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.can_read_module('coordination')));
 drop policy if exists "editors insert confirmations" on public.confirmations;
 create policy "editors insert confirmations" on public.confirmations
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('coordination')));
 drop policy if exists "editors update confirmations" on public.confirmations;
 create policy "editors update confirmations" on public.confirmations
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('coordination')))
+with check ((select public.can_write_module('coordination')));
 
 drop policy if exists "authenticated reports" on public.reports;
 drop policy if exists "editors select reports" on public.reports;
 create policy "editors select reports" on public.reports
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.can_read_module('reports')));
 drop policy if exists "editors insert reports" on public.reports;
 create policy "editors insert reports" on public.reports
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('reports')));
 drop policy if exists "editors update reports" on public.reports;
 create policy "editors update reports" on public.reports
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('reports')))
+with check ((select public.can_write_module('reports')));
 
 drop policy if exists "authenticated room_handovers" on public.room_handovers;
 drop policy if exists "editors select room_handovers" on public.room_handovers;
 create policy "editors select room_handovers" on public.room_handovers
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.can_read_module('rooms')));
 drop policy if exists "editors insert room_handovers" on public.room_handovers;
 create policy "editors insert room_handovers" on public.room_handovers
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated with check ((select public.can_write_module('rooms')));
 drop policy if exists "editors update room_handovers" on public.room_handovers;
 create policy "editors update room_handovers" on public.room_handovers
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using ((select public.can_write_module('rooms')))
+with check ((select public.can_write_module('rooms')));
 
 drop policy if exists "editors select project_app_state" on public.project_app_state;
 create policy "editors select project_app_state" on public.project_app_state
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated
+using (
+  case state_key
+    when 'project_profile' then (select public.is_project_member())
+    when 'permission_profiles' then (select public.is_project_member())
+    when 'role_access_config' then (select public.is_project_member())
+    when 'webhook_config' then (select public.is_admin())
+    when 'project_drawings' then (select public.can_read_module('drawings'))
+    when 'manpower_log' then (select public.can_read_module('reports'))
+    when 'procurement_packages' then (select public.can_read_module('procurement'))
+    when 'document_drive_links' then (select public.can_read_module('documents'))
+    else (select public.is_admin())
+  end
+);
+
 drop policy if exists "editors insert project_app_state" on public.project_app_state;
 create policy "editors insert project_app_state" on public.project_app_state
-for insert to authenticated with check ((select public.is_editor()));
+for insert to authenticated
+with check (
+  case state_key
+    when 'project_profile' then (select public.can_write_module('admin'))
+    when 'permission_profiles' then (select public.is_admin())
+    when 'role_access_config' then (select public.is_admin())
+    when 'webhook_config' then (select public.is_admin())
+    when 'project_drawings' then (select public.can_write_module('drawings'))
+    when 'manpower_log' then (select public.can_write_module('reports'))
+    when 'procurement_packages' then (select public.can_write_module('procurement'))
+    when 'document_drive_links' then (select public.can_write_module('documents'))
+    else (select public.is_admin())
+  end
+);
+
 drop policy if exists "editors update project_app_state" on public.project_app_state;
 create policy "editors update project_app_state" on public.project_app_state
-for update to authenticated using ((select public.is_editor())) with check ((select public.is_editor()));
+for update to authenticated
+using (
+  case state_key
+    when 'project_profile' then (select public.can_write_module('admin'))
+    when 'permission_profiles' then (select public.is_admin())
+    when 'role_access_config' then (select public.is_admin())
+    when 'webhook_config' then (select public.is_admin())
+    when 'project_drawings' then (select public.can_write_module('drawings'))
+    when 'manpower_log' then (select public.can_write_module('reports'))
+    when 'procurement_packages' then (select public.can_write_module('procurement'))
+    when 'document_drive_links' then (select public.can_write_module('documents'))
+    else (select public.is_admin())
+  end
+)
+with check (
+  case state_key
+    when 'project_profile' then (select public.can_write_module('admin'))
+    when 'permission_profiles' then (select public.is_admin())
+    when 'role_access_config' then (select public.is_admin())
+    when 'webhook_config' then (select public.is_admin())
+    when 'project_drawings' then (select public.can_write_module('drawings'))
+    when 'manpower_log' then (select public.can_write_module('reports'))
+    when 'procurement_packages' then (select public.can_write_module('procurement'))
+    when 'document_drive_links' then (select public.can_write_module('documents'))
+    else (select public.is_admin())
+  end
+);
 
 drop policy if exists "authenticated read audits" on public.audit_logs;
 create policy "authenticated read audits" on public.audit_logs
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated
+using ((select public.is_admin()) or (select public.can_read_module('reports')));
+
 drop policy if exists "editors read allowed_editors" on public.allowed_editors;
 create policy "editors read allowed_editors" on public.allowed_editors
-for select to authenticated using ((select public.is_editor()));
+for select to authenticated using ((select public.is_project_member()));
+
 drop policy if exists "admins manage allowed_editors" on public.allowed_editors;
 create policy "admins manage allowed_editors" on public.allowed_editors
 for all to authenticated
@@ -694,18 +989,18 @@ on conflict (id) do update set
 drop policy if exists "editors select project drawings" on storage.objects;
 create policy "editors select project drawings" on storage.objects
 for select to authenticated
-using (bucket_id = 'project-drawings' and (select public.is_editor()));
+using (bucket_id = 'project-drawings' and (select public.can_read_module('drawings')));
 
 drop policy if exists "editors insert project drawings" on storage.objects;
 create policy "editors insert project drawings" on storage.objects
 for insert to authenticated
-with check (bucket_id = 'project-drawings' and (select public.is_editor()));
+with check (bucket_id = 'project-drawings' and (select public.can_write_module('drawings')));
 
 drop policy if exists "editors update project drawings" on storage.objects;
 create policy "editors update project drawings" on storage.objects
 for update to authenticated
-using (bucket_id = 'project-drawings' and (select public.is_editor()))
-with check (bucket_id = 'project-drawings' and (select public.is_editor()));
+using (bucket_id = 'project-drawings' and (select public.can_write_module('drawings')))
+with check (bucket_id = 'project-drawings' and (select public.can_write_module('drawings')));
 
 insert into public.projects(
   id, code, name, location, client, manager, start_date, target_date, template_name
@@ -794,8 +1089,8 @@ declare
   v_task_codes text[];
   v_next_revision integer;
 begin
-  if not public.is_editor() then
-    raise exception 'Canlı plan içe aktarmak için düzenleyici yetkisi gerekir.'
+  if not public.can_write_module('plan') then
+    raise exception 'Canlı plan içe aktarmak için İş Planı düzenleme yetkisi gerekir.'
       using errcode = '42501';
   end if;
 
@@ -933,7 +1228,10 @@ begin
     and is_archived = false
     and not (task_code = any(v_task_codes));
 
-  if v_documents is not null and jsonb_typeof(v_documents) = 'array' and jsonb_array_length(v_documents) > 0 then
+  if public.can_write_module('documents')
+     and v_documents is not null
+     and jsonb_typeof(v_documents) = 'array'
+     and jsonb_array_length(v_documents) > 0 then
     insert into public.documents(
       project_id,
       code,
@@ -969,7 +1267,10 @@ begin
       note = excluded.note;
   end if;
 
-  if v_confirmations is not null and jsonb_typeof(v_confirmations) = 'array' and jsonb_array_length(v_confirmations) > 0 then
+  if public.can_write_module('coordination')
+     and v_confirmations is not null
+     and jsonb_typeof(v_confirmations) = 'array'
+     and jsonb_array_length(v_confirmations) > 0 then
     insert into public.confirmations(
       project_id,
       code,
@@ -1005,7 +1306,10 @@ begin
       closing_document = excluded.closing_document;
   end if;
 
-  if v_reports is not null and jsonb_typeof(v_reports) = 'array' and jsonb_array_length(v_reports) > 0 then
+  if public.can_write_module('reports')
+     and v_reports is not null
+     and jsonb_typeof(v_reports) = 'array'
+     and jsonb_array_length(v_reports) > 0 then
     insert into public.reports(
       project_id,
       code,

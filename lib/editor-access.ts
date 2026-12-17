@@ -1,3 +1,7 @@
+import type {
+  AccessLevel,
+  ModulePermissions,
+} from './permissions.ts';
 import type { ApprovalRoleId } from './room-handover.ts';
 
 export const PREDEFINED_EDITOR_ROLES = [
@@ -5,56 +9,79 @@ export const PREDEFINED_EDITOR_ROLES = [
     key: 'isveren',
     title: 'İşveren / İşveren Temsilcisi',
     defaultDisciplineRole: 'client',
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'proje_muduru',
     title: 'Proje Müdürü',
     defaultDisciplineRole: 'project_manager',
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'saha_koordinatoru',
     title: 'Saha Koordinatörü',
     defaultDisciplineRole: 'site_coordinator',
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'mekanik_koordinator',
     title: 'Mekanik Koordinatör',
     defaultDisciplineRole: 'mechanical_coordinator',
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'elektrik_koordinatoru',
     title: 'Elektrik Koordinatörü',
     defaultDisciplineRole: null,
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'mimari_koordinator',
     title: 'Mimari & İnce İşler Koordinatörü',
     defaultDisciplineRole: null,
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'saha_gorevlisi',
     title: 'Saha Görevlisi / Şantiye Şefi',
     defaultDisciplineRole: 'site_coordinator',
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'kalite_isg',
     title: 'Kalite (QA/QC) & İSG Görevlisi',
     defaultDisciplineRole: null,
+    defaultAccessLevel: 'editor',
   },
   {
     key: 'tedarik_ihale',
     title: 'Tedarik & İhale Sorumlusu',
     defaultDisciplineRole: null,
+    defaultAccessLevel: 'editor',
+  },
+  {
+    key: 'alt_yuklenici',
+    title: 'Alt Yüklenici / Taşeron Sorumlusu',
+    defaultDisciplineRole: null,
+    defaultAccessLevel: 'subcontractor',
+  },
+  {
+    key: 'izleyici',
+    title: 'İzleyici / Danışman (Salt Okunur)',
+    defaultDisciplineRole: null,
+    defaultAccessLevel: 'viewer',
   },
   {
     key: 'diger',
     title: 'Diğer (Özel Görev)',
     defaultDisciplineRole: null,
+    defaultAccessLevel: 'editor',
   },
 ] as const satisfies readonly {
   key: string;
   title: string;
   defaultDisciplineRole: ApprovalRoleId | null;
+  defaultAccessLevel: AccessLevel;
 }[];
 
 export type PredefinedEditorRoleKey =
@@ -68,16 +95,25 @@ export type AllowedEditorRecord = {
   roleKey: string;
   roleTitle: string;
   disciplineRole: ApprovalRoleId | 'admin' | null;
+  accessLevel?: AccessLevel;
+  permissionProfileId?: string;
+  modulePermissions?: ModulePermissions;
+  companyName?: string;
 };
 
 export type MyEditorProfile = {
   authorized: boolean;
+  canEdit?: boolean;
   isAdmin: boolean;
   email: string;
   label: string;
   roleKey: string;
   roleTitle: string;
   disciplineRole: ApprovalRoleId | 'admin' | null;
+  accessLevel?: AccessLevel;
+  permissionProfileId?: string;
+  modulePermissions?: ModulePermissions;
+  companyName?: string;
 };
 
 export function resolveEditorRole(
@@ -87,6 +123,7 @@ export function resolveEditorRole(
   roleKey: string;
   roleTitle: string;
   defaultDisciplineRole: ApprovalRoleId | null;
+  defaultAccessLevel: AccessLevel;
 } {
   const normalizedKey = roleKey.trim().toLocaleLowerCase('tr-TR');
   if (normalizedKey && normalizedKey !== 'diger') {
@@ -98,6 +135,7 @@ export function resolveEditorRole(
         roleKey: preset.key,
         roleTitle: preset.title,
         defaultDisciplineRole: preset.defaultDisciplineRole,
+        defaultAccessLevel: preset.defaultAccessLevel,
       };
     }
   }
@@ -106,6 +144,7 @@ export function resolveEditorRole(
     roleKey: 'diger',
     roleTitle: customRoleTitle?.trim() || 'Proje Ekibi Üyesi',
     defaultDisciplineRole: null,
+    defaultAccessLevel: 'editor',
   };
 }
 

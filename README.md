@@ -30,6 +30,7 @@ Kurulum yapmadan tarayıcınızda deneyin: **[https://kaankrby.github.io/santiye
 - **Saha Kanban, Sorumlu Atama & Tedarik/İhale:** Acil/kritik eksik listeleri, mevcut proje ekibi (`allowed_editors`) ve alt yüklenicilerden tek tıkla sorumlu atama, mahal eksikleriyle çift yönlü senkronizasyon ve keşif/metraj (BOQ) ilerleme analizi.
 - **Pafta / Revit PDF Okuyucu:** Vektörel PDF paftalarından otomatik mahal etiketi (`PRJ/101/001`, `M-101` vb.) hotspot çıkarımı, **Pafta Paketi JSON** dışa/içe aktarma ve zumlu inceleme.
 - **Belgeler & Revizyonlar Yönetimi:** Yeni belge ekleme, satır içi düzenleme, eski dosya/Drive bağlantısını not geçmişinde koruyan sıfır-silmeli revizyon artırma, disiplin/durum filtreleme ve JSON/CSV dışa/içe aktarma.
+- **Rol, İzin Profilleri & Canlı Erişim Denetimi (Supabase RLS):** 4 hazır profil (**Yönetici**, **Düzenleyici**, **Alt Yüklenici**, **İzleyici / Salt Okunur**) + özel taşeron/işveren profilleri, 9 modül bazlı **Gizli / İzleyici / Düzenleyici** matrisi, kişi bazlı modül istisnası, firma eşleştirme ve **Canlı Erişim Denetim Tablosu** — kısıtlar hem arayüzde hem **Supabase PostgreSQL RLS** düzeyinde zorlanır.
 - **Proje Künyesi, Artistik Ana Sayfa Vitrini & Yönetim Merkezi:** Özelleştirilebilir ana sayfa başlığı ve kapak görseli vitrini (Üst/Orta/Alt kadraj + tam ekran önizleme), işveren/müellif/ruhsat künyesi, alt yüklenici rehberi, yetkili ekip & 4-disiplin kilidi, webhook bildirimleri, Google Drive köprüsü ve white-label HTML/PWA başlıkları tek ekranda.
 - **Günlük Saha Raporu, Puantaj & Yönetici Özeti:** WhatsApp özet metni, 4 sekmeli `.xlsx` yönetici raporu ve Markdown arşiv dışa aktarımı.
 - **Sıfır Silme (Append-Only) Google Drive Arşivi:** Kendi Google Drive’ınızda kat/mahal, Kanban, rapor ve doküman klasörlerine sürüm korumalı otomatik arşivleme.
@@ -67,7 +68,7 @@ npm run dev
 ## 2. Supabase Kurulumu (Canlı Veritabanı & Google OAuth)
 
 1. [Supabase](https://supabase.com) üzerinde ücretsiz yeni bir proje oluşturun.
-2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını yükseltiyorsanız [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql) ve [`supabase/migrations/20261216_add_project_profile_state.sql`](supabase/migrations/20261216_add_project_profile_state.sql) migrasyonlarını çalıştırın.
+2. **SQL Editor** ekranını açıp [`supabase/schema.sql`](supabase/schema.sql) dosyasının tamamını yapıştırıp çalıştırın (`PROJE-001` başlangıç verileri idempotent biçimde eklenir). Mevcut canlı bir veritabanını yükseltiyorsanız [`supabase/migrations/20261216_add_room_specs.sql`](supabase/migrations/20261216_add_room_specs.sql), [`supabase/migrations/20261216_add_project_profile_state.sql`](supabase/migrations/20261216_add_project_profile_state.sql) ve [`supabase/migrations/20261217_add_permission_profiles_rbac.sql`](supabase/migrations/20261217_add_permission_profiles_rbac.sql) migrasyonlarını çalıştırın.
 3. İlk yönetici hesabınızı SQL Editor üzerinden ekleyin:
 
 ```sql

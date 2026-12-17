@@ -75,6 +75,20 @@ import {
   buildMyFieldDeskSummary,
   resolveApprovalRoleForProfile,
 } from '../lib/my-field-desk.ts';
+import {
+  BUILT_IN_PERMISSION_PROFILES,
+  canReadModule,
+  canWriteModule,
+  defaultModulesForAccessLevel,
+  firstReadableView,
+  hasAnyWritePermission,
+  normalizeAccessLevel,
+  normalizeModulePermissions,
+  normalizePermissionProfiles,
+  slugifyProfileId,
+  summarizeModulePermissions,
+  toDbAccessLevel,
+} from '../lib/permissions.ts';
 import { CONFIRMATION_STATUSES, parsePlanFile } from '../lib/plan-import.ts';
 import {
   DEFAULT_PROCUREMENT_PACKAGES,
@@ -4262,13 +4276,178 @@ const demoAssignees = buildAssigneeOptions({
   editors: [],
   includeDemoFallback: true,
 });
-assert.equal(demoAssignees.length, 4);
+// Demo viewer (İşveren Temsilcisi) is excluded from task/Kanban assignees
+assert.equal(demoAssignees.length, 3);
+assert.equal(
+  demoAssignees.some((item) => item.email === 'isveren@example.com'),
+  false,
+);
 const liveEmptyAssignees = buildAssigneeOptions({
   editors: [],
   includeDemoFallback: false,
 });
 assert.equal(liveEmptyAssignees.length, 0);
 
+// Viewer exclusion & subcontractor company grouping in Assignee Picker
+const rbacAssignees = buildAssigneeOptions({
+  editors: [
+    {
+      email: 'viewer@example.com',
+      label: 'Denetçi İzleyici',
+      roleTitle: 'İzleyici / Danışman (Salt Okunur)',
+      accessLevel: 'viewer',
+    },
+    {
+      email: 'hvac@example.com',
+      label: 'Hasan Usta',
+      roleTitle: 'Alt Yüklenici / Taşeron Sorumlusu',
+      accessLevel: 'subcontractor',
+      companyName: 'Beta Mekanik A.Ş.',
+    },
+  ],
+  includeDemoFallback: false,
+});
+assert.equal(rbacAssignees.length, 1);
+assert.equal(rbacAssignees[0].group, 'subcontractor');
+assert.equal(rbacAssignees[0].value, 'Hasan Usta');
+assert.ok(rbacAssignees[0].label.includes('Beta Mekanik A.Ş.'));
+
+// RBAC Permission Profiles, Module Matrix & Hard Security Invariants
+assert.equal(BUILT_IN_PERMISSION_PROFILES.length, 4);
+assert.equal(normalizeAccessLevel('viewer', true), 'admin');
+assert.equal(normalizeAccessLevel('viewer', false), 'viewer');
+assert.equal(normalizeAccessLevel('subcontractor', false), 'subcontractor');
+assert.equal(normalizeAccessLevel('unknown', false), 'editor');
+assert.equal(toDbAccessLevel('admin'), 'editor');
+assert.equal(toDbAccessLevel('viewer'), 'viewer');
+assert.equal(toDbAccessLevel('subcontractor'), 'subcontractor');
+
+// Hard invariant: Viewer can NEVER have 'edit' even if tampered
+const tamperedViewer = normalizeModulePermissions(
+  {
+    overview: 'edit',
+    drawings: 'edit',
+    plan: 'edit',
+    rooms: 'edit',
+    procurement: 'none',
+    reports: 'edit',
+    documents: 'edit',
+    coordination: 'edit',
+    admin: 'edit',
+  },
+  'viewer',
+);
+assert.equal(tamperedViewer.overview, 'view');
+assert.equal(tamperedViewer.rooms, 'view');
+assert.equal(tamperedViewer.procurement, 'none');
+assert.equal(tamperedViewer.admin, 'view');
+assert.equal(canReadModule(tamperedViewer, 'rooms', false), true);
+assert.equal(canReadModule(tamperedViewer, 'procurement', false), false);
+assert.equal(canWriteModule(tamperedViewer, 'rooms', false, 'viewer'), false);
+assert.equal(hasAnyWritePermission(tamperedViewer, false, 'viewer'), false);
+
+// Subcontractor default profile hides procurement, reports, admin; edits rooms & coordination
+const subDefaults = defaultModulesForAccessLevel('subcontractor');
+assert.equal(canReadModule(subDefaults, 'drawings', false), true);
+assert.equal(canWriteModule(subDefaults, 'drawings', false, 'subcontractor'), false);
+assert.equal(canWriteModule(subDefaults, 'rooms', false, 'subcontractor'), true);
+assert.equal(canWriteModule(subDefaults, 'coordination', false, 'subcontractor'), true);
+assert.equal(canReadModule(subDefaults, 'procurement', false), false);
+assert.equal(canReadModule(subDefaults, 'reports', false), false);
+assert.equal(canReadModule(subDefaults, 'admin', false), false);
+assert.equal(hasAnyWritePermission(subDefaults, false, 'subcontractor'), true);
+assert.deepEqual(summarizeModulePermissions(subDefaults), {
+  editCount: 2,
+  viewCount: 4,
+  noneCount: 3,
+});
+
+// Overview is never writable even for admin/editor
+assert.equal(defaultModulesForAccessLevel('admin').overview, 'view');
+assert.equal(
+  normalizeModulePermissions({ overview: 'edit' }, 'editor').overview,
+  'view',
+);
+
+// firstReadableView skips hidden modules
+const roomsOnlyModules = normalizeModulePermissions(
+  {
+    overview: 'none',
+    drawings: 'none',
+    plan: 'none',
+    rooms: 'edit',
+    procurement: 'none',
+    reports: 'none',
+    documents: 'none',
+    coordination: 'none',
+    admin: 'none',
+  },
+  'subcontractor',
+);
+assert.equal(firstReadableView(roomsOnlyModules, false), 'rooms');
+
+// Custom profile normalization & slugify
+const customId1 = slugifyProfileId('Mekanik Taşeron', new Set(['admin', 'editor']));
+assert.equal(customId1, 'mekanik-taseron');
+const customId2 = slugifyProfileId('Mekanik Taşeron', new Set(['mekanik-taseron']));
+assert.equal(customId2, 'mekanik-taseron-2');
+
+const normalizedProfiles = normalizePermissionProfiles([
+  {
+    id: 'admin',
+    name: 'Hacked Admin',
+    baseLevel: 'viewer',
+    modules: { rooms: 'none' },
+  },
+  {
+    id: 'mekanik-taseron',
+    name: 'Mekanik Taşeron',
+    description: 'Mekanik taşeron özel profili',
+    baseLevel: 'subcontractor',
+    modules: {
+      overview: 'view',
+      drawings: 'view',
+      plan: 'none',
+      rooms: 'edit',
+      procurement: 'none',
+      reports: 'none',
+      documents: 'view',
+      coordination: 'edit',
+      admin: 'none',
+    },
+  },
+]);
+assert.equal(normalizedProfiles.length, 5);
+const lockedAdminProfile = normalizedProfiles.find((p) => p.id === 'admin');
+assert.equal(lockedAdminProfile?.baseLevel, 'admin');
+assert.equal(lockedAdminProfile?.modules.rooms, 'edit');
+const customSubProfile = normalizedProfiles.find(
+  (p) => p.id === 'mekanik-taseron',
+);
+assert.equal(customSubProfile?.isSystem, false);
+assert.equal(customSubProfile?.modules.plan, 'none');
+assert.equal(customSubProfile?.modules.rooms, 'edit');
+
+// SQL Schema & v1.4.0 RBAC migration integrity
+const rbacMigrationSql = await fs.readFile(
+  path.join(
+    root,
+    'supabase/migrations/20261217_add_permission_profiles_rbac.sql',
+  ),
+  'utf8',
+);
+for (const sqlDoc of [schemaSql, rbacMigrationSql]) {
+  assert.ok(sqlDoc.includes('public.is_project_member()'));
+  assert.ok(sqlDoc.includes('public.effective_module_permission(p_module text)'));
+  assert.ok(sqlDoc.includes('public.can_read_module(p_module text)'));
+  assert.ok(sqlDoc.includes('public.can_write_module(p_module text)'));
+  assert.ok(sqlDoc.includes("'permission_profiles'"));
+  assert.ok(sqlDoc.includes('access_level'));
+  assert.ok(sqlDoc.includes('permission_profile_id'));
+  assert.ok(sqlDoc.includes('module_permissions'));
+  assert.ok(sqlDoc.includes('company_name'));
+}
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner & Assignee Picker tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker & RBAC Permission Profiles tests passed.',
 );

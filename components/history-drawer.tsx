@@ -10,12 +10,14 @@ export function HistoryDrawer({
   open,
   loading,
   audits,
+  canRestore = true,
   onClose,
   onRestore,
 }: {
   open: boolean;
   loading: boolean;
   audits: LiveAuditLog[];
+  canRestore?: boolean;
   onClose: () => void;
   onRestore: (audit: LiveAuditLog) => void;
 }) {
@@ -85,7 +87,7 @@ export function HistoryDrawer({
                       audit.actorEmail ||
                       'Sistem kullanıcısı'}
                   </p>
-                  {audit.oldValues && audit.action !== 'INSERT' ? (
+                  {canRestore && audit.oldValues && audit.action !== 'INSERT' ? (
                     <button
                       type="button"
                       className="history-restore-button"

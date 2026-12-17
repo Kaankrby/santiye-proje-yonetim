@@ -1,3 +1,4 @@
+import type { AccessLevel } from './permissions.ts';
 import type { ProjectSubcontractor } from './project-profile.ts';
 import type { DisciplineRoleAssignment } from './role-access.ts';
 import type { ApprovalRoleId } from './room-handover.ts';
@@ -9,6 +10,8 @@ export type TeamMemberLike = {
   roleKey?: string;
   roleTitle?: string;
   disciplineRole?: ApprovalRoleId | 'admin' | null;
+  accessLevel?: AccessLevel;
+  companyName?: string;
   createdAt?: string | null;
 };
 
@@ -30,6 +33,7 @@ export const DEMO_TEAM_ROSTER: readonly TeamMemberLike[] = [
     roleKey: 'proje_muduru',
     roleTitle: 'Proje Müdürü',
     disciplineRole: 'project_manager',
+    accessLevel: 'admin',
     createdAt: '2026-09-01T08:00:00Z',
   },
   {
@@ -39,6 +43,7 @@ export const DEMO_TEAM_ROSTER: readonly TeamMemberLike[] = [
     roleKey: 'saha_koordinatoru',
     roleTitle: 'Saha Koordinatörü',
     disciplineRole: 'site_coordinator',
+    accessLevel: 'editor',
     createdAt: '2026-09-02T09:00:00Z',
   },
   {
@@ -48,6 +53,7 @@ export const DEMO_TEAM_ROSTER: readonly TeamMemberLike[] = [
     roleKey: 'mekanik_koordinator',
     roleTitle: 'Mekanik Koordinatör',
     disciplineRole: 'mechanical_coordinator',
+    accessLevel: 'editor',
     createdAt: '2026-09-02T09:15:00Z',
   },
   {
@@ -57,6 +63,7 @@ export const DEMO_TEAM_ROSTER: readonly TeamMemberLike[] = [
     roleKey: 'isveren',
     roleTitle: 'İşveren',
     disciplineRole: 'client',
+    accessLevel: 'viewer',
     createdAt: '2026-09-03T10:00:00Z',
   },
 ];
@@ -91,9 +98,13 @@ export function buildAssigneeOptions(input: {
         : [];
 
   for (const member of teamSource) {
+    if (!member.isAdmin && member.accessLevel === 'viewer') {
+      continue;
+    }
     const cleanEmail = member.email.trim();
     const cleanLabel = member.label.trim();
     const cleanRole = (member.roleTitle ?? '').trim();
+    const cleanCompany = (member.companyName ?? '').trim();
     const value = cleanLabel || cleanEmail;
     if (!value) continue;
 
@@ -105,8 +116,15 @@ export function buildAssigneeOptions(input: {
     const hasDistinctRole = Boolean(
       cleanRole && norm(cleanRole) !== norm(value),
     );
-    const displayLabel = hasDistinctRole
-      ? `${value} · ${cleanRole}`
+    const suffix = cleanCompany
+      ? hasDistinctRole
+        ? `${cleanCompany} · ${cleanRole}`
+        : cleanCompany
+      : hasDistinctRole
+        ? cleanRole
+        : '';
+    const displayLabel = suffix
+      ? `${value} · ${suffix}`
       : cleanEmail && norm(cleanEmail) !== norm(value)
         ? `${value} (${cleanEmail})`
         : value;
@@ -114,7 +132,7 @@ export function buildAssigneeOptions(input: {
     options.push({
       value,
       label: displayLabel,
-      group: 'team',
+      group: member.accessLevel === 'subcontractor' ? 'subcontractor' : 'team',
       ...(cleanEmail ? { email: cleanEmail } : {}),
       ...(cleanRole ? { roleTitle: cleanRole } : {}),
     });

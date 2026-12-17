@@ -106,6 +106,8 @@ export function ProjectHeroBanner({
   hasActivePackage,
   isOverview,
   canEdit,
+  canOpenPlan = true,
+  canCreateRecord = true,
   onOpenPlan,
   onOpenNewRecord,
   onSaveProfile,
@@ -117,6 +119,8 @@ export function ProjectHeroBanner({
   hasActivePackage: boolean;
   isOverview: boolean;
   canEdit: boolean;
+  canOpenPlan?: boolean;
+  canCreateRecord?: boolean;
   onOpenPlan: () => void;
   onOpenNewRecord: () => void;
   onSaveProfile: (next: ProjectProfile) => Promise<void> | void;
@@ -318,21 +322,25 @@ export function ProjectHeroBanner({
               </p>
 
               <div className="no-print mt-5 flex flex-wrap items-center gap-2.5">
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="h-10 border-white/25 bg-white/12 text-[#f6faf8] backdrop-blur-md hover:border-white/40 hover:bg-white/20 hover:text-white sm:h-9"
-                  onClick={onOpenPlan}
-                >
-                  <ClipboardList className="h-4 w-4" /> Ana iş planı
-                </Button>
-                <Button
-                  type="button"
-                  className="h-10 bg-[#dca852] font-bold text-[#132c25] shadow-[0_10px_24px_rgba(0,0,0,0.26)] hover:bg-[#e7b766] sm:h-9"
-                  onClick={onOpenNewRecord}
-                >
-                  <Plus className="h-4 w-4" /> Yeni kayıt
-                </Button>
+                {canOpenPlan ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="h-10 border-white/25 bg-white/12 text-[#f6faf8] backdrop-blur-md hover:border-white/40 hover:bg-white/20 hover:text-white sm:h-9"
+                    onClick={onOpenPlan}
+                  >
+                    <ClipboardList className="h-4 w-4" /> Ana iş planı
+                  </Button>
+                ) : null}
+                {canCreateRecord ? (
+                  <Button
+                    type="button"
+                    className="h-10 bg-[#dca852] font-bold text-[#132c25] shadow-[0_10px_24px_rgba(0,0,0,0.26)] hover:bg-[#e7b766] sm:h-9"
+                    onClick={onOpenNewRecord}
+                  >
+                    <Plus className="h-4 w-4" /> Yeni kayıt
+                  </Button>
+                ) : null}
               </div>
             </div>
 
@@ -384,19 +392,23 @@ export function ProjectHeroBanner({
             <p className="page-lead">{heroCopy.subtitle}</p>
           </div>
           <div className="no-print flex flex-wrap gap-2">
-            <Button
-              variant="outline"
-              className="h-10 border-[#d2ddda] bg-white text-[#355b50] sm:h-9"
-              onClick={onOpenPlan}
-            >
-              <ClipboardList className="h-4 w-4" /> Ana iş planı
-            </Button>
-            <Button
-              className="h-10 bg-[#236b58] text-white shadow-[0_8px_20px_rgba(35,107,88,.18)] hover:bg-[#1d594a] sm:h-9"
-              onClick={onOpenNewRecord}
-            >
-              <Plus className="h-4 w-4" /> Yeni kayıt
-            </Button>
+            {canOpenPlan ? (
+              <Button
+                variant="outline"
+                className="h-10 border-[#d2ddda] bg-white text-[#355b50] sm:h-9"
+                onClick={onOpenPlan}
+              >
+                <ClipboardList className="h-4 w-4" /> Ana iş planı
+              </Button>
+            ) : null}
+            {canCreateRecord ? (
+              <Button
+                className="h-10 bg-[#236b58] text-white shadow-[0_8px_20px_rgba(35,107,88,.18)] hover:bg-[#1d594a] sm:h-9"
+                onClick={onOpenNewRecord}
+              >
+                <Plus className="h-4 w-4" /> Yeni kayıt
+              </Button>
+            ) : null}
           </div>
         </div>
       )}

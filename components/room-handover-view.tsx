@@ -186,7 +186,9 @@ export function RoomHandoverView({
   onSyncPunchUpdateToKanban?: (
     room: RoomHandover,
     punch: PunchItem,
-    patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'photos'>>,
+    patch: Partial<
+      Pick<PunchItem, 'status' | 'closingNote' | 'notes' | 'photos'>
+    >,
   ) => Promise<void> | void;
   onBulkSyncOpenPunchesToKanban?: () => Promise<{
     created: number;
@@ -255,6 +257,9 @@ export function RoomHandoverView({
   const [bulkPunchSyncBusy, setBulkPunchSyncBusy] = useState(false);
   const [punchSyncNotice, setPunchSyncNotice] = useState('');
   const [punchError, setPunchError] = useState('');
+  const [punchNoteDrafts, setPunchNoteDrafts] = useState<
+    Record<string, string>
+  >({});
 
   const readOnly = isLive && (!canEdit || !roomTableReady);
   const canImportCatalog = canEdit && roomTableReady;
@@ -908,7 +913,10 @@ export function RoomHandoverView({
   function updatePunchItem(
     punchId: string,
     patch: Partial<
-      Pick<PunchItem, 'status' | 'closingNote' | 'photos' | 'linkedKanbanCode'>
+      Pick<
+        PunchItem,
+        'status' | 'closingNote' | 'notes' | 'photos' | 'linkedKanbanCode'
+      >
     >,
     options?: { syncKanban?: boolean },
   ) {
@@ -927,7 +935,9 @@ export function RoomHandoverView({
 
     const shouldSync =
       options?.syncKanban ??
-      (patch.status !== undefined || patch.photos !== undefined);
+      (patch.status !== undefined ||
+        patch.notes !== undefined ||
+        patch.photos !== undefined);
     if (shouldSync && targetPunch && onSyncPunchUpdateToKanban) {
       const mergedPunch: PunchItem = { ...targetPunch, ...patch };
       void onSyncPunchUpdateToKanban(updatedRoom, mergedPunch, {
@@ -935,9 +945,30 @@ export function RoomHandoverView({
         ...(patch.closingNote !== undefined
           ? { closingNote: patch.closingNote }
           : {}),
+        ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
         ...(patch.photos !== undefined ? { photos: patch.photos } : {}),
       });
     }
+  }
+
+  function handleAddPunchNote(punch: PunchItem) {
+    if (!activeRoom || readOnly) return;
+    const cleanText = (punchNoteDrafts[punch.id] ?? '').trim();
+    if (!cleanText) return;
+    const dateLabel = new Intl.DateTimeFormat('tr-TR', {
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    }).format(new Date());
+    const actor = actorLabel?.trim() || 'Saha Ekibi';
+    const entry = `[${dateLabel} · ${actor}]: ${cleanText}`;
+    const nextNotes = [...(punch.notes ?? []), entry];
+    updatePunchItem(
+      punch.id,
+      { notes: nextNotes },
+      { syncKanban: true },
+    );
+    setPunchNoteDrafts((prev) => ({ ...prev, [punch.id]: '' }));
   }
 
   async function handlePushSinglePunchToKanban(punch: PunchItem) {
@@ -3090,6 +3121,19 @@ export function RoomHandoverView({
                           <p className="mt-2 text-xs font-semibold text-[#2b413d]">
                             {punch.description}
                           </p>
+                          {Array.isArray(punch.notes) &&
+                          punch.notes.length > 0 ? (
+                            <div className="mt-2 space-y-1 rounded-lg border border-[#e3ece7] bg-[#f4f8f6] p-2">
+                              {punch.notes.map((noteLine, noteIdx) => (
+                                <p
+                                  key={`${punch.id}-note-${noteIdx}`}
+                                  className="text-[11px] leading-snug text-[#345047]"
+                                >
+                                  {noteLine}
+                                </p>
+                              ))}
+                            </div>
+                          ) : null}
                           <div className="mt-2 flex items-center gap-1.5">
                             <input
                               type="text"
@@ -3114,6 +3158,23 @@ export function RoomHandoverView({
                                     { ...punch, closingNote: trimmed },
                                     { closingNote: trimmed },
                                   );
+                                }
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault();
+                                  const trimmed = punch.closingNote.trim();
+                                  if (
+                                    trimmed &&
+                                    linkedCode &&
+                                    onSyncPunchUpdateToKanban
+                                  ) {
+                                    void onSyncPunchUpdateToKanban(
+                                      activeRoom,
+                                      { ...punch, closingNote: trimmed },
+                                      { closingNote: trimmed },
+                                    );
+                                  }
                                 }
                               }}
                               placeholder="Kapanış kanıtı / notu"
@@ -3150,6 +3211,44 @@ export function RoomHandoverView({
                               </label>
                             ) : null}
                           </div>
+                          {!readOnly ? (
+                            <div className="no-print mt-1.5 flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={punchNoteDrafts[punch.id] ?? ''}
+                                onChange={(event) =>
+                                  setPunchNoteDrafts((prev) => ({
+                                    ...prev,
+                                    [punch.id]: event.target.value,
+                                  }))
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault();
+                                    handleAddPunchNote(punch);
+                                  }
+                                }}
+                                placeholder={
+                                  linkedCode
+                                    ? `Sonradan not ekle (${linkedCode} Kanban’a da gider)…`
+                                    : 'Sonradan not ekle…'
+                                }
+                                aria-label={`Punch ${index + 1} sonradan not ekle`}
+                                className="h-8 min-w-0 flex-1 rounded-md border border-[#dce7e1] bg-white px-2.5 text-xs text-[#314a42] outline-none focus:border-[#236b58] sm:h-7 sm:text-[11px]"
+                              />
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                disabled={!(punchNoteDrafts[punch.id] ?? '').trim()}
+                                onClick={() => handleAddPunchNote(punch)}
+                                className="h-8 shrink-0 border-[#cfe0d7] bg-white px-2.5 text-[11px] font-semibold text-[#1f5c4a] hover:bg-[#eef7f2] sm:h-7"
+                              >
+                                <Plus className="mr-1 h-3 w-3" />
+                                Not Ekle
+                              </Button>
+                            </div>
+                          ) : null}
                           {Array.isArray(punch.photos) &&
                           punch.photos.length > 0 ? (
                             <div className="mt-2">

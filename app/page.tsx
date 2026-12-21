@@ -3154,7 +3154,10 @@ export default function Home() {
     };
 
     if (isCurrentProjectLive && liveWorkspace) {
-      if (!liveCanEdit || liveStatus !== 'connected') {
+      if (
+        !liveCanEdit ||
+        (liveStatus !== 'connected' && liveStatus !== 'saving')
+      ) {
         throw new Error(
           'Canlı projeye teyit eklemek için düzenleyici girişi gerekir.',
         );
@@ -3223,7 +3226,10 @@ export default function Home() {
     );
 
     if (isCurrentProjectLive && liveWorkspace) {
-      if (!liveCanEdit || (isOnline && liveStatus !== 'connected')) {
+      if (
+        !liveCanEdit ||
+        (isOnline && liveStatus !== 'connected' && liveStatus !== 'saving')
+      ) {
         setNotice(
           'Canlı saha konularını güncellemek için düzenleyici girişi gerekir.',
         );
@@ -5116,7 +5122,9 @@ export default function Home() {
   async function handleSyncPunchUpdateToKanban(
     room: RoomHandover,
     punch: PunchItem,
-    patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'photos'>>,
+    patch: Partial<
+      Pick<PunchItem, 'status' | 'closingNote' | 'notes' | 'photos'>
+    >,
   ) {
     const linkedConfirmation = findLinkedConfirmationForPunch(
       room.code,

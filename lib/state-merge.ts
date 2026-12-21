@@ -351,12 +351,20 @@ function mergePunchLists(
     );
     const linkedKanbanCode =
       localItem.linkedKanbanCode?.trim() || existing.linkedKanbanCode?.trim();
+    const mergedNotes = Array.from(
+      new Set(
+        [...(existing.notes ?? []), ...(localItem.notes ?? [])]
+          .map((n) => n.trim())
+          .filter(Boolean),
+      ),
+    );
     byId.set(localItem.id, {
       ...existing,
       ...localItem,
       closingNote: localItem.closingNote?.trim()
         ? localItem.closingNote
         : existing.closingNote,
+      ...(mergedNotes.length > 0 ? { notes: mergedNotes } : {}),
       ...(linkedKanbanCode ? { linkedKanbanCode } : {}),
       ...(mergedPhotos ? { photos: mergedPhotos } : {}),
     });

@@ -208,6 +208,17 @@ export function buildKanbanConfirmationFromPunch(input: {
     );
   }
 
+  for (const rawNote of punch.notes ?? []) {
+    const cleanBody = rawNote.replace(/^\[[^\]]+\]:\s*/, '').trim();
+    if (!cleanBody || decision.includes(cleanBody)) continue;
+    decision = appendIssueNote(
+      decision,
+      `${roomCode} mahal notu: ${cleanBody}`,
+      actorName,
+      input.dateStr,
+    );
+  }
+
   const drivePhotos = (punch.photos ?? []).filter((photo) =>
     Boolean(photo.driveUrl?.trim()),
   );
@@ -278,7 +289,7 @@ export function buildConfirmationPatchFromPunchUpdate(input: {
   existingConfirmation: ConfirmationImport;
   roomCode: string;
   punch: PunchItem;
-  patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'photos'>>;
+  patch: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'notes' | 'photos'>>;
   actorName: string;
   dateStr?: string;
 }): ConfirmationSyncPatch | null {
@@ -347,6 +358,19 @@ export function buildConfirmationPatchFromPunchUpdate(input: {
     decisionChanged = true;
   }
 
+  const candidateNotes = patch.notes ?? [];
+  for (const rawNote of candidateNotes) {
+    const cleanBody = rawNote.replace(/^\[[^\]]+\]:\s*/, '').trim();
+    if (!cleanBody || nextDecision.includes(cleanBody)) continue;
+    nextDecision = appendIssueNote(
+      nextDecision,
+      `${roomCode} mahal notu: ${cleanBody}`,
+      actorName,
+      dateStr,
+    );
+    decisionChanged = true;
+  }
+
   if (Array.isArray(patch.photos)) {
     const newDrivePhotos = patch.photos.filter((photo) => {
       const url = photo.driveUrl?.trim();
@@ -372,24 +396,27 @@ export function buildConfirmationPatchFromPunchUpdate(input: {
   return Object.keys(result).length > 0 ? result : null;
 }
 
-function extractLatestCleanDecisionLine(
+function extractLatestDecisionLines(
   previousDecision: string,
   nextDecision: string | undefined,
-): string {
-  if (!nextDecision || nextDecision === previousDecision) return '';
+): { rawLine: string; cleanText: string } | null {
+  if (!nextDecision || nextDecision === previousDecision) return null;
   const prevLines = new Set(parseIssueNotes(previousDecision));
   const nextLines = parseIssueNotes(nextDecision);
   const added = nextLines.filter((line) => !prevLines.has(line));
-  const rawLatest = added[added.length - 1] ?? nextLines[nextLines.length - 1];
-  if (!rawLatest) return '';
-  return rawLatest.replace(/^\[[^\]]+\]:\s*/, '').trim();
+  const rawLine = added[added.length - 1] ?? nextLines[nextLines.length - 1];
+  if (!rawLine) return null;
+  return {
+    rawLine,
+    cleanText: rawLine.replace(/^\[[^\]]+\]:\s*/, '').trim(),
+  };
 }
 
 export function buildPunchPatchFromConfirmationUpdate(input: {
   existingConfirmation: ConfirmationImport;
   patch: ConfirmationSyncPatch;
   punch: PunchItem;
-}): Partial<Pick<PunchItem, 'status' | 'closingNote'>> | null {
+}): Partial<Pick<PunchItem, 'status' | 'closingNote' | 'notes'>> | null {
   const { existingConfirmation, patch, punch } = input;
   const nextStatus: PunchStatus | undefined =
     patch.status === 'Kapatıldı'
@@ -400,13 +427,15 @@ export function buildPunchPatchFromConfirmationUpdate(input: {
 
   const statusChanged = nextStatus !== undefined && nextStatus !== punch.status;
 
-  const latestKanbanNote = extractLatestCleanDecisionLine(
+  const latest = extractLatestDecisionLines(
     existingConfirmation.decision,
     patch.decision,
   );
+  const latestKanbanNote = latest?.cleanText ?? '';
   const closingDoc = (patch.closingDocument ?? '').trim();
 
-  const result: Partial<Pick<PunchItem, 'status' | 'closingNote'>> = {};
+  const result: Partial<Pick<PunchItem, 'status' | 'closingNote' | 'notes'>> =
+    {};
 
   if (statusChanged && nextStatus) {
     result.status = nextStatus;
@@ -437,11 +466,22 @@ export function buildPunchPatchFromConfirmationUpdate(input: {
     }
   } else if (
     !statusChanged &&
+    latest &&
     latestKanbanNote &&
-    !punch.closingNote.trim() &&
-    !latestKanbanNote.includes('mahal eksik kartında')
+    !/mahal\s+(?:eksik\s+kartında|kapanış\s+notu|notu|eksik\s+fotoğrafı)/i.test(
+      latestKanbanNote,
+    )
   ) {
-    result.closingNote = latestKanbanNote;
+    const existingNotes = punch.notes ?? [];
+    const alreadyInNotes = existingNotes.some(
+      (n) => n === latest.rawLine || n.includes(latestKanbanNote),
+    );
+    if (!alreadyInNotes) {
+      result.notes = [...existingNotes, latest.rawLine];
+    }
+    if (!punch.closingNote.trim()) {
+      result.closingNote = latestKanbanNote;
+    }
   }
 
   return Object.keys(result).length > 0 ? result : null;

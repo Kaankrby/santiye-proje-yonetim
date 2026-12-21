@@ -4931,6 +4931,72 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   }
 }
 
+// ---------------------------------------------------------------------
+// v1.8.1 · Follow-up punch notes <-> Kanban bidirectional sync
+// ---------------------------------------------------------------------
+{
+  const samplePunch = {
+    id: 'punch-101-05-1',
+    phase: 3,
+    description: '[Pafta 101-05] Duvar hatası elektrik odası',
+    owner: 'Enes Kaan Karabay',
+    dueDate: null,
+    status: 'Açık',
+    closingNote: '',
+    notes: ['[21.12.2026 · Enes Kaan Karabay]: Duvar sağa kaydırılacak, 2m derinlik bırakılacak'],
+    createdAt: '2026-12-21',
+    linkedKanbanCode: 'SH-077',
+  };
+  const sampleKanban = {
+    code: 'SH-077',
+    subject: '[101-05] Duvar hatası elektrik odası',
+    discipline: 'İnce İşler',
+    owner: 'Enes Kaan Karabay',
+    dueDate: null,
+    status: 'Açık',
+    source: '1. Kat | Normal | todo | Mahal Punch [101-05#punch-101-05-1]',
+    decision: '[21.12.2026 · Enes Kaan Karabay]: Mahal Faz 3 eksik kaydından açıldı.',
+    closingDocument: '',
+  };
+
+  // 1) Punch -> Kanban note sync
+  const kanbanPatch = buildConfirmationPatchFromPunchUpdate({
+    existingConfirmation: sampleKanban,
+    roomCode: '101-05',
+    punch: samplePunch,
+    patch: { notes: samplePunch.notes },
+    actorName: 'Enes Kaan Karabay',
+    dateStr: '21.12.2026',
+  });
+  assert.ok(kanbanPatch && kanbanPatch.decision, 'Punch follow-up note should patch Kanban decision');
+  assert.ok(
+    kanbanPatch.decision.includes('101-05 mahal notu: Duvar sağa kaydırılacak, 2m derinlik bırakılacak'),
+  );
+
+  // 2) Deduplication: re-syncing same note produces null
+  const dupKanbanPatch = buildConfirmationPatchFromPunchUpdate({
+    existingConfirmation: { ...sampleKanban, decision: kanbanPatch.decision },
+    roomCode: '101-05',
+    punch: samplePunch,
+    patch: { notes: samplePunch.notes },
+    actorName: 'Enes Kaan Karabay',
+    dateStr: '21.12.2026',
+  });
+  assert.equal(dupKanbanPatch, null, 'Duplicate punch note should not re-append to Kanban');
+
+  // 3) Kanban -> Punch note sync (even when closingNote is already non-empty)
+  const punchWithClosing = { ...samplePunch, closingNote: 'İlk kapanış notu' };
+  const updatedDecision = `${kanbanPatch.decision}\n[21.12.2026 · Saha Şefi]: İmalat tamamlandı, elektrik tavası kurtarıldı`;
+  const punchPatch = buildPunchPatchFromConfirmationUpdate({
+    existingConfirmation: { ...sampleKanban, decision: kanbanPatch.decision },
+    patch: { decision: updatedDecision },
+    punch: punchWithClosing,
+  });
+  assert.ok(punchPatch && Array.isArray(punchPatch.notes), 'Kanban note should sync back to punch.notes');
+  assert.equal(punchPatch.notes.length, 2);
+  assert.ok(punchPatch.notes[1].includes('İmalat tamamlandı, elektrik tavası kurtarıldı'));
+}
+
 console.log(
   'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog & v1.8.0 Chat Edit/Delete Windows tests passed.',
 );

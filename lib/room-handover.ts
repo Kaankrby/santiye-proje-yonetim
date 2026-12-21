@@ -347,6 +347,8 @@ export type PunchItem = {
   dueDate: string | null;
   status: PunchStatus;
   closingNote: string;
+  /** v1.8.1: Sonradan eklenen zaman damgalı saha notları (Kanban ile çift yönlü senkron). */
+  notes?: string[];
   createdAt: string;
   photos?: FieldPhotoAttachment[];
   linkedKanbanCode?: string;
@@ -2761,6 +2763,12 @@ export function parseRoomCatalogManifest(rawJson: string): {
           : 'Açık';
         const photos = sanitizeFieldPhotos(punch.photos);
         const linkedKanbanCode = readTrimmedString(punch.linkedKanbanCode);
+        const notes = Array.isArray(punch.notes)
+          ? punch.notes
+              .filter((n): n is string => typeof n === 'string')
+              .map((n) => n.trim())
+              .filter(Boolean)
+          : [];
         sanitizedPunches.push({
           id:
             readTrimmedString(punch.id) || `punch-${normalizedCode}-${pi + 1}`,
@@ -2771,6 +2779,7 @@ export function parseRoomCatalogManifest(rawJson: string): {
           status,
           closingNote:
             typeof punch.closingNote === 'string' ? punch.closingNote : '',
+          ...(notes.length > 0 ? { notes } : {}),
           createdAt:
             readTrimmedString(punch.createdAt) ||
             new Date().toISOString().slice(0, 10),

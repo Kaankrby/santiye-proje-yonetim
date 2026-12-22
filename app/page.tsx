@@ -299,11 +299,13 @@ import {
   saveLiveTask,
   sendChatRealtimePing,
   sendLiveChatMessage,
+  signInWithEmailOtp,
   signInWithGoogle,
   signOutLive,
   subscribeLiveChat,
   subscribeLiveWorkspace,
   supabaseConfigured,
+  verifyEmailOtpCode,
   updateLiveAllowedEditor,
   updateLiveConfirmation,
   updateLiveDocument,
@@ -5269,6 +5271,16 @@ export default function Home() {
     }
   }
 
+  async function handleSendEmailOtp(email: string) {
+    setNotice(null);
+    await signInWithEmailOtp(email);
+  }
+
+  async function handleVerifyEmailOtp(email: string, code: string) {
+    setNotice(null);
+    await verifyEmailOtpCode(email, code);
+  }
+
   async function handleLogout() {
     setAuthActionBusy(true);
     try {
@@ -5499,6 +5511,8 @@ export default function Home() {
         errorMessage={notice ?? undefined}
         busy={authActionBusy}
         onLogin={handleLogin}
+        onSendEmailOtp={handleSendEmailOtp}
+        onVerifyEmailOtp={handleVerifyEmailOtp}
         onLogout={handleLogout}
         onRetry={handleRetryAuthCheck}
       />

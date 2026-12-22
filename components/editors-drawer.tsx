@@ -538,7 +538,7 @@ export function EditorsDrawer({
                 htmlFor="editor-email-input"
                 className="block text-[10px] font-bold uppercase tracking-[0.08em] text-[#556d65]"
               >
-                Google E-posta Adresi
+                E-posta Adresi (Google veya Kurumsal / Diğer)
               </label>
               <input
                 id="editor-email-input"
@@ -546,7 +546,7 @@ export function EditorsDrawer({
                 required
                 value={emailInput}
                 onChange={(event) => setEmailInput(event.target.value)}
-                placeholder="ornek@gmail.com"
+                placeholder="ad@firma.com veya ornek@gmail.com"
                 className="h-9 w-full rounded-lg border border-[#d0ded7] bg-[#fbfdfb] px-2.5 text-xs text-[#203230] outline-none focus:border-[#236b58] focus:bg-white"
               />
             </div>

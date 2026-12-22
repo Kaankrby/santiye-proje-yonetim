@@ -109,6 +109,10 @@ import {
   normalizeAiChatConfig,
 } from '../lib/ai-chat-engine.ts';
 import {
+  isValidAuthEmail,
+  normalizeAuthEmail,
+} from '../lib/supabase-live.ts';
+import {
   applyChatMessageEdit,
   applyChatMessageSoftDelete,
   buildBroadcastMirrorMessage,
@@ -4995,6 +4999,17 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   assert.ok(punchPatch && Array.isArray(punchPatch.notes), 'Kanban note should sync back to punch.notes');
   assert.equal(punchPatch.notes.length, 2);
   assert.ok(punchPatch.notes[1].includes('İmalat tamamlandı, elektrik tavası kurtarıldı'));
+}
+
+// ---------------------------------------------------------------------
+// v1.9.0 · Non-Google Email OTP helpers
+// ---------------------------------------------------------------------
+{
+  assert.equal(normalizeAuthEmail('  Ali.Veli@Firma.COM '), 'ali.veli@firma.com');
+  assert.ok(isValidAuthEmail('ali@firma.com'));
+  assert.ok(isValidAuthEmail('ekip@outlook.com'));
+  assert.ok(!isValidAuthEmail('gecersiz'));
+  assert.ok(!isValidAuthEmail('bosluk@firma .com'));
 }
 
 console.log(

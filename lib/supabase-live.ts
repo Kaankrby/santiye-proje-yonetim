@@ -712,11 +712,56 @@ export function observeLiveSession(
   return () => data.subscription.unsubscribe();
 }
 
+export function normalizeAuthEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function isValidAuthEmail(email: string): boolean {
+  const clean = normalizeAuthEmail(email);
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
+}
+
 export async function signInWithGoogle(): Promise<void> {
   const redirectTo = `${window.location.origin}/`;
   const { error } = await client().auth.signInWithOAuth({
     provider: 'google',
     options: { redirectTo },
+  });
+  if (error) throw error;
+}
+
+export async function signInWithEmailOtp(email: string): Promise<void> {
+  const cleanEmail = normalizeAuthEmail(email);
+  if (!isValidAuthEmail(cleanEmail)) {
+    throw new Error('Geçerli bir e-posta adresi girin.');
+  }
+  const emailRedirectTo = `${window.location.origin}/`;
+  const { error } = await client().auth.signInWithOtp({
+    email: cleanEmail,
+    options: {
+      emailRedirectTo,
+      shouldCreateUser: true,
+    },
+  });
+  if (error) throw error;
+}
+
+export async function verifyEmailOtpCode(
+  email: string,
+  token: string,
+): Promise<void> {
+  const cleanEmail = normalizeAuthEmail(email);
+  const cleanToken = token.trim();
+  if (!isValidAuthEmail(cleanEmail)) {
+    throw new Error('Geçerli bir e-posta adresi girin.');
+  }
+  if (!cleanToken) {
+    throw new Error('E-postanıza gelen doğrulama kodunu girin.');
+  }
+  const { error } = await client().auth.verifyOtp({
+    email: cleanEmail,
+    token: cleanToken,
+    type: 'email',
   });
   if (error) throw error;
 }

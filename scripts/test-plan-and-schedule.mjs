@@ -135,6 +135,21 @@ import {
   procurementProgressPercent,
 } from '../lib/procurement.ts';
 import {
+  applyOrthoSnap,
+  buildMeasurementSummaryText,
+  computeCalibrationFromTwoPoints,
+  computePolygonMetrics,
+  computePolylineMetrics,
+  computeSegmentLengthMeters,
+  detectIsoPaperLabel,
+  extractScaleDenominatorFromText,
+  findNearestVectorVertex,
+  formatMeasureArea,
+  formatMeasureLength,
+  resolveDrawingScale,
+} from '../lib/drawing-measure.ts';
+import { computeVisibleSheetBounds } from '../lib/pdf-vector-renderer.ts';
+import {
   DRAWING_CATALOG_SCHEMA_VERSION,
   DRAWING_FLOORS,
   REVIT_MAIN_CATEGORIES,
@@ -5443,6 +5458,228 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   );
 }
 
+// ---------------------------------------------------------------------
+// v2.0.0 · Vector PDF HD Scale, Measurement, Calibration & Snap Tests
+// ---------------------------------------------------------------------
+{
+  // 1. Scale denominator extraction
+  assert.equal(extractScaleDenominatorFromText('Scale: 1 : 100  Status: S-04'), 100);
+  assert.equal(extractScaleDenominatorFromText('ÖLÇEK 1/50 · Rev 02'), 50);
+  assert.equal(extractScaleDenominatorFromText('Plan 1:200 · 16.12.2026'), 200);
+  assert.equal(
+    extractScaleDenominatorFromText('PRJ/101/401 DOOR TYPOLOGY (1/2)'),
+    undefined,
+  );
+
+  // 2. ISO paper detection & exact A1 1:100 math
+  assert.equal(detectIsoPaperLabel(840.99, 593.98), 'A1');
+  assert.equal(detectIsoPaperLabel(1189, 841), 'A0');
+  const a1Scale = resolveDrawingScale({
+    width: 3200,
+    height: 2261,
+    pdfWidthMm: 841,
+    pdfHeightMm: 594,
+    scaleDenominator: 100,
+  });
+  assert.equal(a1Scale.source, 'pdf-auto');
+  assert.ok(Math.abs(a1Scale.metersPerPercentX - 0.841) < 1e-9);
+  assert.ok(Math.abs(a1Scale.metersPerPercentY - 0.594) < 1e-9);
+
+  // 10% horizontal span on A1 1:100 = 8.41 m, 10% vertical span = 5.94 m
+  assert.ok(
+    Math.abs(
+      computeSegmentLengthMeters(
+        { xPercent: 10, yPercent: 20 },
+        { xPercent: 20, yPercent: 20 },
+        a1Scale.metersPerPercentX,
+        a1Scale.metersPerPercentY,
+      ) - 8.41,
+    ) < 1e-9,
+  );
+  assert.ok(
+    Math.abs(
+      computeSegmentLengthMeters(
+        { xPercent: 10, yPercent: 20 },
+        { xPercent: 10, yPercent: 30 },
+        a1Scale.metersPerPercentX,
+        a1Scale.metersPerPercentY,
+      ) - 5.94,
+    ) < 1e-9,
+  );
+
+  // 3. 2-point isotropic calibration recovery
+  const cal = computeCalibrationFromTwoPoints(
+    { xPercent: 10, yPercent: 20 },
+    { xPercent: 20, yPercent: 20 },
+    8.41,
+    841 / 594,
+    841,
+  );
+  assert.ok(cal);
+  assert.ok(Math.abs(cal.metersPerPercentX - 0.841) < 1e-6);
+  assert.ok(Math.abs(cal.metersPerPercentY - 0.594) < 1e-6);
+  assert.equal(cal.impliedScaleDenominator, 100);
+
+  // Calibration priority vs manual override
+  const calibratedResolved = resolveDrawingScale({
+    width: 3200,
+    height: 2261,
+    pdfWidthMm: 841,
+    pdfHeightMm: 594,
+    scaleDenominator: 100,
+    calibratedMetersPerPercentX: 0.4205,
+    calibratedMetersPerPercentY: 0.297,
+  });
+  assert.equal(calibratedResolved.source, 'two-point');
+  assert.equal(calibratedResolved.scaleDenominator, 50);
+
+  const manualOverride = resolveDrawingScale(
+    {
+      width: 3200,
+      height: 2261,
+      pdfWidthMm: 841,
+      pdfHeightMm: 594,
+      calibratedMetersPerPercentX: 0.4205,
+      calibratedMetersPerPercentY: 0.297,
+    },
+    200,
+  );
+  assert.equal(manualOverride.source, 'manual-scale');
+  assert.ok(Math.abs(manualOverride.metersPerPercentX - 1.682) < 1e-6);
+
+  // 4. Polyline & Polygon (10 m x 5 m rectangle on A1 1:100 -> 50 m², 30 m perimeter)
+  const dx10m = 10 / a1Scale.metersPerPercentX;
+  const dy5m = 5 / a1Scale.metersPerPercentY;
+  const rectPts = [
+    { xPercent: 20, yPercent: 20 },
+    { xPercent: 20 + dx10m, yPercent: 20 },
+    { xPercent: 20 + dx10m, yPercent: 20 + dy5m },
+    { xPercent: 20, yPercent: 20 + dy5m },
+  ];
+  const polyMetrics = computePolygonMetrics(
+    rectPts,
+    a1Scale.metersPerPercentX,
+    a1Scale.metersPerPercentY,
+  );
+  assert.ok(Math.abs(polyMetrics.areaSqm - 50) < 1e-6);
+  assert.ok(Math.abs(polyMetrics.perimeterMeters - 30) < 1e-6);
+
+  const lineMetrics = computePolylineMetrics(
+    rectPts.slice(0, 3),
+    a1Scale.metersPerPercentX,
+    a1Scale.metersPerPercentY,
+  );
+  assert.ok(Math.abs(lineMetrics.totalLengthMeters - 15) < 1e-6);
+
+  // 5. Physical Ortho Snap (true 0° and 45° on rectangular A1 sheet)
+  const ortho0 = applyOrthoSnap(
+    { xPercent: 20, yPercent: 20 },
+    { xPercent: 30, yPercent: 20.4 },
+    a1Scale.metersPerPercentX,
+    a1Scale.metersPerPercentY,
+    45,
+  );
+  assert.ok(Math.abs(ortho0.yPercent - 20) < 1e-6);
+
+  const ortho45 = applyOrthoSnap(
+    { xPercent: 20, yPercent: 20 },
+    { xPercent: 20 + 5 / a1Scale.metersPerPercentX, yPercent: 20 + 4.8 / a1Scale.metersPerPercentY },
+    a1Scale.metersPerPercentX,
+    a1Scale.metersPerPercentY,
+    45,
+  );
+  const dxM45 = (ortho45.xPercent - 20) * a1Scale.metersPerPercentX;
+  const dyM45 = (ortho45.yPercent - 20) * a1Scale.metersPerPercentY;
+  assert.ok(Math.abs(dxM45 - dyM45) < 1e-6, '45° ortho snap must be physically isotropic');
+
+  // 6. Vector vertex snap
+  const vertices = [
+    { xPercent: 25.12, yPercent: 30.45 },
+    { xPercent: 60.0, yPercent: 70.0 },
+  ];
+  const hit = findNearestVectorVertex({ xPercent: 25.3, yPercent: 30.5 }, vertices, 0.5, 0.5);
+  assert.deepEqual(hit, { xPercent: 25.12, yPercent: 30.45 });
+  assert.equal(
+    findNearestVectorVertex({ xPercent: 40, yPercent: 40 }, vertices, 0.5, 0.5),
+    null,
+  );
+
+  // 7. Formatting & Pin summary
+  assert.equal(formatMeasureLength(0.854), '85,4 cm');
+  assert.equal(formatMeasureLength(4.256), '4,26 m');
+  assert.equal(formatMeasureArea(24.651), '24,65 m²');
+  const note = buildMeasurementSummaryText(
+    {
+      id: 'm1',
+      mode: 'area',
+      points: rectPts,
+      totalLengthMeters: 30,
+      segmentMeters: [10, 5, 10, 5],
+      areaSqm: 50,
+      perimeterMeters: 30,
+      scaleLabel: a1Scale.label,
+    },
+    '101-01',
+  );
+  assert.ok(note.includes('50,00 m²') && note.includes('30,00 m'));
+
+  // 8. Visible sheet bounds for vector PDF viewport tile (4x zoom centered)
+  const zoomedBounds = computeVisibleSheetBounds({
+    stageWidth: 800,
+    stageHeight: 600,
+    rawWidth: 3200,
+    rawHeight: 2261,
+    scale: 2,
+    panX: 0,
+    panY: 0,
+    rotation: 0,
+    padRatio: 0,
+  });
+  // At 2x scale, 800px stage spans 400 sheet px centered around 1600 -> [1400..1800]/3200 = [0.4375..0.5625]
+  assert.ok(Math.abs(zoomedBounds.u0 - 0.4375) < 1e-6);
+  assert.ok(Math.abs(zoomedBounds.u1 - 0.5625) < 1e-6);
+
+  // 9. PDF metadata & calibration round-trip through merge & catalog manifest
+  const vectorSheet = {
+    ...existingSheetA,
+    pdfStoragePath: 'uploads/MIM-101-01/C01.pdf',
+    pdfWidthMm: 841,
+    pdfHeightMm: 594,
+    scaleDenominator: 100,
+    calibratedMetersPerPercentX: 0.841,
+    calibratedMetersPerPercentY: 0.594,
+    revisions: [
+      {
+        ...existingSheetA.revisions[0],
+        pdfStoragePath: 'uploads/MIM-101-01/C01.pdf',
+        pdfWidthMm: 841,
+        pdfHeightMm: 594,
+        scaleDenominator: 100,
+      },
+    ],
+  };
+  const serialized = serializeDrawingCatalogManifest([vectorSheet], 'PRJ-01');
+  const parsed = parseDrawingCatalogManifest(serialized);
+  assert.equal(parsed.errors.length, 0);
+  assert.equal(parsed.sheets[0]?.pdfStoragePath, 'uploads/MIM-101-01/C01.pdf');
+  assert.equal(parsed.sheets[0]?.pdfWidthMm, 841);
+  assert.equal(parsed.sheets[0]?.pdfHeightMm, 594);
+  assert.equal(parsed.sheets[0]?.scaleDenominator, 100);
+  assert.equal(parsed.sheets[0]?.calibratedMetersPerPercentX, 0.841);
+  assert.equal(parsed.sheets[0]?.revisions[0]?.pdfStoragePath, 'uploads/MIM-101-01/C01.pdf');
+
+  // Scale detection via PDF text extractor
+  const extractedWithScale = extractMetadataAndHotspotsFromPdfTextItems(
+    [
+      { str: '101-01', transform: [1, 0, 0, 1, 2900, 180] },
+      { str: 'Scale: 1 : 100', transform: [1, 0, 0, 1, 2900, 140] },
+    ],
+    3200,
+    2261,
+  );
+  assert.equal(extractedWithScale.detectedScaleDenominator, 100);
+}
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog & v1.8.0 Chat Edit/Delete Windows & v1.9.1 ISO QR v1-10/Deep-Link/Room Resolver tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog & v1.8.0 Chat Edit/Delete Windows & v1.9.1 ISO QR v1-10/Deep-Link/Room Resolver & v2.0.0 Vector PDF HD/Scale/Measurement tests passed.',
 );

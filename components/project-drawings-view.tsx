@@ -44,17 +44,42 @@ import {
   QrCode,
   RefreshCw,
   RotateCw,
+  Ruler,
   Search,
+  Sparkles,
   Upload,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 
+import {
+  DrawingMagnifierLoupe,
+  DrawingMeasurePlaneOverlay,
+  DrawingMeasureToolbar,
+  type DrawingLoupeState,
+} from '@/components/drawing-measure-overlay';
 import { RoomQrModal } from '@/components/room-qr-modal';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { APP_SHORT_NAME, DEFAULT_PROJECT_CODE } from '@/lib/app-config';
+import {
+  applyOrthoSnap,
+  buildMeasurementSummaryText,
+  computeCalibrationFromTwoPoints,
+  computePolygonCentroid,
+  computePolygonMetrics,
+  computePolylineMetrics,
+  computeSegmentLengthMeters,
+  findNearestVectorVertex,
+  formatMeasureArea,
+  formatMeasureLength,
+  resolveDrawingScale,
+  type MeasureResult,
+  type MeasureToolMode,
+  type SheetPoint,
+  type SnapResolution,
+} from '@/lib/drawing-measure';
 import {
   DRIVE_DOCUMENTS_ROOT_FOLDER_URL,
   buildRoomDriveFloorFolder,
@@ -64,6 +89,13 @@ import {
 } from '@/lib/drive-folders';
 import { prepareFieldPhotoAttachment } from '@/lib/drive-upload';
 import { formatAuditDate } from '@/lib/format';
+import {
+  computeVisibleSheetBounds,
+  loadPdfVectorHandle,
+  renderPdfViewportTile,
+  type NormalizedTileBounds,
+  type PdfVectorHandle,
+} from '@/lib/pdf-vector-renderer';
 import {
   DRAWING_DISCIPLINES,
   DRAWING_FLOORS,
@@ -146,7 +178,7 @@ type StageMetrics = {
   rotation: 0 | 90 | 180 | 270;
 };
 
-const MAX_ZOOM_SCALE = 4;
+const MAX_ZOOM_SCALE = 12;
 const MAX_PIN_PHOTOS = 4;
 const REVIT_PRESS_SOURCE_TAG = 'Revit Press Güncel Set';
 
@@ -770,6 +802,56 @@ export function ProjectDrawingsView({
   const [qrModalRooms, setQrModalRooms] = useState<RoomHandover[]>([]);
   const [qrModalTitle, setQrModalTitle] = useState('');
 
+  // Vector PDF HD Zoom & CAD Vertex Snap state
+  const [vectorHdMode, setVectorHdMode] = useState<'auto' | 'on' | 'off'>(
+    'auto',
+  );
+  const [vectorHandle, setVectorHandle] = useState<PdfVectorHandle | null>(
+    null,
+  );
+  const [vectorErrorUrl, setVectorErrorUrl] = useState<string | null>(null);
+  const [vectorTileState, setVectorTileState] = useState<{
+    pdfUrl: string;
+    bounds: NormalizedTileBounds;
+    ready: boolean;
+  } | null>(null);
+  const imageElRef = useRef<HTMLImageElement | null>(null);
+  const vectorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const vectorRenderCancelRef = useRef<(() => void) | null>(null);
+
+  // Interactive scale, measurement & touch-loupe state
+  const [measureMode, setMeasureMode] = useState<MeasureToolMode>('off');
+  const [savedMeasurements, setSavedMeasurements] = useState<MeasureResult[]>(
+    [],
+  );
+  const [activeMeasurePoints, setActiveMeasurePoints] = useState<SheetPoint[]>(
+    [],
+  );
+  const [calibratePoints, setCalibratePoints] = useState<SheetPoint[]>([]);
+  const [calibrateInput, setCalibrateInput] = useState('1.00');
+  const [hoverSnap, setHoverSnap] = useState<SnapResolution | null>(null);
+  const [orthoSnapEnabled, setOrthoSnapEnabled] = useState(true);
+  const [vectorSnapEnabled, setVectorSnapEnabled] = useState(true);
+  const [scaleOverrideDenom, setScaleOverrideDenom] = useState<number | null>(
+    null,
+  );
+  const [localCalibration, setLocalCalibration] = useState<
+    Record<string, { mx: number; my: number }>
+  >({});
+  const [loupeState, setLoupeState] = useState<DrawingLoupeState | null>(null);
+  const [copiedMeasureSummary, setCopiedMeasureSummary] = useState(false);
+  const draggingVertexRef = useRef<{
+    pointerId: number;
+    index: number;
+    isCalibrate: boolean;
+  } | null>(null);
+  const touchAimRef = useRef<{
+    pointerId: number;
+    timerId: number | null;
+    active: boolean;
+  } | null>(null);
+  const measureIdCounterRef = useRef(0);
+
   const [extraSignedUrls, setExtraSignedUrls] = useState<
     Record<string, string>
   >({});
@@ -1193,6 +1275,10 @@ export function ProjectDrawingsView({
 
   const displayStoragePath =
     activeRevisionEntry?.storagePath ?? activeSheet?.storagePath ?? '';
+  const displayPdfStoragePath =
+    activeRevisionEntry?.pdfStoragePath ?? activeSheet?.pdfStoragePath ?? '';
+  const displayPdfPageNumber =
+    activeRevisionEntry?.sourcePageNumber ?? activeSheet?.sourcePageNumber ?? 1;
   const displayRevision =
     activeRevisionEntry?.revision ?? activeSheet?.revision ?? '';
   const displayDriveUrl =
@@ -1203,6 +1289,10 @@ export function ProjectDrawingsView({
     activeRevisionEntry?.storagePath !== activeSheet?.storagePath;
 
   const activeImageUrl = resolveDrawingAssetUrl(displayStoragePath, mergedUrls);
+  const activePdfUrl = resolveDrawingAssetUrl(
+    displayPdfStoragePath,
+    mergedUrls,
+  );
   const isImageBroken = Boolean(
     activeImageUrl && failedImageUrls[activeImageUrl],
   );
@@ -1238,10 +1328,165 @@ export function ProjectDrawingsView({
   const effectiveScale = viewport.scale ?? fitScale;
   const zoomPercent = Math.round(effectiveScale * 100);
 
+  const activeVectorHandle =
+    vectorHandle &&
+    activePdfUrl &&
+    vectorHandle.pdfUrl === activePdfUrl &&
+    vectorHandle.pageNumber === displayPdfPageNumber
+      ? vectorHandle
+      : null;
+
+  const shouldUseVectorHd =
+    Boolean(activePdfUrl) &&
+    vectorHdMode !== 'off' &&
+    (vectorHdMode === 'on' ||
+      effectiveScale >= 0.7 ||
+      measureMode !== 'off');
+
+  const isVectorLoading = Boolean(
+    shouldUseVectorHd &&
+      activePdfUrl &&
+      !activeVectorHandle &&
+      vectorErrorUrl !== activePdfUrl,
+  );
+
+  const activeVectorTile =
+    shouldUseVectorHd &&
+    activeVectorHandle &&
+    vectorTileState &&
+    vectorTileState.pdfUrl === activePdfUrl &&
+    vectorTileState.ready
+      ? vectorTileState.bounds
+      : null;
+
+  const activeSheetCodeKey = activeSheet
+    ? normalizeDrawingCode(activeSheet.code)
+    : '';
+  const activeLocalCal = activeSheetCodeKey
+    ? localCalibration[activeSheetCodeKey]
+    : undefined;
+  const resolvedScale = resolveDrawingScale(
+    {
+      width: rawWidth,
+      height: rawHeight,
+      pdfWidthMm:
+        activeVectorHandle?.pdfWidthMm ??
+        activeRevisionEntry?.pdfWidthMm ??
+        activeSheet?.pdfWidthMm,
+      pdfHeightMm:
+        activeVectorHandle?.pdfHeightMm ??
+        activeRevisionEntry?.pdfHeightMm ??
+        activeSheet?.pdfHeightMm,
+      scaleDenominator:
+        activeRevisionEntry?.scaleDenominator ??
+        activeSheet?.scaleDenominator ??
+        activeVectorHandle?.detectedScaleDenominator,
+      calibratedMetersPerPercentX:
+        activeLocalCal?.mx ?? activeSheet?.calibratedMetersPerPercentX,
+      calibratedMetersPerPercentY:
+        activeLocalCal?.my ?? activeSheet?.calibratedMetersPerPercentY,
+    },
+    scaleOverrideDenom,
+  );
+
   const metricsRef = useRef<StageMetrics>(currentMetrics);
   useEffect(() => {
     metricsRef.current = currentMetrics;
   });
+
+  // Load vector PDF document + CAD snap vertices on demand when HD or Measure activates
+  useEffect(() => {
+    if (!shouldUseVectorHd || !activePdfUrl || activeVectorHandle) return;
+    if (vectorErrorUrl === activePdfUrl) return;
+    let cancelled = false;
+    void loadPdfVectorHandle(activePdfUrl, displayPdfPageNumber)
+      .then((handle) => {
+        if (cancelled) return;
+        setVectorHandle(handle);
+        setVectorErrorUrl((prev) => (prev === activePdfUrl ? null : prev));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setVectorErrorUrl(activePdfUrl);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    shouldUseVectorHd,
+    activePdfUrl,
+    displayPdfPageNumber,
+    activeVectorHandle,
+    vectorErrorUrl,
+  ]);
+
+  // Debounced crisp viewport-tile render from vector PDF at live device pixel density
+  useEffect(() => {
+    if (!shouldUseVectorHd || !activeVectorHandle || !activePdfUrl) return;
+    const canvas = vectorCanvasRef.current;
+    if (!canvas) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      const bounds = computeVisibleSheetBounds({
+        stageWidth: stageSize.width,
+        stageHeight: stageSize.height,
+        rawWidth,
+        rawHeight,
+        scale: effectiveScale,
+        panX: viewport.panX,
+        panY: viewport.panY,
+        rotation: viewport.rotation,
+        padRatio: 0.14,
+      });
+
+      vectorRenderCancelRef.current?.();
+      const task = renderPdfViewportTile({
+        page: activeVectorHandle.page,
+        canvas,
+        bounds,
+        rawWidth,
+        rawHeight,
+        effectiveScale,
+        dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        maxCanvasDim: 2048,
+      });
+      vectorRenderCancelRef.current = task.cancel;
+
+      void task.promise
+        .then(() => {
+          if (cancelled) return;
+          setVectorTileState({
+            pdfUrl: activePdfUrl,
+            bounds,
+            ready: true,
+          });
+        })
+        .catch(() => {
+          // Ignore RenderCancelledException when user pans/zooms again
+        });
+    }, 130);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      vectorRenderCancelRef.current?.();
+      vectorRenderCancelRef.current = null;
+    };
+  }, [
+    shouldUseVectorHd,
+    activeVectorHandle,
+    activePdfUrl,
+    stageSize.width,
+    stageSize.height,
+    rawWidth,
+    rawHeight,
+    effectiveScale,
+    viewport.panX,
+    viewport.panY,
+    viewport.rotation,
+  ]);
 
   // Clean up any locally created object URLs on unmount
   useEffect(() => {
@@ -1368,11 +1613,12 @@ export function ProjectDrawingsView({
     activeSubKey,
   ]);
 
-  // Request missing signed URLs for active sheet and visible thumbnails
+  // Request missing signed URLs for active sheet (WebP + vector PDF) and visible thumbnails
   useEffect(() => {
     if (!onRequestSignedUrls) return;
     const candidates: string[] = [];
     if (displayStoragePath) candidates.push(displayStoragePath);
+    if (displayPdfStoragePath) candidates.push(displayPdfStoragePath);
     candidates.push(...visibleThumbPaths);
 
     const missing = Array.from(new Set(candidates)).filter(
@@ -1403,7 +1649,13 @@ export function ProjectDrawingsView({
     return () => {
       cancelled = true;
     };
-  }, [onRequestSignedUrls, displayStoragePath, visibleThumbPaths, mergedUrls]);
+  }, [
+    onRequestSignedUrls,
+    displayStoragePath,
+    displayPdfStoragePath,
+    visibleThumbPaths,
+    mergedUrls,
+  ]);
 
   function handleSelectSheet(sheet: ProjectDrawingSheet) {
     const grouping = getSheetRevitGrouping(sheet);
@@ -1412,6 +1664,12 @@ export function ProjectDrawingsView({
     setSelectedHotspotCode(null);
     setSelectedPinId(null);
     setDraftPinCoords(null);
+    setSavedMeasurements([]);
+    setActiveMeasurePoints([]);
+    setCalibratePoints([]);
+    setHoverSnap(null);
+    setLoupeState(null);
+    setScaleOverrideDenom(null);
     setViewport({ scale: null, panX: 0, panY: 0, rotation: 0 });
     setCollapsedGroups((prev) => ({
       ...prev,
@@ -1513,10 +1771,16 @@ export function ProjectDrawingsView({
     );
   }
 
-  function mapStageClientPointToSheetPercent(
+  function mapStageClientPointExact(
     clientX: number,
     clientY: number,
-  ): { xPercent: number; yPercent: number; inside: boolean } | null {
+  ): {
+    xPercent: number;
+    yPercent: number;
+    inside: boolean;
+    stageX: number;
+    stageY: number;
+  } | null {
     const el = stageRef.current;
     if (!el) return null;
     const rect = el.getBoundingClientRect();
@@ -1550,10 +1814,348 @@ export function ProjectDrawingsView({
       normX >= -0.02 && normX <= 1.02 && normY >= -0.02 && normY <= 1.02;
 
     return {
-      xPercent: clampHotspotPercent(normX * 100),
-      yPercent: clampHotspotPercent(normY * 100),
+      xPercent: Math.min(100, Math.max(0, normX * 100)),
+      yPercent: Math.min(100, Math.max(0, normY * 100)),
       inside,
+      stageX: px,
+      stageY: py,
     };
+  }
+
+  function mapStageClientPointToSheetPercent(
+    clientX: number,
+    clientY: number,
+  ): { xPercent: number; yPercent: number; inside: boolean } | null {
+    const exact = mapStageClientPointExact(clientX, clientY);
+    if (!exact) return null;
+    return {
+      xPercent: clampHotspotPercent(exact.xPercent),
+      yPercent: clampHotspotPercent(exact.yPercent),
+      inside: exact.inside,
+    };
+  }
+
+  function resolveSnappedMeasurePoint(
+    raw: SheetPoint,
+    anchor?: SheetPoint | null,
+  ): SnapResolution {
+    const vertices = activeVectorHandle?.vertices;
+    if (vectorSnapEnabled && vertices && vertices.length > 0) {
+      const snapPx = 16;
+      const rx = (snapPx / Math.max(0.05, effectiveScale) / rawWidth) * 100;
+      const ry = (snapPx / Math.max(0.05, effectiveScale) / rawHeight) * 100;
+      const hit = findNearestVectorVertex(raw, vertices, rx, ry);
+      if (hit) {
+        return { point: hit, kind: 'vertex' };
+      }
+    }
+    if (orthoSnapEnabled && anchor) {
+      return {
+        point: applyOrthoSnap(
+          anchor,
+          raw,
+          resolvedScale.metersPerPercentX,
+          resolvedScale.metersPerPercentY,
+          45,
+        ),
+        kind: 'ortho',
+      };
+    }
+    return { point: raw, kind: 'none' };
+  }
+
+  function getActiveMeasureAnchor(): SheetPoint | null {
+    if (measureMode === 'calibrate') {
+      return calibratePoints[calibratePoints.length - 1] ?? null;
+    }
+    return activeMeasurePoints[activeMeasurePoints.length - 1] ?? null;
+  }
+
+  function buildLoupeReadout(
+    snap: SnapResolution,
+    anchor?: SheetPoint | null,
+  ): string {
+    const parts: string[] = [];
+    if (anchor) {
+      const len = computeSegmentLengthMeters(
+        anchor,
+        snap.point,
+        resolvedScale.metersPerPercentX,
+        resolvedScale.metersPerPercentY,
+      );
+      parts.push(formatMeasureLength(len));
+    }
+    if (snap.kind === 'vertex') parts.push('Köşe Yakalandı');
+    else if (snap.kind === 'ortho') parts.push('Dik Kilit');
+    return parts.join(' · ') || 'Hassas Seçim';
+  }
+
+  function commitMeasurementFromPoints(
+    modeToSave: 'distance' | 'polyline' | 'area',
+    pts: SheetPoint[],
+  ) {
+    if (modeToSave === 'area' && pts.length < 3) return;
+    if (modeToSave !== 'area' && pts.length < 2) return;
+    measureIdCounterRef.current += 1;
+    const id = `meas-${measureIdCounterRef.current}`;
+    if (modeToSave === 'area') {
+      const poly = computePolygonMetrics(
+        pts,
+        resolvedScale.metersPerPercentX,
+        resolvedScale.metersPerPercentY,
+      );
+      setSavedMeasurements((prev) => [
+        ...prev,
+        {
+          id,
+          mode: 'area',
+          points: pts,
+          totalLengthMeters: poly.perimeterMeters,
+          segmentMeters: poly.segmentMeters,
+          areaSqm: poly.areaSqm,
+          perimeterMeters: poly.perimeterMeters,
+          scaleLabel: resolvedScale.label,
+        },
+      ]);
+    } else {
+      const line = computePolylineMetrics(
+        pts,
+        resolvedScale.metersPerPercentX,
+        resolvedScale.metersPerPercentY,
+      );
+      setSavedMeasurements((prev) => [
+        ...prev,
+        {
+          id,
+          mode: modeToSave,
+          points: pts,
+          totalLengthMeters: line.totalLengthMeters,
+          segmentMeters: line.segmentMeters,
+          scaleLabel: resolvedScale.label,
+        },
+      ]);
+    }
+    setActiveMeasurePoints([]);
+    setHoverSnap(null);
+  }
+
+  function handlePlaceMeasurePoint(pt: SheetPoint) {
+    if (measureMode === 'calibrate') {
+      setCalibratePoints((prev) => {
+        if (prev.length >= 2) return [pt];
+        return [...prev, pt];
+      });
+      return;
+    }
+    if (measureMode === 'distance') {
+      if (activeMeasurePoints.length === 0) {
+        setActiveMeasurePoints([pt]);
+      } else {
+        commitMeasurementFromPoints('distance', [activeMeasurePoints[0], pt]);
+      }
+      return;
+    }
+    if (measureMode === 'polyline' || measureMode === 'area') {
+      setActiveMeasurePoints((prev) => [...prev, pt]);
+    }
+  }
+
+  function handleFinishActiveMeasurement() {
+    if (measureMode === 'polyline' && activeMeasurePoints.length >= 2) {
+      commitMeasurementFromPoints('polyline', activeMeasurePoints);
+    } else if (measureMode === 'area' && activeMeasurePoints.length >= 3) {
+      commitMeasurementFromPoints('area', activeMeasurePoints);
+    }
+  }
+
+  function handleApplyTwoPointCalibration() {
+    if (!activeSheet || calibratePoints.length < 2) return;
+    const parsedMeters = Number(calibrateInput.replace(',', '.'));
+    if (!Number.isFinite(parsedMeters) || parsedMeters <= 0) {
+      setStatusMessage('Kalibrasyon için 0’dan büyük bir metre değeri girin.');
+      return;
+    }
+    const aspect =
+      resolvedScale.widthMm > 0 && resolvedScale.heightMm > 0
+        ? resolvedScale.widthMm / resolvedScale.heightMm
+        : rawWidth / rawHeight;
+    const cal = computeCalibrationFromTwoPoints(
+      calibratePoints[0],
+      calibratePoints[1],
+      parsedMeters,
+      aspect,
+      resolvedScale.widthMm,
+    );
+    if (!cal) {
+      setStatusMessage('İki nokta birbirine çok yakın; daha uzak iki nokta seçin.');
+      return;
+    }
+    const key = normalizeDrawingCode(activeSheet.code);
+    setLocalCalibration((prev) => ({
+      ...prev,
+      [key]: { mx: cal.metersPerPercentX, my: cal.metersPerPercentY },
+    }));
+    setScaleOverrideDenom(null);
+    setCalibratePoints([]);
+    setMeasureMode('distance');
+    setStatusMessage(
+      `${activeSheet.code} ölçeği kalibre edildi (${formatMeasureLength(parsedMeters)}${cal.impliedScaleDenominator ? ` · ~1:${cal.impliedScaleDenominator}` : ''}).`,
+    );
+
+    if (!readOnly && onUpdateSheets) {
+      const nextSheets = sheets.map((item) =>
+        normalizeDrawingCode(item.code) === key
+          ? {
+              ...item,
+              calibratedMetersPerPercentX: cal.metersPerPercentX,
+              calibratedMetersPerPercentY: cal.metersPerPercentY,
+              updatedAt: new Date().toISOString(),
+            }
+          : item,
+      );
+      void onUpdateSheets(nextSheets);
+    }
+  }
+
+  function handlePersistScaleOverride() {
+    if (!activeSheet || !scaleOverrideDenom || readOnly || !onUpdateSheets) {
+      return;
+    }
+    const key = normalizeDrawingCode(activeSheet.code);
+    const nextSheets = sheets.map((item) =>
+      normalizeDrawingCode(item.code) === key
+        ? {
+            ...item,
+            scaleDenominator: scaleOverrideDenom,
+            calibratedMetersPerPercentX: undefined,
+            calibratedMetersPerPercentY: undefined,
+            updatedAt: new Date().toISOString(),
+          }
+        : item,
+    );
+    setLocalCalibration((prev) => {
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+    setScaleOverrideDenom(null);
+    void onUpdateSheets(nextSheets);
+    setStatusMessage(
+      `${activeSheet.code} ölçeği 1:${scaleOverrideDenom} olarak kaydedildi.`,
+    );
+  }
+
+  function handleClearSheetCalibration() {
+    if (!activeSheet) return;
+    const key = normalizeDrawingCode(activeSheet.code);
+    setLocalCalibration((prev) => {
+      const copy = { ...prev };
+      delete copy[key];
+      return copy;
+    });
+    if (!readOnly && onUpdateSheets) {
+      const nextSheets = sheets.map((item) =>
+        normalizeDrawingCode(item.code) === key
+          ? {
+              ...item,
+              calibratedMetersPerPercentX: undefined,
+              calibratedMetersPerPercentY: undefined,
+              updatedAt: new Date().toISOString(),
+            }
+          : item,
+      );
+      void onUpdateSheets(nextSheets);
+    }
+    setStatusMessage(`${activeSheet.code} manuel kalibrasyonu sıfırlandı.`);
+  }
+
+  async function handleCopyLatestMeasurement() {
+    const latest = savedMeasurements[savedMeasurements.length - 1];
+    if (!latest || !activeSheet) return;
+    const summary = buildMeasurementSummaryText(latest, activeSheet.code);
+    try {
+      await navigator.clipboard.writeText(summary);
+      setCopiedMeasureSummary(true);
+      window.setTimeout(() => setCopiedMeasureSummary(false), 2000);
+    } catch {
+      setStatusMessage(summary);
+    }
+  }
+
+  function handleCreatePinFromLatestMeasurement() {
+    const latest = savedMeasurements[savedMeasurements.length - 1];
+    if (!latest || !activeSheet || readOnly) return;
+    const center = computePolygonCentroid(latest.points);
+    const nearestHotspot = findNearestRoomHotspot(
+      activeSheet.roomHotspots,
+      center.xPercent,
+      center.yPercent,
+      12,
+    );
+    const summary = buildMeasurementSummaryText(latest, activeSheet.code);
+    setMeasureMode('off');
+    setShowOverlays(true);
+    setDraftPinCoords({
+      xPercent: clampHotspotPercent(center.xPercent),
+      yPercent: clampHotspotPercent(center.yPercent),
+    });
+    setDraftPinTitle(
+      latest.mode === 'area'
+        ? `Alan Ölçümü: ${formatMeasureArea(latest.areaSqm ?? 0)}`
+        : `Mesafe Ölçümü: ${formatMeasureLength(latest.totalLengthMeters)}`,
+    );
+    setDraftPinCategory('Saha Notu');
+    setDraftPinRoomCode(nearestHotspot?.roomCode ?? '');
+    setDraftPinNote(summary);
+    setDraftPinPhotos([]);
+    setDraftPinPhotoError('');
+    setCreatePinKanban(false);
+    setCreatePinPunch(false);
+    setSelectedHotspotCode(null);
+    setSelectedPinId(null);
+  }
+
+  function handleStartVertexDrag(
+    index: number,
+    event: ReactPointerEvent<HTMLButtonElement>,
+  ) {
+    event.stopPropagation();
+    const stageEl = stageRef.current;
+    if (stageEl) {
+      try {
+        stageEl.setPointerCapture(event.pointerId);
+      } catch {
+        // Ignore synthetic capture error
+      }
+    }
+    const isCalibrate = measureMode === 'calibrate';
+    draggingVertexRef.current = {
+      pointerId: event.pointerId,
+      index,
+      isCalibrate,
+    };
+    const exact = mapStageClientPointExact(event.clientX, event.clientY);
+    if (exact) {
+      const list = isCalibrate ? calibratePoints : activeMeasurePoints;
+      const anchor = index > 0 ? list[index - 1] : list[index + 1];
+      const snap = resolveSnappedMeasurePoint(
+        { xPercent: exact.xPercent, yPercent: exact.yPercent },
+        anchor,
+      );
+      setLoupeState({
+        stageX: exact.stageX,
+        stageY: exact.stageY,
+        snap,
+        label: buildLoupeReadout(snap, anchor),
+      });
+    }
+  }
+
+  function clearTouchAimTimer() {
+    if (touchAimRef.current?.timerId !== null && touchAimRef.current?.timerId !== undefined) {
+      window.clearTimeout(touchAimRef.current.timerId);
+    }
+    touchAimRef.current = null;
   }
 
   function handleStagePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
@@ -1581,7 +2183,45 @@ export function ProjectDrawingsView({
         startPanY: viewport.panY,
         moved: false,
       };
+
+      // Touch press-and-hold (190ms) activates finger-offset magnifier aiming in measure mode
+      if (measureMode !== 'off' && event.pointerType === 'touch') {
+        clearTouchAimTimer();
+        const downX = event.clientX;
+        const downY = event.clientY;
+        const pointerId = event.pointerId;
+        const timerId = window.setTimeout(() => {
+          if (
+            touchAimRef.current?.pointerId === pointerId &&
+            singleDragRef.current &&
+            !singleDragRef.current.moved &&
+            pointersRef.current.size === 1
+          ) {
+            touchAimRef.current.active = true;
+            touchAimRef.current.timerId = null;
+            const exact = mapStageClientPointExact(downX, downY);
+            if (exact?.inside) {
+              const anchor = getActiveMeasureAnchor();
+              const snap = resolveSnappedMeasurePoint(
+                { xPercent: exact.xPercent, yPercent: exact.yPercent },
+                anchor,
+              );
+              setHoverSnap(snap);
+              setLoupeState({
+                stageX: exact.stageX,
+                stageY: exact.stageY,
+                snap,
+                label: buildLoupeReadout(snap, anchor),
+              });
+            }
+          }
+        }, 190);
+        touchAimRef.current = { pointerId, timerId, active: false };
+      }
     } else if (pointersRef.current.size >= 2) {
+      clearTouchAimTimer();
+      draggingVertexRef.current = null;
+      setLoupeState(null);
       wasPinchRef.current = true;
       singleDragRef.current = null;
       const pts = Array.from(pointersRef.current.values());
@@ -1601,7 +2241,80 @@ export function ProjectDrawingsView({
   }
 
   function handleStagePointerMove(event: ReactPointerEvent<HTMLDivElement>) {
-    if (!pointersRef.current.has(event.pointerId)) return;
+    // 1. Active vertex handle fine-tune drag
+    if (
+      draggingVertexRef.current &&
+      draggingVertexRef.current.pointerId === event.pointerId
+    ) {
+      const exact = mapStageClientPointExact(event.clientX, event.clientY);
+      if (!exact) return;
+      const { index, isCalibrate } = draggingVertexRef.current;
+      const list = isCalibrate ? calibratePoints : activeMeasurePoints;
+      const anchor = index > 0 ? list[index - 1] : list[index + 1];
+      const snap = resolveSnappedMeasurePoint(
+        { xPercent: exact.xPercent, yPercent: exact.yPercent },
+        anchor,
+      );
+      if (isCalibrate) {
+        setCalibratePoints((prev) =>
+          prev.map((p, idx) => (idx === index ? snap.point : p)),
+        );
+      } else {
+        setActiveMeasurePoints((prev) =>
+          prev.map((p, idx) => (idx === index ? snap.point : p)),
+        );
+      }
+      setLoupeState({
+        stageX: exact.stageX,
+        stageY: exact.stageY,
+        snap,
+        label: buildLoupeReadout(snap, anchor),
+      });
+      return;
+    }
+
+    // 2. Touch press-and-hold magnifier aiming
+    if (
+      touchAimRef.current?.active &&
+      touchAimRef.current.pointerId === event.pointerId
+    ) {
+      const exact = mapStageClientPointExact(event.clientX, event.clientY);
+      if (exact?.inside) {
+        const anchor = getActiveMeasureAnchor();
+        const snap = resolveSnappedMeasurePoint(
+          { xPercent: exact.xPercent, yPercent: exact.yPercent },
+          anchor,
+        );
+        setHoverSnap(snap);
+        setLoupeState({
+          stageX: exact.stageX,
+          stageY: exact.stageY,
+          snap,
+          label: buildLoupeReadout(snap, anchor),
+        });
+      }
+      return;
+    }
+
+    // 3. Desktop hover preview while measure mode is active (no pointer down)
+    if (!pointersRef.current.has(event.pointerId)) {
+      if (measureMode !== 'off' && event.pointerType === 'mouse') {
+        const exact = mapStageClientPointExact(event.clientX, event.clientY);
+        if (exact?.inside) {
+          const anchor = getActiveMeasureAnchor();
+          setHoverSnap(
+            resolveSnappedMeasurePoint(
+              { xPercent: exact.xPercent, yPercent: exact.yPercent },
+              anchor,
+            ),
+          );
+        } else {
+          setHoverSnap(null);
+        }
+      }
+      return;
+    }
+
     pointersRef.current.set(event.pointerId, {
       x: event.clientX,
       y: event.clientY,
@@ -1616,6 +2329,9 @@ export function ProjectDrawingsView({
       const dy = event.clientY - singleDragRef.current.startY;
       if (Math.hypot(dx, dy) > 5) {
         singleDragRef.current.moved = true;
+        if (touchAimRef.current && !touchAimRef.current.active) {
+          clearTouchAimTimer();
+        }
       }
       if (singleDragRef.current.moved) {
         const nextPanX = singleDragRef.current.startPanX + dx;
@@ -1673,7 +2389,38 @@ export function ProjectDrawingsView({
       // Ignore release errors
     }
 
+    if (
+      draggingVertexRef.current &&
+      draggingVertexRef.current.pointerId === event.pointerId
+    ) {
+      draggingVertexRef.current = null;
+      setLoupeState(null);
+      return;
+    }
+
+    const wasTouchAiming =
+      touchAimRef.current?.active &&
+      touchAimRef.current.pointerId === event.pointerId;
+    clearTouchAimTimer();
+
     pointersRef.current.delete(event.pointerId);
+
+    if (wasTouchAiming) {
+      singleDragRef.current = null;
+      setLoupeState(null);
+      if (event.type === 'pointerup' && activeSheet && measureMode !== 'off') {
+        const exact = mapStageClientPointExact(event.clientX, event.clientY);
+        if (exact?.inside) {
+          const anchor = getActiveMeasureAnchor();
+          const snap = resolveSnappedMeasurePoint(
+            { xPercent: exact.xPercent, yPercent: exact.yPercent },
+            anchor,
+          );
+          handlePlaceMeasurePoint(snap.point);
+        }
+      }
+      return;
+    }
 
     if (pointersRef.current.size === 1) {
       const entry = Array.from(pointersRef.current.entries())[0];
@@ -1705,7 +2452,17 @@ export function ProjectDrawingsView({
         !wasPinch &&
         activeSheet
       ) {
-        if (pinMode && !readOnly) {
+        if (measureMode !== 'off') {
+          const exact = mapStageClientPointExact(event.clientX, event.clientY);
+          if (exact?.inside) {
+            const anchor = getActiveMeasureAnchor();
+            const snap = resolveSnappedMeasurePoint(
+              { xPercent: exact.xPercent, yPercent: exact.yPercent },
+              anchor,
+            );
+            handlePlaceMeasurePoint(snap.point);
+          }
+        } else if (pinMode && !readOnly) {
           const mapped = mapStageClientPointToSheetPercent(
             event.clientX,
             event.clientY,
@@ -1741,7 +2498,11 @@ export function ProjectDrawingsView({
   }
 
   function handleStageDoubleClick(event: ReactMouseEvent<HTMLDivElement>) {
-    if (pinMode) return;
+    if (measureMode === 'polyline' || measureMode === 'area') {
+      handleFinishActiveMeasurement();
+      return;
+    }
+    if (pinMode || measureMode !== 'off') return;
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
@@ -2318,6 +3079,32 @@ export function ProjectDrawingsView({
           }
         }
 
+        const isOriginalPdf =
+          file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+        let sharedPdfStoragePath: string | undefined;
+        if (isOriginalPdf && file.size > 0 && file.size <= 48 * 1024 * 1024) {
+          const pdfSeg = sanitizeDriveSegment(backupCode || file.name, 'PAFTA', 42);
+          const revSeg = sanitizeDriveSegment(cleanRevision, 'REV01', 20);
+          const candidatePdfPath = `uploads/${pdfSeg}/${revSeg}_${stamp}_${fIdx}.pdf`;
+          try {
+            if (onUploadSheetAsset) {
+              await onUploadSheetAsset(
+                candidatePdfPath,
+                file,
+                'application/pdf',
+              );
+              uploadedPaths.push(candidatePdfPath);
+            } else {
+              const pdfObjUrl = URL.createObjectURL(file);
+              localObjectUrlsRef.current.push(pdfObjUrl);
+              localUrlUpdates[candidatePdfPath] = pdfObjUrl;
+            }
+            sharedPdfStoragePath = candidatePdfPath;
+          } catch {
+            // Non-fatal: continue with WebP sheet if PDF upload fails
+          }
+        }
+
         const filenameFloor = inferDrawingFloorFromText(file.name);
         const filenameDiscipline = inferDrawingDisciplineFromText(file.name);
 
@@ -2450,6 +3237,14 @@ export function ProjectDrawingsView({
             revision: pageRevision,
             storagePath,
             thumbStoragePath,
+            ...(sharedPdfStoragePath
+              ? { pdfStoragePath: sharedPdfStoragePath }
+              : {}),
+            ...(page.pdfWidthMm ? { pdfWidthMm: page.pdfWidthMm } : {}),
+            ...(page.pdfHeightMm ? { pdfHeightMm: page.pdfHeightMm } : {}),
+            ...(page.detectedScaleDenominator
+              ? { scaleDenominator: page.detectedScaleDenominator }
+              : {}),
             width: page.width,
             height: page.height,
             fileSizeKb: page.fullSizeKb,
@@ -2475,6 +3270,26 @@ export function ProjectDrawingsView({
             updatedAt: nowIso,
             storagePath,
             thumbStoragePath,
+            ...(sharedPdfStoragePath
+              ? { pdfStoragePath: sharedPdfStoragePath }
+              : existingMatch?.pdfStoragePath
+                ? { pdfStoragePath: existingMatch.pdfStoragePath }
+                : {}),
+            ...(page.pdfWidthMm
+              ? { pdfWidthMm: page.pdfWidthMm }
+              : existingMatch?.pdfWidthMm
+                ? { pdfWidthMm: existingMatch.pdfWidthMm }
+                : {}),
+            ...(page.pdfHeightMm
+              ? { pdfHeightMm: page.pdfHeightMm }
+              : existingMatch?.pdfHeightMm
+                ? { pdfHeightMm: existingMatch.pdfHeightMm }
+                : {}),
+            ...(page.detectedScaleDenominator
+              ? { scaleDenominator: page.detectedScaleDenominator }
+              : existingMatch?.scaleDenominator
+                ? { scaleDenominator: existingMatch.scaleDenominator }
+                : {}),
             width: page.width,
             height: page.height,
             fileSizeKb: page.fullSizeKb,
@@ -3749,7 +4564,15 @@ export function ProjectDrawingsView({
                     disabled={readOnly}
                     variant={pinMode ? 'default' : 'outline'}
                     onClick={() => {
-                      setPinMode((prev) => !prev);
+                      setPinMode((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setMeasureMode('off');
+                          setHoverSnap(null);
+                          setLoupeState(null);
+                        }
+                        return next;
+                      });
                       setShowOverlays(true);
                       setDraftPinCoords(null);
                     }}
@@ -3760,6 +4583,79 @@ export function ProjectDrawingsView({
                     <Pin className="h-3 w-3" />
                     Saha İğnesi Bırak
                   </Button>
+
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant={measureMode !== 'off' ? 'default' : 'outline'}
+                    onClick={() => {
+                      setMeasureMode((prev) => {
+                        const next = prev === 'off' ? 'distance' : 'off';
+                        if (next !== 'off') {
+                          setPinMode(false);
+                          setDraftPinCoords(null);
+                        } else {
+                          setActiveMeasurePoints([]);
+                          setCalibratePoints([]);
+                          setHoverSnap(null);
+                          setLoupeState(null);
+                        }
+                        return next;
+                      });
+                    }}
+                    className={cn(
+                      measureMode !== 'off' &&
+                        'bg-[#1f5c4a] text-white hover:bg-[#184b3c]',
+                    )}
+                  >
+                    <Ruler className="h-3 w-3" />
+                    Ölçüm
+                    {savedMeasurements.length > 0
+                      ? ` (${savedMeasurements.length})`
+                      : ''}
+                  </Button>
+
+                  {displayPdfStoragePath ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={
+                        vectorHdMode === 'off' ? 'outline' : 'secondary'
+                      }
+                      onClick={() => {
+                        setVectorErrorUrl(null);
+                        setVectorHdMode((prev) =>
+                          prev === 'off' ? 'on' : prev === 'auto' ? 'on' : 'off',
+                        );
+                      }}
+                      title={
+                        vectorHdMode === 'off'
+                          ? 'Vektör PDF HD yakınlaştırmayı aç'
+                          : isVectorLoading
+                            ? 'Orijinal vektör PDF yükleniyor…'
+                            : activeVectorTile
+                              ? 'Vektör PDF HD aktif (kapatmak için tıklayın)'
+                              : 'Yakınlaştırıldığında vektör PDF otomatik devreye girer'
+                      }
+                      className={cn(
+                        vectorHdMode !== 'off' &&
+                          activeVectorTile &&
+                          'border border-[#9fd4bc] bg-[#e6f7ef] font-bold text-[#145c43]',
+                        vectorHdMode !== 'off' &&
+                          isVectorLoading &&
+                          'border border-[#edd39f] bg-[#fff8e8] font-bold text-[#875814]',
+                      )}
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      {vectorHdMode === 'off'
+                        ? 'Vektör HD: Kapalı'
+                        : isVectorLoading
+                          ? 'Vektör PDF…'
+                          : activeVectorTile
+                            ? 'Vektör HD ✓'
+                            : 'Vektör HD'}
+                    </Button>
+                  ) : null}
 
                   <Button
                     type="button"
@@ -3790,6 +4686,18 @@ export function ProjectDrawingsView({
                     WebP İndir
                   </Button>
 
+                  {activePdfUrl ? (
+                    <a
+                      href={activePdfUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-[#cfdcd6] bg-white px-2 text-[11px] font-semibold text-[#1f5c4a] hover:bg-[#eef8f3]"
+                    >
+                      <FileText className="h-3 w-3" />
+                      Vektör PDF
+                    </a>
+                  ) : null}
+
                   {!canRenderImage &&
                   onRequestSignedUrls &&
                   displayStoragePath ? (
@@ -3804,6 +4712,64 @@ export function ProjectDrawingsView({
                     </Button>
                   ) : null}
                 </div>
+
+                {measureMode !== 'off' ? (
+                  <DrawingMeasureToolbar
+                    mode={measureMode}
+                    onSelectMode={(next) => {
+                      setMeasureMode(next);
+                      setActiveMeasurePoints([]);
+                      setCalibratePoints([]);
+                      setHoverSnap(null);
+                      setLoupeState(null);
+                    }}
+                    resolvedScale={resolvedScale}
+                    scaleOverrideDenom={scaleOverrideDenom}
+                    onChangeScaleOverride={setScaleOverrideDenom}
+                    onPersistScale={handlePersistScaleOverride}
+                    canPersist={!readOnly && Boolean(onUpdateSheets)}
+                    orthoEnabled={orthoSnapEnabled}
+                    onToggleOrtho={() => setOrthoSnapEnabled((prev) => !prev)}
+                    vectorSnapEnabled={vectorSnapEnabled}
+                    onToggleVectorSnap={() =>
+                      setVectorSnapEnabled((prev) => !prev)
+                    }
+                    vectorVertexCount={activeVectorHandle?.vertices.length ?? 0}
+                    hasVectorPdf={Boolean(displayPdfStoragePath)}
+                    activePointCount={activeMeasurePoints.length}
+                    savedMeasurements={savedMeasurements}
+                    calibratePointsCount={calibratePoints.length}
+                    calibrateInput={calibrateInput}
+                    onChangeCalibrateInput={setCalibrateInput}
+                    onApplyCalibration={handleApplyTwoPointCalibration}
+                    onClearCalibration={handleClearSheetCalibration}
+                    hasSavedCalibration={Boolean(
+                      activeLocalCal ||
+                        (activeSheet.calibratedMetersPerPercentX &&
+                          activeSheet.calibratedMetersPerPercentY),
+                    )}
+                    onUndoPoint={() => {
+                      if (measureMode === 'calibrate') {
+                        setCalibratePoints((prev) => prev.slice(0, -1));
+                      } else {
+                        setActiveMeasurePoints((prev) => prev.slice(0, -1));
+                      }
+                    }}
+                    onFinishActive={handleFinishActiveMeasurement}
+                    onClearAll={() => {
+                      setSavedMeasurements([]);
+                      setActiveMeasurePoints([]);
+                      setCalibratePoints([]);
+                      setHoverSnap(null);
+                      setLoupeState(null);
+                    }}
+                    onCopySummary={() => void handleCopyLatestMeasurement()}
+                    copiedSummary={copiedMeasureSummary}
+                    onCreatePinFromMeasurement={
+                      !readOnly ? handleCreatePinFromLatestMeasurement : undefined
+                    }
+                  />
+                ) : null}
 
                 {pinMode && !readOnly ? (
                   <output className="mt-2 block rounded-lg border border-[#edd39f] bg-[#fff8e8] px-2.5 py-1.5 text-[11px] font-semibold text-[#875814]">
@@ -3829,7 +4795,7 @@ export function ProjectDrawingsView({
                   onDoubleClick={handleStageDoubleClick}
                   className={cn(
                     'absolute inset-0 select-none touch-none',
-                    pinMode && !readOnly
+                    measureMode !== 'off' || (pinMode && !readOnly)
                       ? 'cursor-crosshair'
                       : 'cursor-grab active:cursor-grabbing',
                   )}
@@ -3847,8 +4813,10 @@ export function ProjectDrawingsView({
                       <>
                         {/* oxlint-disable-next-line next/no-img-element */}
                         <img
+                          ref={imageElRef}
                           src={activeImageUrl}
                           alt={`${activeSheet.code} ${activeSheet.title}`}
+                          crossOrigin="anonymous"
                           draggable={false}
                           onLoad={(e) => {
                             const imgEl = e.currentTarget;
@@ -3884,6 +4852,33 @@ export function ProjectDrawingsView({
                         urlFailed={isImageBroken}
                       />
                     )}
+
+                    {/* Crisp Vector PDF Viewport Tile Overlay */}
+                    {shouldUseVectorHd ? (
+                      <canvas
+                        ref={vectorCanvasRef}
+                        aria-hidden="true"
+                        className={cn(
+                          'pointer-events-none absolute transition-opacity duration-100',
+                          activeVectorTile ? 'opacity-100' : 'opacity-0',
+                        )}
+                        style={
+                          activeVectorTile
+                            ? {
+                                left: `${activeVectorTile.u0 * 100}%`,
+                                top: `${activeVectorTile.v0 * 100}%`,
+                                width: `${(activeVectorTile.u1 - activeVectorTile.u0) * 100}%`,
+                                height: `${(activeVectorTile.v1 - activeVectorTile.v0) * 100}%`,
+                              }
+                            : {
+                                left: '0%',
+                                top: '0%',
+                                width: '100%',
+                                height: '100%',
+                              }
+                        }
+                      />
+                    ) : null}
 
                     {/* Counter-Scaled Room Hotspots & Field Pins Overlay */}
                     {showOverlays ? (
@@ -4036,8 +5031,35 @@ export function ProjectDrawingsView({
                         ) : null}
                       </div>
                     ) : null}
+
+                    {/* Interactive Measurement & Calibration Vector Overlay */}
+                    <DrawingMeasurePlaneOverlay
+                      mode={measureMode}
+                      savedMeasurements={savedMeasurements}
+                      activePoints={activeMeasurePoints}
+                      calibratePoints={calibratePoints}
+                      hoverSnap={hoverSnap}
+                      scale={resolvedScale}
+                      effectiveScale={effectiveScale}
+                      rotation={viewport.rotation}
+                      onStartVertexDrag={handleStartVertexDrag}
+                      onDeleteMeasurement={(id) =>
+                        setSavedMeasurements((prev) =>
+                          prev.filter((item) => item.id !== id),
+                        )
+                      }
+                    />
                   </div>
                 </div>
+
+                {/* Finger-Offset 2.5x Magnifier Loupe */}
+                <DrawingMagnifierLoupe
+                  loupe={loupeState}
+                  stageWidth={stageSize.width}
+                  imageElRef={imageElRef}
+                  vectorCanvasRef={vectorCanvasRef}
+                  vectorTileBounds={activeVectorTile}
+                />
 
                 {/* Selected Room Hotspot Popover */}
                 {selectedHotspot ? (

@@ -1,4 +1,5 @@
 import { resolvePublicAssetUrl } from './app-config.ts';
+import { extractScaleDenominatorFromText } from './drawing-measure.ts';
 import type { FieldPhotoAttachment } from './room-handover.ts';
 
 export const DRAWING_FLOORS = [
@@ -72,6 +73,10 @@ export type DrawingRevisionEntry = {
   revision: string;
   storagePath: string;
   thumbStoragePath?: string;
+  pdfStoragePath?: string;
+  pdfWidthMm?: number;
+  pdfHeightMm?: number;
+  scaleDenominator?: number;
   width?: number;
   height?: number;
   fileSizeKb?: number;
@@ -111,6 +116,12 @@ export type ProjectDrawingSheet = {
   updatedAt: string;
   storagePath: string;
   thumbStoragePath?: string;
+  pdfStoragePath?: string;
+  pdfWidthMm?: number;
+  pdfHeightMm?: number;
+  scaleDenominator?: number;
+  calibratedMetersPerPercentX?: number;
+  calibratedMetersPerPercentY?: number;
   width: number;
   height: number;
   fileSizeKb: number;
@@ -133,6 +144,9 @@ export type ConvertedDrawingWebpPage = {
   width: number;
   height: number;
   fullSizeKb: number;
+  pdfWidthMm?: number;
+  pdfHeightMm?: number;
+  detectedScaleDenominator?: number;
   extractedHotspots?: DrawingRoomHotspot[];
   detectedSheetCode?: string;
   detectedTitle?: string;
@@ -155,46 +169,57 @@ export type PdfExtractedMetadata = {
   detectedRevision?: string;
   detectedFloor?: DrawingFloor;
   detectedDiscipline?: DrawingDiscipline;
+  detectedScaleDenominator?: number;
 };
 
-type PdfJsViewport = {
+export type PdfJsViewport = {
   width: number;
   height: number;
   transform?: number[];
 };
 
-type PdfJsRenderTask = {
+export type PdfJsRenderTask = {
   promise: Promise<void>;
+  cancel?: () => void;
 };
 
-type PdfJsTextContent = {
+export type PdfJsTextContent = {
   items?: ReadonlyArray<PdfTextItemLike>;
 };
 
-type PdfJsPage = {
+export type PdfJsOperatorList = {
+  fnArray: number[];
+  argsArray: unknown[];
+};
+
+export type PdfJsPage = {
   getViewport: (params: { scale: number; rotation?: number }) => PdfJsViewport;
   render: (params: {
     canvasContext: CanvasRenderingContext2D;
     viewport: PdfJsViewport;
+    transform?: number[];
+    background?: string;
   }) => PdfJsRenderTask;
   getTextContent?: () => Promise<PdfJsTextContent>;
+  getOperatorList?: () => Promise<PdfJsOperatorList>;
   cleanup?: () => void;
 };
 
-type PdfJsDocument = {
+export type PdfJsDocument = {
   numPages: number;
   getPage: (pageNumber: number) => Promise<PdfJsPage>;
   destroy?: () => Promise<void>;
 };
 
-type PdfJsLoadingTask = {
+export type PdfJsLoadingTask = {
   promise: Promise<PdfJsDocument>;
 };
 
-type PdfJsModule = {
+export type PdfJsModule = {
   GlobalWorkerOptions: {
     workerSrc: string;
   };
+  OPS?: Record<string, number>;
   getDocument: (params: {
     data: Uint8Array;
     isEvalSupported?: boolean;
@@ -341,6 +366,10 @@ function mergeDrawingRevisions(
       ...newer,
       storagePath: pathKey,
       thumbStoragePath: newer.thumbStoragePath || older.thumbStoragePath,
+      pdfStoragePath: newer.pdfStoragePath || older.pdfStoragePath,
+      pdfWidthMm: newer.pdfWidthMm ?? older.pdfWidthMm,
+      pdfHeightMm: newer.pdfHeightMm ?? older.pdfHeightMm,
+      scaleDenominator: newer.scaleDenominator ?? older.scaleDenominator,
       driveUrl: newer.driveUrl || older.driveUrl,
       note: newer.note?.trim() ? newer.note : older.note,
       width: newer.width ?? older.width,
@@ -508,6 +537,14 @@ function mergeSingleDrawingSheet(
     ...winner,
     code: winner.code.trim(),
     thumbStoragePath: winner.thumbStoragePath || other.thumbStoragePath,
+    pdfStoragePath: winner.pdfStoragePath || other.pdfStoragePath,
+    pdfWidthMm: winner.pdfWidthMm ?? other.pdfWidthMm,
+    pdfHeightMm: winner.pdfHeightMm ?? other.pdfHeightMm,
+    scaleDenominator: winner.scaleDenominator ?? other.scaleDenominator,
+    calibratedMetersPerPercentX:
+      winner.calibratedMetersPerPercentX ?? other.calibratedMetersPerPercentX,
+    calibratedMetersPerPercentY:
+      winner.calibratedMetersPerPercentY ?? other.calibratedMetersPerPercentY,
     driveUrl: winner.driveUrl || other.driveUrl,
     revisions,
     pins,
@@ -1324,6 +1361,10 @@ export function extractMetadataAndHotspotsFromPdfTextItems(
       ? priorityDiscipline
       : inferDrawingDisciplineFromText(fullText);
 
+  const detectedScaleDenominator =
+    extractScaleDenominatorFromText(titleblockText) ??
+    extractScaleDenominatorFromText(fullText);
+
   return {
     extractedHotspots,
     detectedSheetCode,
@@ -1331,6 +1372,7 @@ export function extractMetadataAndHotspotsFromPdfTextItems(
     detectedRevision,
     detectedFloor,
     detectedDiscipline,
+    detectedScaleDenominator,
   };
 }
 
@@ -1452,7 +1494,7 @@ async function convertImageToDrawingWebpPage(
   }
 }
 
-async function loadSelfHostedPdfJs(): Promise<PdfJsModule> {
+export async function loadSelfHostedPdfJs(): Promise<PdfJsModule> {
   const loaded = (await import(
     /* @vite-ignore */ PDFJS_MODULE_URL
   )) as PdfJsModule;
@@ -1518,6 +1560,14 @@ export async function convertFileToDrawingWebpPages(
     for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
       const page = await pdfDoc.getPage(pageNumber);
       const baseViewport = page.getViewport({ scale: 1 });
+      const pdfWidthMm =
+        baseViewport.width > 0
+          ? Math.round(((baseViewport.width * 25.4) / 72) * 100) / 100
+          : undefined;
+      const pdfHeightMm =
+        baseViewport.height > 0
+          ? Math.round(((baseViewport.height * 25.4) / 72) * 100) / 100
+          : undefined;
       const baseMax = Math.max(baseViewport.width, baseViewport.height);
       const scale = baseMax > 0 ? maxDimension / baseMax : 2;
       const viewport = page.getViewport({ scale });
@@ -1544,6 +1594,7 @@ export async function convertFileToDrawingWebpPages(
       let detectedRevision: string | undefined;
       let detectedFloor: DrawingFloor | undefined;
       let detectedDiscipline: DrawingDiscipline | undefined;
+      let detectedScaleDenominator: number | undefined;
 
       if (typeof page.getTextContent === 'function') {
         try {
@@ -1565,6 +1616,7 @@ export async function convertFileToDrawingWebpPages(
           detectedRevision = extracted.detectedRevision;
           detectedFloor = extracted.detectedFloor;
           detectedDiscipline = extracted.detectedDiscipline;
+          detectedScaleDenominator = extracted.detectedScaleDenominator;
         } catch {
           // Non-fatal: continue with rendered WebP even if PDF text extraction fails
         }
@@ -1588,6 +1640,9 @@ export async function convertFileToDrawingWebpPages(
         width,
         height,
         fullSizeKb: Math.max(1, Math.round(fullBlob.size / 1024)),
+        pdfWidthMm,
+        pdfHeightMm,
+        detectedScaleDenominator,
         extractedHotspots,
         detectedSheetCode,
         detectedTitle,
@@ -1671,6 +1726,44 @@ function cloneDrawingSheetForManifest(
 
   if (sheet.thumbStoragePath?.trim()) {
     cloned.thumbStoragePath = sheet.thumbStoragePath.trim();
+  }
+  if (sheet.pdfStoragePath?.trim()) {
+    cloned.pdfStoragePath = sheet.pdfStoragePath.trim();
+  }
+  if (
+    typeof sheet.pdfWidthMm === 'number' &&
+    Number.isFinite(sheet.pdfWidthMm) &&
+    sheet.pdfWidthMm > 0
+  ) {
+    cloned.pdfWidthMm = sheet.pdfWidthMm;
+  }
+  if (
+    typeof sheet.pdfHeightMm === 'number' &&
+    Number.isFinite(sheet.pdfHeightMm) &&
+    sheet.pdfHeightMm > 0
+  ) {
+    cloned.pdfHeightMm = sheet.pdfHeightMm;
+  }
+  if (
+    typeof sheet.scaleDenominator === 'number' &&
+    Number.isFinite(sheet.scaleDenominator) &&
+    sheet.scaleDenominator > 0
+  ) {
+    cloned.scaleDenominator = sheet.scaleDenominator;
+  }
+  if (
+    typeof sheet.calibratedMetersPerPercentX === 'number' &&
+    Number.isFinite(sheet.calibratedMetersPerPercentX) &&
+    sheet.calibratedMetersPerPercentX > 0
+  ) {
+    cloned.calibratedMetersPerPercentX = sheet.calibratedMetersPerPercentX;
+  }
+  if (
+    typeof sheet.calibratedMetersPerPercentY === 'number' &&
+    Number.isFinite(sheet.calibratedMetersPerPercentY) &&
+    sheet.calibratedMetersPerPercentY > 0
+  ) {
+    cloned.calibratedMetersPerPercentY = sheet.calibratedMetersPerPercentY;
   }
   if (sheet.driveUrl?.trim()) {
     cloned.driveUrl = sheet.driveUrl.trim();
@@ -1900,6 +1993,10 @@ function parseManifestRevisions(
     revision: string;
     storagePath: string;
     thumbStoragePath?: string;
+    pdfStoragePath?: string;
+    pdfWidthMm?: number;
+    pdfHeightMm?: number;
+    scaleDenominator?: number;
     width: number;
     height: number;
     fileSizeKb: number;
@@ -1961,6 +2058,23 @@ function parseManifestRevisions(
         }
       }
 
+      const revPdfPath = readNonEmptyString(entry.pdfStoragePath);
+      if (revPdfPath && !(rejectDemoPaths && isLocalPublicDrawingPath(revPdfPath))) {
+        revEntry.pdfStoragePath = revPdfPath;
+      }
+      const revPdfWidthMm = readFiniteNumber(entry.pdfWidthMm);
+      if (revPdfWidthMm !== undefined && revPdfWidthMm > 0) {
+        revEntry.pdfWidthMm = revPdfWidthMm;
+      }
+      const revPdfHeightMm = readFiniteNumber(entry.pdfHeightMm);
+      if (revPdfHeightMm !== undefined && revPdfHeightMm > 0) {
+        revEntry.pdfHeightMm = revPdfHeightMm;
+      }
+      const revScaleDenom = readFiniteNumber(entry.scaleDenominator);
+      if (revScaleDenom !== undefined && revScaleDenom > 0) {
+        revEntry.scaleDenominator = Math.round(revScaleDenom);
+      }
+
       const width = readFiniteNumber(entry.width);
       if (width !== undefined && width > 0) revEntry.width = Math.round(width);
       const height = readFiniteNumber(entry.height);
@@ -2004,6 +2118,18 @@ function parseManifestRevisions(
     };
     if (sheetContext.thumbStoragePath) {
       baseline.thumbStoragePath = sheetContext.thumbStoragePath;
+    }
+    if (sheetContext.pdfStoragePath) {
+      baseline.pdfStoragePath = sheetContext.pdfStoragePath;
+    }
+    if (sheetContext.pdfWidthMm) {
+      baseline.pdfWidthMm = sheetContext.pdfWidthMm;
+    }
+    if (sheetContext.pdfHeightMm) {
+      baseline.pdfHeightMm = sheetContext.pdfHeightMm;
+    }
+    if (sheetContext.scaleDenominator) {
+      baseline.scaleDenominator = sheetContext.scaleDenominator;
     }
     if (sheetContext.driveUrl) {
       baseline.driveUrl = sheetContext.driveUrl;
@@ -2189,6 +2315,36 @@ export function parseDrawingCatalogManifest(
       thumbStoragePath = undefined;
     }
 
+    let pdfStoragePath = readNonEmptyString(item.pdfStoragePath);
+    if (
+      pdfStoragePath &&
+      rejectDemoPaths &&
+      isLocalPublicDrawingPath(pdfStoragePath)
+    ) {
+      pdfStoragePath = undefined;
+    }
+    const rawPdfWidthMm = readFiniteNumber(item.pdfWidthMm);
+    const pdfWidthMm =
+      rawPdfWidthMm !== undefined && rawPdfWidthMm > 0
+        ? rawPdfWidthMm
+        : undefined;
+    const rawPdfHeightMm = readFiniteNumber(item.pdfHeightMm);
+    const pdfHeightMm =
+      rawPdfHeightMm !== undefined && rawPdfHeightMm > 0
+        ? rawPdfHeightMm
+        : undefined;
+    const rawScaleDenom = readFiniteNumber(item.scaleDenominator);
+    const scaleDenominator =
+      rawScaleDenom !== undefined && rawScaleDenom > 0
+        ? Math.round(rawScaleDenom)
+        : undefined;
+    const rawCalX = readFiniteNumber(item.calibratedMetersPerPercentX);
+    const calibratedMetersPerPercentX =
+      rawCalX !== undefined && rawCalX > 0 ? rawCalX : undefined;
+    const rawCalY = readFiniteNumber(item.calibratedMetersPerPercentY);
+    const calibratedMetersPerPercentY =
+      rawCalY !== undefined && rawCalY > 0 ? rawCalY : undefined;
+
     const driveUrl = readNonEmptyString(item.driveUrl);
     const sourceTag = readNonEmptyString(item.sourceTag) ?? manifestSourceTag;
     const mainCategory = readNonEmptyString(item.mainCategory);
@@ -2209,6 +2365,10 @@ export function parseDrawingCatalogManifest(
         revision,
         storagePath,
         thumbStoragePath,
+        pdfStoragePath,
+        pdfWidthMm,
+        pdfHeightMm,
+        scaleDenominator,
         width,
         height,
         fileSizeKb,
@@ -2242,6 +2402,14 @@ export function parseDrawingCatalogManifest(
     };
 
     if (thumbStoragePath) normalizedSheet.thumbStoragePath = thumbStoragePath;
+    if (pdfStoragePath) normalizedSheet.pdfStoragePath = pdfStoragePath;
+    if (pdfWidthMm) normalizedSheet.pdfWidthMm = pdfWidthMm;
+    if (pdfHeightMm) normalizedSheet.pdfHeightMm = pdfHeightMm;
+    if (scaleDenominator) normalizedSheet.scaleDenominator = scaleDenominator;
+    if (calibratedMetersPerPercentX && calibratedMetersPerPercentY) {
+      normalizedSheet.calibratedMetersPerPercentX = calibratedMetersPerPercentX;
+      normalizedSheet.calibratedMetersPerPercentY = calibratedMetersPerPercentY;
+    }
     if (driveUrl) normalizedSheet.driveUrl = driveUrl;
     if (typeof isArchived === 'boolean') {
       normalizedSheet.isArchived = isArchived;

@@ -487,6 +487,16 @@ function isDemoProcurementPackage(pkg: ProcurementPackage): boolean {
   );
 }
 
+function buildViewHistoryUrl(view: View, roomCode?: string): string {
+  if (typeof window === 'undefined') return '/';
+  const pathname = window.location.pathname || '/';
+  if (view === 'rooms' && roomCode?.trim()) {
+    return `${pathname}?room=${encodeURIComponent(roomCode.trim())}`;
+  }
+  if (view === 'overview') return pathname;
+  return `${pathname}?view=${encodeURIComponent(view)}`;
+}
+
 export default function Home() {
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
   const [weeklyAiPanel, setWeeklyAiPanel] = useState<{
@@ -752,6 +762,253 @@ export default function Home() {
     activeViewRef.current = activeView;
   }, [activeView]);
 
+  const shellOverlayRef = useRef({
+    weeklyAiOpen: false,
+    reportWizardOpen: false,
+    editorsOpen: false,
+    historyOpen: false,
+    alertsOpen: false,
+    mobileMenuOpen: false,
+  });
+  const hasShellOverlay =
+    weeklyAiPanel.open ||
+    reportWizardOpen ||
+    editorsOpen ||
+    historyOpen ||
+    alertsOpen ||
+    mobileMenuOpen;
+
+  useEffect(() => {
+    shellOverlayRef.current = {
+      weeklyAiOpen: weeklyAiPanel.open,
+      reportWizardOpen,
+      editorsOpen,
+      historyOpen,
+      alertsOpen,
+      mobileMenuOpen,
+    };
+  }, [
+    weeklyAiPanel.open,
+    reportWizardOpen,
+    editorsOpen,
+    historyOpen,
+    alertsOpen,
+    mobileMenuOpen,
+  ]);
+
+  const historySeededRef = useRef(false);
+  const lastRootBackAtRef = useRef(0);
+  const rootBackNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+
+  // Seed a root history guard on first mount so pressing mobile Back navigates cleanly inside the SPA instead of reloading/exiting
+  useEffect(() => {
+    if (typeof window === 'undefined' || historySeededRef.current) return;
+    historySeededRef.current = true;
+    const current = (window.history.state ?? {}) as Record<string, unknown>;
+    if (!current.santiyeEntry) {
+      const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      const initialView = activeViewRef.current;
+      if (initialView === 'overview') {
+        window.history.replaceState(
+          {
+            ...current,
+            santiyeEntry: true,
+            santiyeRoot: true,
+            santiyeView: 'overview',
+          },
+          '',
+          currentUrl,
+        );
+        window.history.pushState(
+          {
+            santiyeEntry: true,
+            santiyeGuard: true,
+            santiyeView: 'overview',
+          },
+          '',
+          currentUrl,
+        );
+      } else {
+        window.history.replaceState(
+          {
+            ...current,
+            santiyeEntry: true,
+            santiyeRoot: true,
+            santiyeView: 'overview',
+          },
+          '',
+          window.location.pathname || '/',
+        );
+        window.history.pushState(
+          {
+            santiyeEntry: true,
+            santiyeView: initialView,
+          },
+          '',
+          currentUrl,
+        );
+      }
+    }
+  }, []);
+
+  // Push a single guard entry while any shell modal/drawer is open
+  useEffect(() => {
+    if (!hasShellOverlay || typeof window === 'undefined') return;
+    const current = (window.history.state ?? {}) as Record<string, unknown>;
+    if (current.santiyeOverlay === 'shell') return;
+    window.history.pushState(
+      {
+        ...current,
+        santiyeEntry: true,
+        santiyeView: activeViewRef.current,
+        santiyeOverlay: 'shell',
+      },
+      '',
+    );
+  }, [hasShellOverlay]);
+
+  // Handle mobile hardware/browser Back button: close shell drawers first, then navigate SPA views, then require double-back to exit
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = (event: PopStateEvent) => {
+      const shell = shellOverlayRef.current;
+      const anyShellOpen =
+        shell.weeklyAiOpen ||
+        shell.reportWizardOpen ||
+        shell.editorsOpen ||
+        shell.historyOpen ||
+        shell.alertsOpen ||
+        shell.mobileMenuOpen;
+
+      if (anyShellOpen) {
+        let remainingShell = false;
+        if (shell.weeklyAiOpen) {
+          setWeeklyAiPanel((prev) => ({ ...prev, open: false }));
+          remainingShell =
+            shell.reportWizardOpen ||
+            shell.editorsOpen ||
+            shell.historyOpen ||
+            shell.alertsOpen ||
+            shell.mobileMenuOpen;
+        } else if (shell.reportWizardOpen) {
+          setReportWizardOpen(false);
+          remainingShell =
+            shell.editorsOpen ||
+            shell.historyOpen ||
+            shell.alertsOpen ||
+            shell.mobileMenuOpen;
+        } else if (shell.editorsOpen) {
+          setEditorsOpen(false);
+          remainingShell =
+            shell.historyOpen || shell.alertsOpen || shell.mobileMenuOpen;
+        } else if (shell.historyOpen) {
+          setHistoryOpen(false);
+          remainingShell = shell.alertsOpen || shell.mobileMenuOpen;
+        } else if (shell.alertsOpen) {
+          setAlertsOpen(false);
+          remainingShell = shell.mobileMenuOpen;
+        } else if (shell.mobileMenuOpen) {
+          setMobileMenuOpen(false);
+          remainingShell = false;
+        }
+
+        if (remainingShell) {
+          const current = (window.history.state ?? {}) as Record<
+            string,
+            unknown
+          >;
+          if (current.santiyeOverlay !== 'shell') {
+            window.history.pushState(
+              {
+                ...current,
+                santiyeEntry: true,
+                santiyeView: activeViewRef.current,
+                santiyeOverlay: 'shell',
+              },
+              '',
+            );
+          }
+        }
+        event.stopImmediatePropagation();
+        return;
+      }
+
+      const state = (event.state ?? null) as {
+        santiyeView?: string;
+        santiyeRoot?: boolean;
+      } | null;
+
+      if (state?.santiyeView && VALID_VIEWS.has(state.santiyeView as View)) {
+        const targetView = state.santiyeView as View;
+        if (targetView !== activeViewRef.current) {
+          setActiveView(targetView);
+          setMobileMenuOpen(false);
+          if (state.santiyeRoot) {
+            window.history.pushState(
+              {
+                santiyeEntry: true,
+                santiyeGuard: true,
+                santiyeView: targetView,
+              },
+              '',
+              buildViewHistoryUrl(targetView),
+            );
+          }
+          return;
+        }
+
+        if (state.santiyeRoot && activeViewRef.current === 'overview') {
+          const now = Date.now();
+          if (now - lastRootBackAtRef.current > 2500) {
+            lastRootBackAtRef.current = now;
+            window.history.pushState(
+              {
+                santiyeEntry: true,
+                santiyeGuard: true,
+                santiyeView: 'overview',
+              },
+              '',
+              window.location.pathname || '/',
+            );
+            const msg = 'Uygulamadan çıkmak için Geri tuşuna tekrar basın.';
+            setNotice(msg);
+            if (rootBackNoticeTimerRef.current) {
+              clearTimeout(rootBackNoticeTimerRef.current);
+            }
+            rootBackNoticeTimerRef.current = setTimeout(() => {
+              setNotice((prev) => (prev === msg ? null : prev));
+            }, 2500);
+          } else {
+            lastRootBackAtRef.current = 0;
+            window.history.back();
+          }
+          return;
+        }
+      } else if (!state?.santiyeView && activeViewRef.current !== 'overview') {
+        setActiveView('overview');
+        window.history.pushState(
+          {
+            santiyeEntry: true,
+            santiyeGuard: true,
+            santiyeView: 'overview',
+          },
+          '',
+          window.location.pathname || '/',
+        );
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (rootBackNoticeTimerRef.current) {
+        clearTimeout(rootBackNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     chatChannelsRef.current = chatChannels;
   }, [chatChannels]);
@@ -768,6 +1025,13 @@ export default function Home() {
       if (payload?.type === 'OPEN_CHAT_CHANNEL') {
         const target = payload.channelSlug || payload.channelId || '';
         if (target) setDeepLinkChatChannelSlug(target);
+        if (activeViewRef.current !== 'chat') {
+          window.history.pushState(
+            { santiyeEntry: true, santiyeView: 'chat' },
+            '',
+            buildViewHistoryUrl('chat'),
+          );
+        }
         setActiveView('chat');
       }
     };
@@ -1260,7 +1524,7 @@ export default function Home() {
             setDeepLinkRoomNonce((n) => n + 1);
             setActiveView('rooms');
             window.history.replaceState(
-              null,
+              { santiyeEntry: true, santiyeView: 'rooms' },
               '',
               `${window.location.pathname}?room=${encodeURIComponent(pending.room)}`,
             );
@@ -1268,12 +1532,18 @@ export default function Home() {
             setDeepLinkChatChannelSlug(pending.channel);
             setActiveView('chat');
             window.history.replaceState(
-              null,
+              { santiyeEntry: true, santiyeView: 'chat' },
               '',
               `${window.location.pathname}?channel=${encodeURIComponent(pending.channel)}`,
             );
           } else if (pending.view && VALID_VIEWS.has(pending.view as View)) {
-            setActiveView(pending.view as View);
+            const targetView = pending.view as View;
+            setActiveView(targetView);
+            window.history.replaceState(
+              { santiyeEntry: true, santiyeView: targetView },
+              '',
+              buildViewHistoryUrl(targetView),
+            );
           }
         }
       }
@@ -1456,6 +1726,13 @@ export default function Home() {
           channelId: latest.channelId,
           onFallbackClick: () => {
             if (chSlug) setDeepLinkChatChannelSlug(chSlug);
+            if (typeof window !== 'undefined' && activeViewRef.current !== 'chat') {
+              window.history.pushState(
+                { santiyeEntry: true, santiyeView: 'chat' },
+                '',
+                buildViewHistoryUrl('chat'),
+              );
+            }
             setActiveView('chat');
           },
         });
@@ -3002,7 +3279,7 @@ export default function Home() {
   function handleOpenRoomFromKanban(roomCode: string) {
     setDeepLinkRoomCode(roomCode);
     setDeepLinkRoomNonce((n) => n + 1);
-    navigate('rooms', { skipScrollTop: true });
+    navigate('rooms', { skipScrollTop: true, roomCode });
   }
 
   function handleOpenKanbanIssue(issueCode?: string) {
@@ -3010,10 +3287,27 @@ export default function Home() {
     navigate('coordination');
   }
 
-  function navigate(view: View, options?: { skipScrollTop?: boolean }) {
+  function navigate(
+    view: View,
+    options?: {
+      skipScrollTop?: boolean;
+      skipHistory?: boolean;
+      roomCode?: string;
+    },
+  ) {
     if (!canRead(view)) {
       setNotice('Bu modüle erişim izniniz bulunmuyor.');
       return;
+    }
+    if (typeof window !== 'undefined' && !options?.skipHistory) {
+      const current = (window.history.state ?? {}) as Record<string, unknown>;
+      const nextUrl = buildViewHistoryUrl(view, options?.roomCode);
+      const nextState = { santiyeEntry: true, santiyeView: view };
+      if (current.santiyeOverlay === 'shell') {
+        window.history.replaceState(nextState, '', nextUrl);
+      } else if (view !== activeViewRef.current || options?.roomCode) {
+        window.history.pushState(nextState, '', nextUrl);
+      }
     }
     setActiveView(view);
     setMobileMenuOpen(false);

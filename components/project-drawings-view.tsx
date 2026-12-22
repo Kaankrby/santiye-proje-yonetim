@@ -1559,22 +1559,231 @@ export function ProjectDrawingsView({
     return () => el.removeEventListener('wheel', handleWheel);
   }, [hasActiveSheet]);
 
-  // Close photo lightbox, upload modal, or fullscreen on Escape
+  const hasDrawingOverlay = Boolean(
+    previewPhoto ||
+      qrModalRooms.length > 0 ||
+      uploadModalOpen ||
+      draftPinCoords ||
+      selectedPinId ||
+      selectedHotspotCode ||
+      measureMode !== 'off' ||
+      pinMode ||
+      isFullscreen,
+  );
+
+  const drawingOverlayStateRef = useRef({
+    previewPhoto: false,
+    qrModalOpen: false,
+    uploadModalOpen: false,
+    uploadBusy: false,
+    draftPinOpen: false,
+    selectedPinOpen: false,
+    selectedHotspotOpen: false,
+    measureActive: false,
+    pinMode: false,
+    isFullscreen: false,
+  });
+
   useEffect(() => {
-    if (!isFullscreen && !uploadModalOpen && !previewPhoto) return;
+    drawingOverlayStateRef.current = {
+      previewPhoto: Boolean(previewPhoto),
+      qrModalOpen: qrModalRooms.length > 0,
+      uploadModalOpen,
+      uploadBusy,
+      draftPinOpen: Boolean(draftPinCoords),
+      selectedPinOpen: Boolean(selectedPinId),
+      selectedHotspotOpen: Boolean(selectedHotspotCode),
+      measureActive: measureMode !== 'off',
+      pinMode,
+      isFullscreen,
+    };
+  }, [
+    previewPhoto,
+    qrModalRooms.length,
+    uploadModalOpen,
+    uploadBusy,
+    draftPinCoords,
+    selectedPinId,
+    selectedHotspotCode,
+    measureMode,
+    pinMode,
+    isFullscreen,
+  ]);
+
+  // Seed one history guard entry while any drawing overlay/mode is open so mobile Back closes overlays instead of reloading
+  useEffect(() => {
+    if (!hasDrawingOverlay || typeof window === 'undefined') return;
+    const current = (window.history.state ?? {}) as Record<string, unknown>;
+    if (current.santiyeOverlay === 'drawings') return;
+    window.history.pushState(
+      {
+        ...current,
+        santiyeEntry: true,
+        santiyeView:
+          typeof current.santiyeView === 'string'
+            ? current.santiyeView
+            : 'drawings',
+        santiyeOverlay: 'drawings',
+      },
+      '',
+    );
+  }, [hasDrawingOverlay]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      const overlay = drawingOverlayStateRef.current;
+      const anyOpen =
+        overlay.previewPhoto ||
+        overlay.qrModalOpen ||
+        overlay.uploadModalOpen ||
+        overlay.draftPinOpen ||
+        overlay.selectedPinOpen ||
+        overlay.selectedHotspotOpen ||
+        overlay.measureActive ||
+        overlay.pinMode ||
+        overlay.isFullscreen;
+      if (!anyOpen) return;
+
+      let remaining = false;
+      if (overlay.previewPhoto) {
+        setPreviewPhoto(null);
+        remaining =
+          overlay.qrModalOpen ||
+          overlay.uploadModalOpen ||
+          overlay.draftPinOpen ||
+          overlay.selectedPinOpen ||
+          overlay.selectedHotspotOpen ||
+          overlay.measureActive ||
+          overlay.pinMode ||
+          overlay.isFullscreen;
+      } else if (overlay.qrModalOpen) {
+        setQrModalRooms([]);
+        setQrModalTitle('');
+        remaining =
+          overlay.uploadModalOpen ||
+          overlay.draftPinOpen ||
+          overlay.selectedPinOpen ||
+          overlay.selectedHotspotOpen ||
+          overlay.measureActive ||
+          overlay.pinMode ||
+          overlay.isFullscreen;
+      } else if (overlay.uploadModalOpen) {
+        if (!overlay.uploadBusy) {
+          setUploadModalOpen(false);
+          remaining =
+            overlay.draftPinOpen ||
+            overlay.selectedPinOpen ||
+            overlay.selectedHotspotOpen ||
+            overlay.measureActive ||
+            overlay.pinMode ||
+            overlay.isFullscreen;
+        } else {
+          remaining = true;
+        }
+      } else if (overlay.draftPinOpen) {
+        setDraftPinCoords(null);
+        setDraftPinPhotoError('');
+        remaining =
+          overlay.selectedPinOpen ||
+          overlay.selectedHotspotOpen ||
+          overlay.measureActive ||
+          overlay.pinMode ||
+          overlay.isFullscreen;
+      } else if (overlay.selectedPinOpen) {
+        setSelectedPinId(null);
+        remaining =
+          overlay.selectedHotspotOpen ||
+          overlay.measureActive ||
+          overlay.pinMode ||
+          overlay.isFullscreen;
+      } else if (overlay.selectedHotspotOpen) {
+        setSelectedHotspotCode(null);
+        remaining =
+          overlay.measureActive || overlay.pinMode || overlay.isFullscreen;
+      } else if (overlay.measureActive) {
+        setMeasureMode('off');
+        setActiveMeasurePoints([]);
+        setCalibratePoints([]);
+        setHoverSnap(null);
+        setLoupeState(null);
+        remaining = overlay.pinMode || overlay.isFullscreen;
+      } else if (overlay.pinMode) {
+        setPinMode(false);
+        remaining = overlay.isFullscreen;
+      } else if (overlay.isFullscreen) {
+        setIsFullscreen(false);
+        remaining = false;
+      }
+
+      if (remaining) {
+        const current = (window.history.state ?? {}) as Record<string, unknown>;
+        if (current.santiyeOverlay !== 'drawings') {
+          window.history.pushState(
+            {
+              ...current,
+              santiyeEntry: true,
+              santiyeView:
+                typeof current.santiyeView === 'string'
+                  ? current.santiyeView
+                  : 'drawings',
+              santiyeOverlay: 'drawings',
+            },
+            '',
+          );
+        }
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // Close topmost overlay (lightbox, QR modal, upload modal, pin/hotspot/measure, or fullscreen) on Escape
+  useEffect(() => {
+    if (!hasDrawingOverlay) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (previewPhoto) {
         setPreviewPhoto(null);
+      } else if (qrModalRooms.length > 0) {
+        setQrModalRooms([]);
+        setQrModalTitle('');
       } else if (uploadModalOpen && !uploadBusy) {
         setUploadModalOpen(false);
+      } else if (draftPinCoords) {
+        setDraftPinCoords(null);
+        setDraftPinPhotoError('');
+      } else if (selectedPinId) {
+        setSelectedPinId(null);
+      } else if (selectedHotspotCode) {
+        setSelectedHotspotCode(null);
+      } else if (measureMode !== 'off') {
+        setMeasureMode('off');
+        setActiveMeasurePoints([]);
+        setCalibratePoints([]);
+        setHoverSnap(null);
+        setLoupeState(null);
+      } else if (pinMode) {
+        setPinMode(false);
       } else if (isFullscreen) {
         setIsFullscreen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isFullscreen, uploadModalOpen, uploadBusy, previewPhoto]);
+  }, [
+    hasDrawingOverlay,
+    previewPhoto,
+    qrModalRooms.length,
+    uploadModalOpen,
+    uploadBusy,
+    draftPinCoords,
+    selectedPinId,
+    selectedHotspotCode,
+    measureMode,
+    pinMode,
+    isFullscreen,
+  ]);
 
   const visibleThumbPaths = useMemo(() => {
     const paths: string[] = [];
@@ -5477,33 +5686,71 @@ export function ProjectDrawingsView({
 
                     <div className="space-y-1.5 rounded-lg border border-[#dce7e2] bg-[#f8fbf9] p-2">
                       <div className="flex items-center justify-between gap-2">
-                        <label
-                          htmlFor="drawing-pin-photos"
-                          className="inline-flex items-center gap-1 text-[10px] font-bold text-[#355249]"
-                        >
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-[#355249]">
                           <Camera className="h-3 w-3 text-[#236b58]" />
                           Saha Fotoğrafı ({draftPinPhotos.length}/
                           {MAX_PIN_PHOTOS})
-                        </label>
+                        </span>
                         {draftPinPhotoBusy ? (
                           <span className="text-[10px] font-semibold text-[#9a6b2b]">
                             Hazırlanıyor…
                           </span>
                         ) : null}
                       </div>
-                      <input
-                        id="drawing-pin-photos"
-                        type="file"
-                        accept="image/*"
-                        multiple
-                        disabled={
-                          draftPinPhotoBusy ||
-                          draftPinSaveBusy ||
-                          draftPinPhotos.length >= MAX_PIN_PHOTOS
-                        }
-                        onChange={(e) => void handleSelectPinPhotos(e)}
-                        className="block w-full text-[11px] text-[#314a44] file:mr-2 file:rounded-md file:border-0 file:bg-[#236b58] file:px-2.5 file:py-1 file:text-[10px] file:font-bold file:text-white hover:file:bg-[#1d594a] disabled:opacity-60"
-                      />
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label
+                          htmlFor="drawing-pin-camera"
+                          className={cn(
+                            'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-[#236b58] px-2.5 text-[11px] font-bold text-white transition hover:bg-[#1d594a]',
+                            (draftPinPhotoBusy ||
+                              draftPinSaveBusy ||
+                              draftPinPhotos.length >= MAX_PIN_PHOTOS) &&
+                              'pointer-events-none opacity-55',
+                          )}
+                        >
+                          <Camera className="h-3.5 w-3.5 shrink-0" />
+                          Kameradan Çek
+                        </label>
+                        <input
+                          id="drawing-pin-camera"
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          disabled={
+                            draftPinPhotoBusy ||
+                            draftPinSaveBusy ||
+                            draftPinPhotos.length >= MAX_PIN_PHOTOS
+                          }
+                          onChange={(e) => void handleSelectPinPhotos(e)}
+                          className="sr-only"
+                        />
+                        <label
+                          htmlFor="drawing-pin-photos"
+                          className={cn(
+                            'inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#c6d9cf] bg-white px-2.5 text-[11px] font-bold text-[#1f5c4a] transition hover:bg-[#eef7f2]',
+                            (draftPinPhotoBusy ||
+                              draftPinSaveBusy ||
+                              draftPinPhotos.length >= MAX_PIN_PHOTOS) &&
+                              'pointer-events-none opacity-55',
+                          )}
+                        >
+                          <Upload className="h-3.5 w-3.5 shrink-0" />
+                          Galeriden Seç
+                        </label>
+                        <input
+                          id="drawing-pin-photos"
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          disabled={
+                            draftPinPhotoBusy ||
+                            draftPinSaveBusy ||
+                            draftPinPhotos.length >= MAX_PIN_PHOTOS
+                          }
+                          onChange={(e) => void handleSelectPinPhotos(e)}
+                          className="sr-only"
+                        />
+                      </div>
 
                       {draftPinPhotos.length > 0 ? (
                         <div className="flex flex-wrap gap-1.5 pt-1">

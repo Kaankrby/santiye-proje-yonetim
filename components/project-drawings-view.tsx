@@ -41,6 +41,7 @@ import {
   Minimize2,
   Pin,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCw,
   Search,
@@ -50,6 +51,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 
+import { RoomQrModal } from '@/components/room-qr-modal';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { APP_SHORT_NAME, DEFAULT_PROJECT_CODE } from '@/lib/app-config';
@@ -93,6 +95,7 @@ import {
 import {
   computeRoomProgress,
   resolveRoomByCode,
+  sortRoomsByFloorAndCode,
   type FieldPhotoAttachment,
   type RoomHandover,
 } from '@/lib/room-handover';
@@ -764,6 +767,8 @@ export function ProjectDrawingsView({
   const [previewPhoto, setPreviewPhoto] = useState<FieldPhotoAttachment | null>(
     null,
   );
+  const [qrModalRooms, setQrModalRooms] = useState<RoomHandover[]>([]);
+  const [qrModalTitle, setQrModalTitle] = useState('');
 
   const [extraSignedUrls, setExtraSignedUrls] = useState<
     Record<string, string>
@@ -2738,6 +2743,18 @@ export function ProjectDrawingsView({
       null)
     : null;
 
+  const activeSheetMatchedRooms = useMemo(() => {
+    if (!activeSheet?.roomHotspots?.length) return [];
+    const seen = new Map<string, RoomHandover>();
+    for (const hotspot of activeSheet.roomHotspots) {
+      const matched = resolveHotspotRoom(hotspot.roomCode);
+      if (!matched) continue;
+      const key = matched.code.trim().toUpperCase();
+      if (!seen.has(key)) seen.set(key, matched);
+    }
+    return sortRoomsByFloorAndCode(Array.from(seen.values()));
+  }, [activeSheet, resolveHotspotRoom]);
+
   const selectedPin: DrawingFieldPin | null =
     activeSheet?.pins.find((p) => p.id === selectedPinId) ?? null;
 
@@ -3606,6 +3623,24 @@ export function ProjectDrawingsView({
                       </a>
                     ) : null}
 
+                    {activeSheet && activeSheetMatchedRooms.length > 0 ? (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => {
+                          setQrModalTitle(
+                            `${activeSheet.code} · Pafta Kapı QR Etiketleri (${activeSheetMatchedRooms.length} mahal)`,
+                          );
+                          setQrModalRooms(activeSheetMatchedRooms);
+                        }}
+                        className="h-7 border-[#c8dfd3] bg-[#eef8f3] text-[11px] font-bold text-[#1f5c4a] hover:bg-[#dff1e8]"
+                      >
+                        <QrCode className="h-3 w-3" />
+                        Pafta QR ({activeSheetMatchedRooms.length})
+                      </Button>
+                    ) : null}
+
                     {!readOnly ? (
                       <Button
                         type="button"
@@ -4086,16 +4121,38 @@ export function ProjectDrawingsView({
                       </p>
                     )}
 
-                    {onOpenRoom && selectedHotspotRoom ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        onClick={() => onOpenRoom(selectedHotspotRoom.code)}
-                        className="mt-2.5 h-8 w-full bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a]"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        Mahal Kartına Git
-                      </Button>
+                    {selectedHotspotRoom ? (
+                      <div className="mt-2.5 flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setQrModalTitle(
+                              `${selectedHotspotRoom.code} · Kapı QR Etiketi`,
+                            );
+                            setQrModalRooms([selectedHotspotRoom]);
+                          }}
+                          className={cn(
+                            'h-8 border-[#c8dfd3] bg-[#eef8f3] text-xs font-bold text-[#1f5c4a] hover:bg-[#dff1e8]',
+                            onOpenRoom ? 'shrink-0 px-2.5' : 'w-full',
+                          )}
+                        >
+                          <QrCode className="h-3.5 w-3.5" />
+                          Kapı QR
+                        </Button>
+                        {onOpenRoom ? (
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => onOpenRoom(selectedHotspotRoom.code)}
+                            className="h-8 flex-1 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a]"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                            Mahal Kartına Git
+                          </Button>
+                        ) : null}
+                      </div>
                     ) : null}
                   </div>
                 ) : null}
@@ -5140,6 +5197,15 @@ export function ProjectDrawingsView({
         photo={previewPhoto}
         onClose={() => setPreviewPhoto(null)}
       />
+
+      {qrModalRooms.length > 0 ? (
+        <RoomQrModal
+          key={`${qrModalRooms.length}-${qrModalRooms[0]?.code ?? ''}`}
+          rooms={qrModalRooms}
+          title={qrModalTitle}
+          onClose={() => setQrModalRooms([])}
+        />
+      ) : null}
     </div>
   );
 }

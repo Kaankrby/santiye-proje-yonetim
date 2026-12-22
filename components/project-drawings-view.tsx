@@ -92,6 +92,7 @@ import {
 } from '@/lib/project-drawings';
 import {
   computeRoomProgress,
+  resolveRoomByCode,
   type FieldPhotoAttachment,
   type RoomHandover,
 } from '@/lib/room-handover';
@@ -853,6 +854,15 @@ export function ProjectDrawingsView({
     return map;
   }, [rooms]);
 
+  const resolveHotspotRoom = useMemo(
+    () => (rawCode: string): RoomHandover | null => {
+      const clean = rawCode.trim().toUpperCase();
+      if (!clean) return null;
+      return roomByCode.get(clean) ?? resolveRoomByCode(rooms, rawCode);
+    },
+    [roomByCode, rooms],
+  );
+
   const mergedUrls = useMemo(
     () => ({ ...extraSignedUrls, ...signedUrls }),
     [extraSignedUrls, signedUrls],
@@ -953,7 +963,7 @@ export function ProjectDrawingsView({
         if (!normalizedQuery) return true;
         const hotspotHaystack = sheet.roomHotspots
           .map((h) => {
-            const matchedRoom = roomByCode.get(h.roomCode.trim().toUpperCase());
+            const matchedRoom = resolveHotspotRoom(h.roomCode);
             return [h.roomCode, h.label, h.roomName, matchedRoom?.name]
               .filter(Boolean)
               .join(' ');
@@ -989,7 +999,7 @@ export function ProjectDrawingsView({
     floorFilter,
     disciplineFilter,
     normalizedQuery,
-    roomByCode,
+    resolveHotspotRoom,
   ]);
 
   const preferredActiveFallback =
@@ -1773,7 +1783,7 @@ export function ProjectDrawingsView({
 
     const cleanRoomCode = draftPinRoomCode.trim().toUpperCase();
     const matchedRoom = cleanRoomCode
-      ? roomByCode.get(cleanRoomCode)
+      ? (resolveHotspotRoom(cleanRoomCode) ?? undefined)
       : undefined;
 
     setDraftPinPhotoError('');
@@ -2425,9 +2435,7 @@ export function ProjectDrawingsView({
           const enrichedExtractedHotspots: DrawingRoomHotspot[] = (
             page.extractedHotspots ?? []
           ).map((hotspot) => {
-            const matchedRoom = roomByCode.get(
-              hotspot.roomCode.trim().toUpperCase(),
-            );
+            const matchedRoom = resolveHotspotRoom(hotspot.roomCode);
             return matchedRoom?.name && !hotspot.roomName
               ? { ...hotspot, roomName: matchedRoom.name }
               : hotspot;
@@ -2723,10 +2731,10 @@ export function ProjectDrawingsView({
     ) ?? null;
 
   const selectedHotspotRoom = selectedHotspot
-    ? (roomByCode.get(selectedHotspot.roomCode.trim().toUpperCase()) ?? null)
+    ? resolveHotspotRoom(selectedHotspot.roomCode)
     : null;
-  const selectedHotspotProgress = selectedHotspot
-    ? (roomProgressMap.get(selectedHotspot.roomCode.trim().toUpperCase()) ??
+  const selectedHotspotProgress = selectedHotspotRoom
+    ? (roomProgressMap.get(selectedHotspotRoom.code.trim().toUpperCase()) ??
       null)
     : null;
 
@@ -3847,7 +3855,14 @@ export function ProjectDrawingsView({
                       <div className="absolute inset-0">
                         {activeSheet.roomHotspots.map((hotspot) => {
                           const roomKey = hotspot.roomCode.trim().toUpperCase();
-                          const progress = roomProgressMap.get(roomKey);
+                          const matchedRoom = resolveHotspotRoom(
+                            hotspot.roomCode,
+                          );
+                          const progress = matchedRoom
+                            ? roomProgressMap.get(
+                                matchedRoom.code.trim().toUpperCase(),
+                              )
+                            : undefined;
                           const isSelected =
                             selectedHotspotCode?.trim().toUpperCase() ===
                             roomKey;
@@ -3997,6 +4012,13 @@ export function ProjectDrawingsView({
                         <p className="font-mono text-[11px] font-extrabold text-[#18352e]">
                           {selectedHotspot.roomCode}
                         </p>
+                        {selectedHotspotRoom &&
+                        selectedHotspotRoom.code.trim().toUpperCase() !==
+                          selectedHotspot.roomCode.trim().toUpperCase() ? (
+                          <p className="font-mono text-[10px] font-semibold text-[#236b58]">
+                            Eşleşen kart: {selectedHotspotRoom.code}
+                          </p>
+                        ) : null}
                         <h4 className="truncate text-xs font-bold text-[#203230]">
                           {selectedHotspotRoom?.name ||
                             selectedHotspot.roomName ||
@@ -4064,11 +4086,11 @@ export function ProjectDrawingsView({
                       </p>
                     )}
 
-                    {onOpenRoom ? (
+                    {onOpenRoom && selectedHotspotRoom ? (
                       <Button
                         type="button"
                         size="sm"
-                        onClick={() => onOpenRoom(selectedHotspot.roomCode)}
+                        onClick={() => onOpenRoom(selectedHotspotRoom.code)}
                         className="mt-2.5 h-8 w-full bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a]"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
@@ -4560,7 +4582,12 @@ export function ProjectDrawingsView({
                     </span>
                     {activeSheet.roomHotspots.slice(0, 18).map((hotspot) => {
                       const roomKey = hotspot.roomCode.trim().toUpperCase();
-                      const progress = roomProgressMap.get(roomKey);
+                      const matchedRoom = resolveHotspotRoom(hotspot.roomCode);
+                      const progress = matchedRoom
+                        ? roomProgressMap.get(
+                            matchedRoom.code.trim().toUpperCase(),
+                          )
+                        : undefined;
                       const status = progress?.status ?? null;
                       return (
                         <button

@@ -2825,3 +2825,93 @@ export function parseRoomCatalogManifest(rawJson: string): {
 
   return { rooms, errors, warnings };
 }
+
+function normalizeRoomCodeSeparators(code: string): string {
+  return code
+    .trim()
+    .toUpperCase()
+    .replace(/[\s_-]+/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Resolves a room by raw code across exact case-insensitive match,
+ * split-room suffix prefix (e.g. `CODE` -> `CODE-A`), and separator-normalized match.
+ */
+export function resolveRoomByCode(
+  rooms: readonly RoomHandover[],
+  rawCode: string,
+): RoomHandover | null {
+  const target = rawCode.trim().toUpperCase();
+  if (!target) return null;
+
+  // Pass 1: exact trimmed case-insensitive match
+  const exact = rooms.find((room) => room.code.trim().toUpperCase() === target);
+  if (exact) return exact;
+
+  // Pass 2: split-room prefix match (e.g. PRJ/319/101 -> PRJ/319/101-A)
+  const splitPrefix = `${target}-`;
+  const splitMatches = rooms
+    .filter((room) => room.code.trim().toUpperCase().startsWith(splitPrefix))
+    .sort((a, b) => a.code.localeCompare(b.code, 'tr', { numeric: true }));
+  if (splitMatches[0]) return splitMatches[0];
+
+  // Pass 3: separator-normalized match (spaces, underscores, hyphens -> '/')
+  const normTarget = normalizeRoomCodeSeparators(target);
+  if (!normTarget) return null;
+
+  const normExact = rooms.find(
+    (room) => normalizeRoomCodeSeparators(room.code) === normTarget,
+  );
+  if (normExact) return normExact;
+
+  const normPrefix = `${normTarget}/`;
+  const normPrefixMatches = rooms
+    .filter((room) =>
+      normalizeRoomCodeSeparators(room.code).startsWith(normPrefix),
+    )
+    .sort((a, b) => a.code.localeCompare(b.code, 'tr', { numeric: true }));
+  return normPrefixMatches[0] ?? null;
+}
+
+/**
+ * Sorts rooms in canonical floor order (-01 FFL -> 03 FFL, unknown last),
+ * then by room code using Turkish numeric collation.
+ */
+export function sortRoomsByFloorAndCode(
+  rooms: readonly RoomHandover[],
+): RoomHandover[] {
+  const floorOrder = new Map<string, number>(
+    ROOM_FLOOR_KEYS.map((key, index) => [key, index]),
+  );
+  const unknownOrder = ROOM_FLOOR_KEYS.length;
+
+  return [...rooms].sort((a, b) => {
+    const floorA = a.specs?.floorKey || inferFloorKey(a.floor);
+    const floorB = b.specs?.floorKey || inferFloorKey(b.floor);
+    const orderA = floorOrder.get(floorA) ?? unknownOrder;
+    const orderB = floorOrder.get(floorB) ?? unknownOrder;
+    if (orderA !== orderB) return orderA - orderB;
+    return a.code.localeCompare(b.code, 'tr', { numeric: true });
+  });
+}
+
+/**
+ * Builds a portal deep link to a room card while preserving subpath deployments
+ * (e.g. GitHub Pages `/repo-name/`) and stripping trailing `index.html`.
+ */
+export function buildRoomDeepLinkUrl(
+  roomCode: string,
+  base: { origin: string; pathname?: string },
+): string {
+  const origin = base.origin.trim().replace(/\/+$/, '');
+  const rawPath = (base.pathname ?? '/').trim();
+  const stripped = rawPath
+    .replace(/\/index\.html?$/i, '')
+    .replace(/\/+$/, '')
+    .replace(/^\/+/, '');
+  const cleanPath = stripped ? `/${stripped}/` : '/';
+  return `${origin}${cleanPath}?room=${encodeURIComponent(roomCode.trim())}`;
+}
+

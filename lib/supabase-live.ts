@@ -721,8 +721,92 @@ export function isValidAuthEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean);
 }
 
+const PENDING_DEEP_LINK_KEY = 'santiye_pending_deeplink_v1';
+const PENDING_DEEP_LINK_TTL_MS = 15 * 60 * 1000;
+
+export type PendingDeepLink = {
+  room: string;
+  view: string;
+  channel: string;
+};
+
+export function parseDeepLinkFromSearch(search: string): PendingDeepLink | null {
+  const params = new URLSearchParams(search);
+  const room = params.get('room')?.trim() ?? '';
+  const view = params.get('view')?.trim() ?? '';
+  const channel = params.get('channel')?.trim() ?? '';
+  if (!room && !view && !channel) return null;
+  return { room, view, channel };
+}
+
+export function buildAuthRedirectUrl(
+  origin: string,
+  pathname: string,
+  search: string,
+): string {
+  const cleanOrigin = origin.trim().replace(/\/+$/, '');
+  const strippedPath = pathname
+    .trim()
+    .replace(/\/index\.html?$/i, '')
+    .replace(/\/+$/, '')
+    .replace(/^\/+/, '');
+  const basePath = strippedPath ? `/${strippedPath}/` : '/';
+  const link = parseDeepLinkFromSearch(search);
+  if (!link) return `${cleanOrigin}${basePath}`;
+  const out = new URLSearchParams();
+  if (link.room) out.set('room', link.room);
+  if (link.channel) out.set('channel', link.channel);
+  if (link.view) out.set('view', link.view);
+  return `${cleanOrigin}${basePath}?${out.toString()}`;
+}
+
+export function savePendingDeepLink(search: string): void {
+  if (typeof window === 'undefined') return;
+  const link = parseDeepLinkFromSearch(search);
+  if (!link) return;
+  try {
+    window.localStorage.setItem(
+      PENDING_DEEP_LINK_KEY,
+      JSON.stringify({
+        ...link,
+        expiresAt: Date.now() + PENDING_DEEP_LINK_TTL_MS,
+      }),
+    );
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+export function consumePendingDeepLink(): PendingDeepLink | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(PENDING_DEEP_LINK_KEY);
+    if (!raw) return null;
+    window.localStorage.removeItem(PENDING_DEEP_LINK_KEY);
+    const parsed = JSON.parse(raw) as Partial<PendingDeepLink> & {
+      expiresAt?: unknown;
+    };
+    if (typeof parsed.expiresAt !== 'number' || parsed.expiresAt < Date.now()) {
+      return null;
+    }
+    const room = typeof parsed.room === 'string' ? parsed.room.trim() : '';
+    const view = typeof parsed.view === 'string' ? parsed.view.trim() : '';
+    const channel =
+      typeof parsed.channel === 'string' ? parsed.channel.trim() : '';
+    if (!room && !view && !channel) return null;
+    return { room, view, channel };
+  } catch {
+    return null;
+  }
+}
+
 export async function signInWithGoogle(): Promise<void> {
-  const redirectTo = `${window.location.origin}/`;
+  savePendingDeepLink(window.location.search);
+  const redirectTo = buildAuthRedirectUrl(
+    window.location.origin,
+    window.location.pathname,
+    window.location.search,
+  );
   const { error } = await client().auth.signInWithOAuth({
     provider: 'google',
     options: { redirectTo },
@@ -735,7 +819,12 @@ export async function signInWithEmailOtp(email: string): Promise<void> {
   if (!isValidAuthEmail(cleanEmail)) {
     throw new Error('Geçerli bir e-posta adresi girin.');
   }
-  const emailRedirectTo = `${window.location.origin}/`;
+  savePendingDeepLink(window.location.search);
+  const emailRedirectTo = buildAuthRedirectUrl(
+    window.location.origin,
+    window.location.pathname,
+    window.location.search,
+  );
   const { error } = await client().auth.signInWithOtp({
     email: cleanEmail,
     options: {

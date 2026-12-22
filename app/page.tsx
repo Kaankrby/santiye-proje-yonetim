@@ -270,6 +270,7 @@ import {
   bulkSyncPermissionProfileMembers,
   bulkUpsertLiveDocuments,
   bulkUpsertLiveRoomHandovers,
+  consumePendingDeepLink,
   createLiveDrawingSignedUrls,
   createLiveRoomHandover,
   defaultSupabaseFunctionUrl,
@@ -558,6 +559,7 @@ export default function Home() {
       new URLSearchParams(window.location.search).get('room')?.trim() ?? ''
     );
   });
+  const [deepLinkRoomNonce, setDeepLinkRoomNonce] = useState(0);
   const [deepLinkKanbanCode, setDeepLinkKanbanCode] = useState('');
   const [deepLinkChatChannelSlug, setDeepLinkChatChannelSlug] = useState(() => {
     if (typeof window === 'undefined') return '';
@@ -1246,6 +1248,35 @@ export default function Home() {
 
       authGateStateRef.current = 'authorized';
       setAuthGateState('authorized');
+
+      if (typeof window !== 'undefined') {
+        const currentParams = new URLSearchParams(window.location.search);
+        const hasUrlRoom = Boolean(currentParams.get('room')?.trim());
+        const hasUrlChannel = Boolean(currentParams.get('channel')?.trim());
+        const pending = consumePendingDeepLink();
+        if (!hasUrlRoom && !hasUrlChannel && pending) {
+          if (pending.room) {
+            setDeepLinkRoomCode(pending.room);
+            setDeepLinkRoomNonce((n) => n + 1);
+            setActiveView('rooms');
+            window.history.replaceState(
+              null,
+              '',
+              `${window.location.pathname}?room=${encodeURIComponent(pending.room)}`,
+            );
+          } else if (pending.channel) {
+            setDeepLinkChatChannelSlug(pending.channel);
+            setActiveView('chat');
+            window.history.replaceState(
+              null,
+              '',
+              `${window.location.pathname}?channel=${encodeURIComponent(pending.channel)}`,
+            );
+          } else if (pending.view && VALID_VIEWS.has(pending.view as View)) {
+            setActiveView(pending.view as View);
+          }
+        }
+      }
 
       if (options.forceRefresh || !sameAuthorizedUser) {
         setLiveStatus('loading');
@@ -2970,7 +3001,8 @@ export default function Home() {
 
   function handleOpenRoomFromKanban(roomCode: string) {
     setDeepLinkRoomCode(roomCode);
-    navigate('rooms');
+    setDeepLinkRoomNonce((n) => n + 1);
+    navigate('rooms', { skipScrollTop: true });
   }
 
   function handleOpenKanbanIssue(issueCode?: string) {
@@ -2978,7 +3010,7 @@ export default function Home() {
     navigate('coordination');
   }
 
-  function navigate(view: View) {
+  function navigate(view: View, options?: { skipScrollTop?: boolean }) {
     if (!canRead(view)) {
       setNotice('Bu modüle erişim izniniz bulunmuyor.');
       return;
@@ -2986,7 +3018,7 @@ export default function Home() {
     setActiveView(view);
     setMobileMenuOpen(false);
     setNotice(null);
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !options?.skipScrollTop) {
       window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
     }
   }
@@ -6365,7 +6397,7 @@ export default function Home() {
           ) : null}
           {effectiveView === 'rooms' && canRead('rooms') ? (
             <RoomHandoverView
-              key={deepLinkRoomCode || 'rooms'}
+              key={`${deepLinkRoomCode || 'rooms'}-${deepLinkRoomNonce}`}
               rooms={activeRooms}
               catalogRooms={
                 isCurrentProjectLive || supabaseConfigured

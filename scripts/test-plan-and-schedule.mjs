@@ -109,8 +109,10 @@ import {
   normalizeAiChatConfig,
 } from '../lib/ai-chat-engine.ts';
 import {
+  buildAuthRedirectUrl,
   isValidAuthEmail,
   normalizeAuthEmail,
+  parseDeepLinkFromSearch,
 } from '../lib/supabase-live.ts';
 import {
   applyChatMessageEdit,
@@ -185,6 +187,7 @@ import {
   analyzeRoomApprovals,
   analyzeStageApprovals,
   buildRoomCatalogFromSeeds,
+  buildRoomDeepLinkUrl,
   canActorFastTrackHandover,
   canApproveHandover,
   computeRoomProgress,
@@ -194,7 +197,9 @@ import {
   normalizeRoomChecklistWithTemplate,
   parseRoomCatalogManifest,
   parseRoomSpecs,
+  resolveRoomByCode,
   serializeRoomCatalogManifest,
+  sortRoomsByFloorAndCode,
 } from '../lib/room-handover.ts';
 import {
   addBusinessDays,
@@ -5012,6 +5017,432 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   assert.ok(!isValidAuthEmail('bosluk@firma .com'));
 }
 
+// ---------------------------------------------------------------------
+// v1.9.1 · QR Standards (V1–V10, 8-mask), Room Resolver & Auth Deep-Link
+// ---------------------------------------------------------------------
+{
+  const GF_EXP = new Uint8Array(512);
+  const GF_LOG = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i += 1) {
+    GF_EXP[i] = x;
+    GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i += 1) GF_EXP[i] = GF_EXP[i - 255];
+
+  const gfMul = (a, b) =>
+    a === 0 || b === 0 ? 0 : GF_EXP[(GF_LOG[a] + GF_LOG[b]) % 255];
+
+  const polyEval = (coeffs, pt) => {
+    let acc = 0;
+    for (const c of coeffs) acc = gfMul(acc, pt) ^ c;
+    return acc;
+  };
+
+  const DECODER_SPECS = {
+    21: { v: 1, data: 16, ec: 10, blocks: 1, align: [] },
+    25: { v: 2, data: 28, ec: 16, blocks: 1, align: [6, 18] },
+    29: { v: 3, data: 44, ec: 26, blocks: 1, align: [6, 22] },
+    33: { v: 4, data: 64, ec: 18, blocks: 2, align: [6, 26] },
+    37: { v: 5, data: 86, ec: 24, blocks: 2, align: [6, 30] },
+    41: { v: 6, data: 108, ec: 16, blocks: 4, align: [6, 34] },
+    45: { v: 7, data: 124, ec: 18, blocks: 4, align: [6, 22, 38] },
+    49: { v: 8, data: 154, ec: 22, blocks: 4, align: [6, 24, 42] },
+    53: { v: 9, data: 182, ec: 22, blocks: 5, align: [6, 26, 46] },
+    57: { v: 10, data: 216, ec: 26, blocks: 5, align: [6, 28, 50] },
+  };
+
+  const FORMAT_WORDS_M = [
+    0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0,
+  ];
+
+  const maskFn = (mask, r, c) => {
+    switch (mask) {
+      case 0:
+        return (r + c) % 2 === 0;
+      case 1:
+        return r % 2 === 0;
+      case 2:
+        return c % 3 === 0;
+      case 3:
+        return (r + c) % 3 === 0;
+      case 4:
+        return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5:
+        return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6:
+        return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      case 7:
+        return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default:
+        return false;
+    }
+  };
+
+  const decodeQr = (matrix) => {
+    const size = matrix.length;
+    const spec = DECODER_SPECS[size];
+    assert.ok(spec, `Unexpected QR size ${size}`);
+
+    // Read both format strips and confirm exact match to ECC M + mask 0..7
+    const tlRows = [0, 1, 2, 3, 4, 5, 7, 8];
+    const tlCols = [7, 5, 4, 3, 2, 1, 0];
+    let fmtTopLeft = 0;
+    for (let i = 0; i < 8; i += 1) {
+      if (matrix[tlRows[i]][8]) fmtTopLeft |= 1 << i;
+    }
+    for (let i = 0; i < 7; i += 1) {
+      if (matrix[8][tlCols[i]]) fmtTopLeft |= 1 << (i + 8);
+    }
+    let fmtOther = 0;
+    for (let i = 0; i < 8; i += 1) {
+      if (matrix[8][size - 1 - i]) fmtOther |= 1 << i;
+    }
+    for (let i = 0; i < 7; i += 1) {
+      if (matrix[size - 7 + i][8]) fmtOther |= 1 << (i + 8);
+    }
+    assert.equal(
+      fmtTopLeft,
+      fmtOther,
+      `Format info mismatch for V${spec.v}: ${fmtTopLeft} vs ${fmtOther}`,
+    );
+    const mask = FORMAT_WORDS_M.indexOf(fmtTopLeft);
+    assert.ok(
+      mask >= 0 && mask <= 7,
+      `Invalid ECC-M format word 0x${fmtTopLeft.toString(16)} for V${spec.v}`,
+    );
+
+    // Check BCH(18,6) version info for V7+
+    if (spec.v >= 7) {
+      let rem = spec.v;
+      for (let i = 0; i < 12; i += 1) {
+        rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
+      }
+      const expectedVer = (spec.v << 12) | rem;
+      let trVer = 0;
+      let blVer = 0;
+      for (let i = 0; i < 18; i += 1) {
+        const a = Math.floor(i / 3);
+        const b = size - 11 + (i % 3);
+        if (matrix[a][b]) trVer |= 1 << i;
+        if (matrix[b][a]) blVer |= 1 << i;
+      }
+      assert.equal(trVer, expectedVer, `Top-right version info bad for V${spec.v}`);
+      assert.equal(blVer, expectedVer, `Bottom-left version info bad for V${spec.v}`);
+    }
+
+    // Build reserved map
+    const reserved = Array.from({ length: size }, () =>
+      Array.from({ length: size }, () => false),
+    );
+    const markBox = (r0, c0, r1, c1) => {
+      for (let r = Math.max(0, r0); r <= Math.min(size - 1, r1); r += 1) {
+        for (let c = Math.max(0, c0); c <= Math.min(size - 1, c1); c += 1) {
+          reserved[r][c] = true;
+        }
+      }
+    };
+    markBox(0, 0, 8, 8);
+    markBox(0, size - 8, 8, size - 1);
+    markBox(size - 8, 0, size - 1, 8);
+    for (const rc of spec.align) {
+      for (const cc of spec.align) {
+        if (
+          (rc <= 8 && cc <= 8) ||
+          (rc <= 8 && cc >= size - 9) ||
+          (rc >= size - 9 && cc <= 8)
+        ) {
+          continue;
+        }
+        markBox(rc - 2, cc - 2, rc + 2, cc + 2);
+      }
+    }
+    for (let i = 0; i < size; i += 1) {
+      reserved[6][i] = true;
+      reserved[i][6] = true;
+    }
+    if (spec.v >= 7) {
+      markBox(0, size - 11, 5, size - 9);
+      markBox(size - 11, 0, size - 9, 5);
+    }
+
+    // Read zigzag bits and unmask
+    const rawBits = [];
+    let upward = true;
+    for (let col = size - 1; col > 0; col -= 2) {
+      if (col === 6) col -= 1;
+      for (let step = 0; step < size; step += 1) {
+        const r = upward ? size - 1 - step : step;
+        for (const offset of [0, -1]) {
+          const c = col + offset;
+          if (reserved[r][c]) continue;
+          const dark = Boolean(matrix[r][c]);
+          rawBits.push((dark ? 1 : 0) ^ (maskFn(mask, r, c) ? 1 : 0));
+        }
+      }
+      upward = !upward;
+    }
+
+    const totalCodewords = spec.data + spec.ec * spec.blocks;
+    const codewords = [];
+    for (let i = 0; i < totalCodewords; i += 1) {
+      let byte = 0;
+      for (let b = 0; b < 8; b += 1) {
+        byte = (byte << 1) | (rawBits[i * 8 + b] ?? 0);
+      }
+      codewords.push(byte);
+    }
+
+    // De-interleave equal or uneven RS blocks
+    const shortLen = Math.floor(spec.data / spec.blocks);
+    const numLong = spec.data % spec.blocks;
+    const numShort = spec.blocks - numLong;
+    const dataBlocks = Array.from({ length: spec.blocks }, () => []);
+    const eccBlocks = Array.from({ length: spec.blocks }, () => []);
+    const maxLen = shortLen + (numLong > 0 ? 1 : 0);
+    let idx = 0;
+    for (let i = 0; i < maxLen; i += 1) {
+      for (let b = 0; b < spec.blocks; b += 1) {
+        const len = b < numShort ? shortLen : shortLen + 1;
+        if (i < len) dataBlocks[b].push(codewords[idx++]);
+      }
+    }
+    for (let i = 0; i < spec.ec; i += 1) {
+      for (let b = 0; b < spec.blocks; b += 1) {
+        eccBlocks[b].push(codewords[idx++]);
+      }
+    }
+
+    // Verify RS syndrome == 0 for every block
+    for (let b = 0; b < spec.blocks; b += 1) {
+      const fullBlock = [...dataBlocks[b], ...eccBlocks[b]];
+      for (let i = 0; i < spec.ec; i += 1) {
+        assert.equal(
+          polyEval(fullBlock, GF_EXP[i]),
+          0,
+          `RS syndrome failed for V${spec.v} block ${b} root ${i}`,
+        );
+      }
+    }
+
+    // Decode Byte Mode stream
+    const stream = [];
+    for (const block of dataBlocks) {
+      for (const byte of block) {
+        for (let bit = 7; bit >= 0; bit -= 1) {
+          stream.push((byte >> bit) & 1);
+        }
+      }
+    }
+    const readBits = (start, len) => {
+      let val = 0;
+      for (let i = 0; i < len; i += 1) val = (val << 1) | stream[start + i];
+      return val;
+    };
+    assert.equal(readBits(0, 4), 0b0100, `Expected Byte Mode for V${spec.v}`);
+    const countLen = spec.v >= 10 ? 16 : 8;
+    const byteCount = readBits(4, countLen);
+    const bytes = new Uint8Array(byteCount);
+    for (let i = 0; i < byteCount; i += 1) {
+      bytes[i] = readBits(4 + countLen + i * 8, 8);
+    }
+    return {
+      version: spec.v,
+      mask,
+      text: new TextDecoder().decode(bytes),
+    };
+  };
+
+  const qrCases = [
+    { label: 'V1 short', expectedV: 1, text: 'hi' },
+    { label: 'V2 short url', expectedV: 2, text: 'https://a.co/?r=1' },
+    {
+      label: 'V3 room url',
+      expectedV: 3,
+      text: 'https://example.com/?room=PRJ%2F101%2F401',
+    },
+    {
+      label: 'V4 room url',
+      expectedV: 4,
+      text: 'https://example.com/?room=PRJ%2F101%2F401-EXTRA',
+    },
+    {
+      label: 'V5 subpath url',
+      expectedV: 5,
+      text: 'https://demo.github.io/santiye-proje-yonetim/?room=PRJ%2F319%2F101-A',
+    },
+    {
+      label: 'V7 120 bytes',
+      expectedV: 7,
+      text: `https://example.com/?room=${'A'.repeat(94)}`,
+    },
+    {
+      label: 'V8 145 bytes uneven blocks',
+      expectedV: 8,
+      text: `https://example.com/?room=${'B'.repeat(119)}`,
+    },
+    {
+      label: 'V9 170 bytes uneven blocks',
+      expectedV: 9,
+      text: `https://example.com/?room=${'C'.repeat(144)}`,
+    },
+    {
+      label: 'V10 195 bytes 16-bit count',
+      expectedV: 10,
+      text: `https://example.com/?room=${'D'.repeat(169)}`,
+    },
+    {
+      label: 'UTF-8 Turkish chars',
+      expectedV: 3,
+      text: 'https://example.com/?room=AĞÇÖŞÜ-İ',
+    },
+  ];
+
+  for (const tc of qrCases) {
+    const matrix = buildQrMatrix(tc.text);
+    const decoded = decodeQr(matrix);
+    assert.equal(decoded.version, tc.expectedV, `${tc.label} version`);
+    assert.equal(decoded.text, tc.text, `${tc.label} round-trip decode`);
+
+    const svg = decodeURIComponent(
+      buildQrSvgDataUri(tc.text).replace(
+        'data:image/svg+xml;charset=utf-8,',
+        '',
+      ),
+    );
+    const expectedTotal = matrix.length + 8;
+    assert.ok(
+      svg.includes(`viewBox="0 0 ${expectedTotal} ${expectedTotal}"`),
+      `${tc.label} must have ISO quiet zone 4`,
+    );
+    assert.ok(
+      svg.includes('fill="#000000"'),
+      `${tc.label} must render modules in pure #000000`,
+    );
+  }
+
+  // Room resolver & floor-ordered sorting
+  const rRoof = createDefaultRoomHandover({
+    code: 'PRJ/101/401',
+    name: 'Çatı Ofis',
+    floor: '3. Kat / Çatı (03 FFL · +11,085 m)',
+    areaSqm: 20,
+    regime: 'İdari / Sosyal',
+  });
+  const rBasement = createDefaultRoomHandover({
+    code: 'PRJ/902/001',
+    name: 'Bodrum Depo',
+    floor: 'Bodrum Kat (-01 FFL · -3,99 m)',
+    areaSqm: 30,
+    regime: 'Kuru Alan',
+  });
+  const rGround = createDefaultRoomHandover({
+    code: 'PRJ/305/101',
+    name: 'Zemin Üretim',
+    floor: 'Zemin Kat (00 FFL · ±0,00 m)',
+    areaSqm: 40,
+    regime: 'Islak Üretim',
+  });
+  const rSplitB = createDefaultRoomHandover({
+    code: 'PRJ/319/101-B',
+    name: 'Bölünmüş Mahal B',
+    floor: '1. Kat (01 FFL · +3,62 m)',
+    areaSqm: 12,
+    regime: 'Kuru Alan',
+  });
+  const rSplitA = createDefaultRoomHandover({
+    code: 'PRJ/319/101-A',
+    name: 'Bölünmüş Mahal A',
+    floor: '1. Kat (01 FFL · +3,62 m)',
+    areaSqm: 12,
+    regime: 'Kuru Alan',
+  });
+  const rSecond = createDefaultRoomHandover({
+    code: 'PRJ/200/301',
+    name: 'İkinci Kat',
+    floor: '2. Kat (02 FFL · +7,29 m)',
+    areaSqm: 25,
+    regime: 'Kuru Alan',
+  });
+  const samplePool = [rRoof, rSecond, rSplitB, rGround, rSplitA, rBasement];
+
+  assert.equal(
+    resolveRoomByCode(samplePool, '  prj/101/401 ')?.code,
+    'PRJ/101/401',
+  );
+  assert.equal(
+    resolveRoomByCode(samplePool, 'PRJ/319/101')?.code,
+    'PRJ/319/101-A',
+    'Split room hotspot should prefer -A',
+  );
+  assert.equal(
+    resolveRoomByCode(samplePool, 'PRJ-101-401')?.code,
+    'PRJ/101/401',
+    'Separator-normalized code should resolve',
+  );
+  assert.equal(
+    resolveRoomByCode(samplePool, 'PRJ/999/999'),
+    null,
+    'Missing room code must return null',
+  );
+
+  const sortedRooms = sortRoomsByFloorAndCode(samplePool);
+  assert.deepEqual(
+    sortedRooms.map((r) => r.code),
+    [
+      'PRJ/902/001',
+      'PRJ/305/101',
+      'PRJ/319/101-A',
+      'PRJ/319/101-B',
+      'PRJ/200/301',
+      'PRJ/101/401',
+    ],
+  );
+
+  // Deep-link URL builders & parsers
+  assert.equal(
+    buildRoomDeepLinkUrl('PRJ/101/401', {
+      origin: 'https://example.com',
+      pathname: '/',
+    }),
+    'https://example.com/?room=PRJ%2F101%2F401',
+  );
+  assert.equal(
+    buildRoomDeepLinkUrl('PRJ/319/101-A', {
+      origin: 'https://demo.github.io',
+      pathname: '/santiye-proje-yonetim/index.html',
+    }),
+    'https://demo.github.io/santiye-proje-yonetim/?room=PRJ%2F319%2F101-A',
+  );
+  assert.deepEqual(
+    parseDeepLinkFromSearch('?room=%20PRJ%2F101%2F401%20&code=abc'),
+    { room: 'PRJ/101/401', view: '', channel: '' },
+  );
+  assert.equal(parseDeepLinkFromSearch('?code=abc'), null);
+  assert.equal(
+    buildAuthRedirectUrl(
+      'https://example.com',
+      '/',
+      '?code=noise&room=PRJ%2F101%2F401',
+    ),
+    'https://example.com/?room=PRJ%2F101%2F401',
+  );
+  assert.equal(
+    buildAuthRedirectUrl(
+      'https://demo.github.io',
+      '/santiye-proje-yonetim/index.html',
+      '?channel=genel',
+    ),
+    'https://demo.github.io/santiye-proje-yonetim/?channel=genel',
+  );
+  assert.equal(
+    buildAuthRedirectUrl('https://example.com', '/', '?code=only-auth'),
+    'https://example.com/',
+  );
+}
+
 console.log(
-  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog & v1.8.0 Chat Edit/Delete Windows tests passed.',
+  'Plan import, schedule, sample room QA/QC, post-ceramic gas & fire piping, 4-discipline quorum/conflicts/photos, QR, role lock, procurement, manpower, OOXML .xlsx, admin access, Drive folder & archive helpers, zero-deletion hardening, Kanban, Auto Weekly Report, AI Master Sync, editor roles, drawing hotspot extraction, BOQ progress, My Field Desk, Daily Digest, PM fast-track, bidirectional Punch<->Kanban sync, Open-Core, Project Profile/Admin, Documents v2, white-label HTML/PWA, Hero Banner, Assignee Picker, RBAC Permission Profiles, v1.5.0 6-Channel Site Chat/AI Triage & v1.6.0 Ultra-Live Sync/Web Push & v1.7.0 Frontier AI Provider Catalog & v1.8.0 Chat Edit/Delete Windows & v1.9.1 ISO QR v1-10/Deep-Link/Room Resolver tests passed.',
 );

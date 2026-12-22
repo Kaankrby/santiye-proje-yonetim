@@ -1,6 +1,12 @@
 'use client';
 
-import { useRef, useState, type ChangeEvent, type SyntheticEvent } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type SyntheticEvent,
+} from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -90,7 +96,9 @@ import {
   inferProfileFromRegime,
   nextRoomCode,
   parseRoomCatalogManifest,
+  resolveRoomByCode,
   serializeRoomCatalogManifest,
+  sortRoomsByFloorAndCode,
   type CheckStatus,
   type FieldPhotoAttachment,
   type HandoverDecision,
@@ -201,7 +209,9 @@ export function RoomHandoverView({
   const [phaseFilter, setPhaseFilter] = useState<RoomPhaseNumber | 'all'>(
     'all',
   );
-  const [floorFilter, setFloorFilter] = useState<RoomFloorKey | 'all'>('all');
+  const [floorFilter, setFloorFilter] = useState<RoomFloorKey | 'all' | 'auto'>(
+    () => (initialRoomCode.trim() ? 'auto' : 'all'),
+  );
   const [profileFilter, setProfileFilter] = useState<RoomProfile | 'all'>(
     'all',
   );
@@ -220,6 +230,7 @@ export function RoomHandoverView({
 
   // Room Catalog JSON Export / Import state
   const catalogFileInputRef = useRef<HTMLInputElement | null>(null);
+  const scrolledDeepLinkRef = useRef(false);
   const [pendingCatalogImport, setPendingCatalogImport] =
     useState<PendingCatalogImport | null>(null);
   const [catalogImportBusy, setCatalogImportBusy] = useState(false);
@@ -304,11 +315,26 @@ export function RoomHandoverView({
     }
   }
 
+  const trimmedInitialRoomCode = initialRoomCode.trim();
+  const initialMatchedRoom = trimmedInitialRoomCode
+    ? resolveRoomByCode(rooms, trimmedInitialRoomCode)
+    : null;
+  const initialMatchedFloorKey: RoomFloorKey = initialMatchedRoom
+    ? resolveSpecs(initialMatchedRoom).floorKey ||
+      inferFloorKey(initialMatchedRoom.floor)
+    : '';
+  const effectiveFloorFilter: RoomFloorKey | 'all' =
+    floorFilter === 'auto' ? initialMatchedFloorKey || 'all' : floorFilter;
+  const deepLinkMissing = Boolean(
+    trimmedInitialRoomCode && rooms.length > 0 && !initialMatchedRoom,
+  );
+
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase('tr-TR');
   const filteredRooms = rooms.filter((room) => {
     const specs = resolveSpecs(room);
     const fk = specs.floorKey || inferFloorKey(room.floor);
-    if (floorFilter !== 'all' && fk !== floorFilter) return false;
+    if (effectiveFloorFilter !== 'all' && fk !== effectiveFloorFilter)
+      return false;
     if (profileFilter !== 'all' && specs.profile !== profileFilter) {
       return false;
     }
@@ -334,11 +360,28 @@ export function RoomHandoverView({
   });
 
   const activeRoom =
-    filteredRooms.find((room) => room.code === selectedCode) ??
-    rooms.find((room) => room.code === selectedCode) ??
+    resolveRoomByCode(filteredRooms, selectedCode) ??
+    resolveRoomByCode(rooms, selectedCode) ??
     filteredRooms[0] ??
     rooms[0] ??
     null;
+
+  useEffect(() => {
+    if (
+      !trimmedInitialRoomCode ||
+      !initialMatchedRoom ||
+      scrolledDeepLinkRef.current
+    ) {
+      return;
+    }
+    scrolledDeepLinkRef.current = true;
+    const frameId = requestAnimationFrame(() => {
+      document
+        .getElementById('printable-handover-sheet')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [trimmedInitialRoomCode, initialMatchedRoom]);
 
   const activeSpecs = activeRoom ? resolveSpecs(activeRoom) : null;
   const activeProgress = activeRoom ? computeRoomProgress(activeRoom) : null;
@@ -1304,15 +1347,15 @@ export function RoomHandoverView({
                 variant="outline"
                 className="border-[#d2ddda] bg-white text-[#2f564b]"
                 onClick={() => {
-                  const batch = filteredRooms.slice(0, 48);
+                  const batch = sortRoomsByFloorAndCode(filteredRooms);
                   setQrModalTitle(
                     `Toplu Kapı QR Etiketleri (${batch.length} mahal)`,
                   );
                   setQrModalRooms(batch);
                 }}
               >
-                <QrCode className="h-4 w-4" /> Toplu QR (
-                {Math.min(filteredRooms.length, 48)})
+                <QrCode className="h-4 w-4" /> Toplu QR ({filteredRooms.length}
+                )
               </Button>
               <Button
                 type="button"
@@ -1697,10 +1740,10 @@ export function RoomHandoverView({
             <button
               type="button"
               onClick={() => setFloorFilter('all')}
-              aria-pressed={floorFilter === 'all'}
+              aria-pressed={effectiveFloorFilter === 'all'}
               className={cn(
                 'min-h-[36px] shrink-0 rounded-md px-3 py-1.5 text-[11px] font-bold whitespace-nowrap transition sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[10px]',
-                floorFilter === 'all'
+                effectiveFloorFilter === 'all'
                   ? 'bg-white text-[#2d6c59] shadow-sm'
                   : 'text-[#7e8f89] hover:text-[#3e6256]',
               )}
@@ -1714,10 +1757,10 @@ export function RoomHandoverView({
                   key={fk}
                   type="button"
                   onClick={() => setFloorFilter(fk)}
-                  aria-pressed={floorFilter === fk}
+                  aria-pressed={effectiveFloorFilter === fk}
                   className={cn(
                     'min-h-[36px] shrink-0 rounded-md px-3 py-1.5 text-[11px] font-bold whitespace-nowrap transition sm:min-h-0 sm:px-2.5 sm:py-1 sm:text-[10px]',
-                    floorFilter === fk
+                    effectiveFloorFilter === fk
                       ? 'bg-white text-[#2d6c59] shadow-sm'
                       : 'text-[#7e8f89] hover:text-[#3e6256]',
                   )}
@@ -1884,8 +1927,57 @@ export function RoomHandoverView({
         </CardContent>
       </Card>
 
+      {deepLinkMissing ? (
+        <output className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#e8b4aa] bg-[#fff5f2] px-4 py-3 text-xs font-semibold text-[#9f3124]">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              QR / bağlantıda gelen{' '}
+              <strong className="font-mono">{trimmedInitialRoomCode}</strong>{' '}
+              mahal kodu aktif listede ({rooms.length} mahal) bulunamadı. Yanlış
+              karta işlem yapmamak için üstteki arama kutusundan veya kat
+              listesinden doğru mahali seçin.
+            </span>
+          </span>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setFloorFilter('all');
+              setProfileFilter('all');
+              setConflictsOnly(false);
+              setSearchQuery('');
+            }}
+            className="h-7 border-[#e8b4aa] bg-white text-[11px] font-bold text-[#9f3124] hover:bg-[#ffe8e2]"
+          >
+            Tüm Mahalleri Göster ({rooms.length})
+          </Button>
+        </output>
+      ) : null}
+
       {activeRoom && activeProgress && activeSpecs ? (
         <div id="printable-handover-sheet" className="space-y-5">
+          {trimmedInitialRoomCode &&
+          initialMatchedRoom &&
+          activeRoom.code === initialMatchedRoom.code ? (
+            <output className="no-print flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#b9decb] bg-[#ebf8f1] px-4 py-2 text-xs font-semibold text-[#1f5c4a]">
+              <span className="flex items-center gap-2">
+                <QrCode className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  QR / Doğrudan Bağlantı ile açıldı:{' '}
+                  <strong className="font-mono">
+                    {initialMatchedRoom.code}
+                  </strong>{' '}
+                  — {initialMatchedRoom.name}
+                  {initialMatchedRoom.code.trim().toUpperCase() !==
+                  trimmedInitialRoomCode.toUpperCase()
+                    ? ` (${trimmedInitialRoomCode} eşleşmesi)`
+                    : ''}
+                </span>
+              </span>
+            </output>
+          ) : null}
           {/* 1. Mahal Kimlik & Teknik Künye Kartı */}
           <Card className="print-card border-0 bg-white shadow-[0_8px_30px_rgba(36,61,54,.05)]">
             <CardHeader className="border-b border-[#edf1ef] px-5 py-4">

@@ -10,6 +10,7 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileJson,
   FileSpreadsheet,
   FolderOpen,
   HardHat,
@@ -278,6 +279,7 @@ export function ProjectAdminView({
   onToggleClientExecutiveMode,
   onToggleSidebarCollapsed,
   onTriggerPlanUpload,
+  onOpenBimImport,
   onExportExecutiveWorkbook,
   onOpenHistory,
   onSyncOfflineQueue,
@@ -369,6 +371,7 @@ export function ProjectAdminView({
   onToggleClientExecutiveMode: (next: boolean) => void;
   onToggleSidebarCollapsed: (next: boolean) => void;
   onTriggerPlanUpload: () => void;
+  onOpenBimImport?: () => void;
   onExportExecutiveWorkbook: () => void;
   onOpenHistory?: () => void;
   onSyncOfflineQueue?: () => void;
@@ -1318,6 +1321,17 @@ export function ProjectAdminView({
               <Download className="h-3.5 w-3.5" />
               Künye JSON
             </Button>
+            {onOpenBimImport ? (
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 gap-1.5 bg-[#236b58] text-xs font-bold text-white hover:bg-[#1d594a]"
+                onClick={onOpenBimImport}
+              >
+                <FileJson className="h-3.5 w-3.5" />
+                BIM Paketi İçe Aktar (.bim.json)
+              </Button>
+            ) : null}
             {canEdit ? (
               <Button
                 type="button"
@@ -3642,6 +3656,18 @@ export function ProjectAdminView({
                   <Upload className="h-3.5 w-3.5" />
                   Kurulum Dosyası Yükle
                 </Button>
+                {onOpenBimImport ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={onOpenBimImport}
+                    className="h-9 gap-1.5 rounded-xl border-[#b9dbc9] bg-[#eef8f3] text-xs font-bold text-[#1f5c4a] hover:bg-[#dff1e8]"
+                  >
+                    <FileJson className="h-3.5 w-3.5" />
+                    BIM Paketi İçe Aktar (.bim.json)
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
                   size="sm"

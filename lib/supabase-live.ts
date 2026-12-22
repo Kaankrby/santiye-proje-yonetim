@@ -1237,12 +1237,14 @@ export async function bulkSeedLiveRoomHandovers(
 export async function bulkUpsertLiveRoomHandovers(
   projectId: string,
   incomingRooms: readonly RoomHandover[],
+  options?: { metadataAndSpecsOnly?: boolean },
 ): Promise<{ created: number; updated: number; rooms: RoomHandover[] }> {
   if (!(await hasLiveEditorAccess())) {
     throw new Error(
       'Mahal kataloğunu canlıya aktarmak için düzenleyici yetkisi gerekir.',
     );
   }
+  const metadataAndSpecsOnly = Boolean(options?.metadataAndSpecsOnly);
   const database = client();
   const { rows: existingRows, tableReady } = await optionalRoomRows(projectId);
   if (!tableReady) {
@@ -1289,13 +1291,23 @@ export async function bulkUpsertLiveRoomHandovers(
       continue;
     }
 
-    const merged = normalizeRoomChecklistWithTemplate(
-      mergeRoomHandoverConflict(existing, {
-        ...incoming,
-        code: existing.code,
-        recordNo: existing.recordNo?.trim() || incoming.recordNo,
-      }),
-    );
+    const merged = metadataAndSpecsOnly
+      ? {
+          ...existing,
+          name: incoming.name?.trim() || existing.name,
+          floor: incoming.floor?.trim() || existing.floor,
+          areaSqm: incoming.areaSqm ?? existing.areaSqm,
+          regime: incoming.regime || existing.regime,
+          recordNo: existing.recordNo?.trim() || incoming.recordNo,
+          specs: incoming.specs ?? existing.specs,
+        }
+      : normalizeRoomChecklistWithTemplate(
+          mergeRoomHandoverConflict(existing, {
+            ...incoming,
+            code: existing.code,
+            recordNo: existing.recordNo?.trim() || incoming.recordNo,
+          }),
+        );
     toUpdate.push({ existing, merged });
     if (merged.specs) {
       fallbackSpecsByKey.set(key, merged.specs);
@@ -1335,10 +1347,26 @@ export async function bulkUpsertLiveRoomHandovers(
     const batch = toUpdate.slice(offset, offset + updateBatchSize);
     await Promise.all(
       batch.map(async ({ existing, merged }) => {
+        const updatePayload = (withSpecs: boolean): Row => {
+          if (!metadataAndSpecsOnly) {
+            return buildRoomWritePayload(merged, { includeSpecs: withSpecs });
+          }
+          const payload: Row = {
+            name: merged.name,
+            floor: merged.floor || null,
+            area_sqm: merged.areaSqm,
+            regime: merged.regime,
+            record_no: merged.recordNo || null,
+          };
+          if (withSpecs) {
+            payload.specs = merged.specs ?? null;
+          }
+          return payload;
+        };
         const executeUpdate = async (withSpecs: boolean) => {
           const result = await database
             .from('room_handovers')
-            .update(buildRoomWritePayload(merged, { includeSpecs: withSpecs }))
+            .update(updatePayload(withSpecs))
             .eq('project_id', projectId)
             .eq('id', existing.id);
           return { data: result.data, error: result.error };

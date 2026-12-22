@@ -16,7 +16,7 @@
     "lint": "oxlint",
     "format": "oxfmt",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types scripts/test-report-import.mjs && node --experimental-strip-types scripts/test-plan-and-schedule.mjs"
+    "test": "node --experimental-strip-types scripts/test-report-import.mjs && node --experimental-strip-types scripts/test-plan-and-schedule.mjs && node --experimental-strip-types scripts/test-bim-package-import.mjs"
   },
   "dependencies": {
     "@base-ui/react": "1.7.0",

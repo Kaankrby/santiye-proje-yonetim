@@ -29,6 +29,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileJson,
   FileText,
   Folder,
   FolderOpen,
@@ -63,6 +64,7 @@ import { RoomQrModal } from '@/components/room-qr-modal';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { APP_SHORT_NAME, DEFAULT_PROJECT_CODE } from '@/lib/app-config';
+import { bimSvgToSafeDataUrl } from '@/lib/bim-package-import';
 import {
   applyOrthoSnap,
   buildMeasurementSummaryText,
@@ -120,8 +122,10 @@ import {
   type DrawingDiscipline,
   type DrawingFieldPin,
   type DrawingFloor,
+  type DrawingFloorPlanVector,
   type DrawingRevisionEntry,
   type DrawingRoomHotspot,
+  type DrawingRoomOverlay,
   type ProjectDrawingSheet,
 } from '@/lib/project-drawings';
 import {
@@ -673,6 +677,7 @@ function ArchitecturalBlueprintFallback({
 export function ProjectDrawingsView({
   sheets,
   rooms,
+  floorPlansByKey,
   signedUrls,
   loadingUrls = false,
   actorLabel,
@@ -681,6 +686,7 @@ export function ProjectDrawingsView({
   initialFloor = 'all',
   onRequestSignedUrls,
   onUpdateSheets,
+  onOpenBimImport,
   onUploadSheetAsset,
   onUploadSourcePdfToDrive,
   onOpenRoom,
@@ -690,6 +696,7 @@ export function ProjectDrawingsView({
 }: {
   sheets: ProjectDrawingSheet[];
   rooms: RoomHandover[];
+  floorPlansByKey?: Record<string, DrawingFloorPlanVector>;
   signedUrls: Record<string, string>;
   loadingUrls?: boolean;
   actorLabel: string;
@@ -698,6 +705,7 @@ export function ProjectDrawingsView({
   initialFloor?: string;
   onRequestSignedUrls?: (paths: string[]) => Promise<Record<string, string>>;
   onUpdateSheets: (nextSheets: ProjectDrawingSheet[]) => Promise<void> | void;
+  onOpenBimImport?: () => void;
   onUploadSheetAsset?: (
     path: string,
     blob: Blob,
@@ -1298,12 +1306,64 @@ export function ProjectDrawingsView({
   );
   const canRenderImage = Boolean(activeImageUrl && !isImageBroken);
 
+  const floorPlanThumbUrlByKey = useMemo(() => {
+    const map: Record<string, string> = {};
+    if (!floorPlansByKey) return map;
+    for (const [key, fp] of Object.entries(floorPlansByKey)) {
+      if (fp?.svgContent?.trim()) {
+        const safeUrl = bimSvgToSafeDataUrl(fp.svgContent);
+        if (safeUrl) map[key] = safeUrl;
+      }
+    }
+    return map;
+  }, [floorPlansByKey]);
+
+  const activeFloorPlan: DrawingFloorPlanVector | null =
+    activeSheet?.floorPlanKey && floorPlansByKey
+      ? (floorPlansByKey[activeSheet.floorPlanKey] ?? null)
+      : null;
+
+  const activeSheetInlineSvgUrl = useMemo(() => {
+    const inlineSvg = activeSheet?.vectorSvgPreview?.trim();
+    if (!inlineSvg) return '';
+    return bimSvgToSafeDataUrl(inlineSvg);
+  }, [activeSheet?.vectorSvgPreview]);
+
+  const activeVectorSvgDataUrl =
+    (activeSheet?.floorPlanKey
+      ? floorPlanThumbUrlByKey[activeSheet.floorPlanKey]
+      : '') || activeSheetInlineSvgUrl;
+
+  const isUsingVectorFloorPlanPreview =
+    !canRenderImage && Boolean(activeVectorSvgDataUrl);
+
+  const activeRoomOverlays: DrawingRoomOverlay[] = useMemo(() => {
+    if (activeSheet?.roomOverlays && activeSheet.roomOverlays.length > 0) {
+      return activeSheet.roomOverlays;
+    }
+    return activeFloorPlan?.roomOverlays ?? [];
+  }, [activeFloorPlan?.roomOverlays, activeSheet?.roomOverlays]);
+
+  const effectiveActiveHotspots: DrawingRoomHotspot[] = useMemo(() => {
+    if (!activeSheet) return [];
+    if (
+      isUsingVectorFloorPlanPreview &&
+      activeFloorPlan?.roomHotspots?.length
+    ) {
+      return activeFloorPlan.roomHotspots;
+    }
+    return activeSheet.roomHotspots;
+  }, [activeFloorPlan, activeSheet, isUsingVectorFloorPlanPreview]);
+
   const naturalDims = activeImageUrl
     ? naturalImageDims[activeImageUrl]
     : undefined;
   const rawWidth = Math.max(
     100,
     naturalDims?.width ??
+      (isUsingVectorFloorPlanPreview && activeFloorPlan?.width
+        ? activeFloorPlan.width
+        : undefined) ??
       activeRevisionEntry?.width ??
       activeSheet?.width ??
       1600,
@@ -1311,6 +1371,9 @@ export function ProjectDrawingsView({
   const rawHeight = Math.max(
     100,
     naturalDims?.height ??
+      (isUsingVectorFloorPlanPreview && activeFloorPlan?.height
+        ? activeFloorPlan.height
+        : undefined) ??
       activeRevisionEntry?.height ??
       activeSheet?.height ??
       1131,
@@ -1365,28 +1428,40 @@ export function ProjectDrawingsView({
   const activeLocalCal = activeSheetCodeKey
     ? localCalibration[activeSheetCodeKey]
     : undefined;
+  const useFloorPlanVectorCalibration =
+    isUsingVectorFloorPlanPreview &&
+    Boolean(
+      activeFloorPlan &&
+        activeFloorPlan.calibratedMetersPerPercentX > 0 &&
+        activeFloorPlan.calibratedMetersPerPercentY > 0,
+    );
   const resolvedScale = resolveDrawingScale(
     {
       width: rawWidth,
       height: rawHeight,
-      pdfWidthMm:
-        activeVectorHandle?.pdfWidthMm ??
-        activeRevisionEntry?.pdfWidthMm ??
-        activeSheet?.pdfWidthMm,
-      pdfHeightMm:
-        activeVectorHandle?.pdfHeightMm ??
-        activeRevisionEntry?.pdfHeightMm ??
-        activeSheet?.pdfHeightMm,
-      scaleDenominator:
-        activeRevisionEntry?.scaleDenominator ??
-        activeSheet?.scaleDenominator ??
-        activeVectorHandle?.detectedScaleDenominator,
-      calibratedMetersPerPercentX:
-        activeLocalCal?.mx ?? activeSheet?.calibratedMetersPerPercentX,
-      calibratedMetersPerPercentY:
-        activeLocalCal?.my ?? activeSheet?.calibratedMetersPerPercentY,
+      pdfWidthMm: useFloorPlanVectorCalibration
+        ? undefined
+        : (activeVectorHandle?.pdfWidthMm ??
+          activeRevisionEntry?.pdfWidthMm ??
+          activeSheet?.pdfWidthMm),
+      pdfHeightMm: useFloorPlanVectorCalibration
+        ? undefined
+        : (activeVectorHandle?.pdfHeightMm ??
+          activeRevisionEntry?.pdfHeightMm ??
+          activeSheet?.pdfHeightMm),
+      scaleDenominator: useFloorPlanVectorCalibration
+        ? undefined
+        : (activeRevisionEntry?.scaleDenominator ??
+          activeSheet?.scaleDenominator ??
+          activeVectorHandle?.detectedScaleDenominator),
+      calibratedMetersPerPercentX: useFloorPlanVectorCalibration
+        ? (activeLocalCal?.mx ?? activeFloorPlan?.calibratedMetersPerPercentX)
+        : (activeLocalCal?.mx ?? activeSheet?.calibratedMetersPerPercentX),
+      calibratedMetersPerPercentY: useFloorPlanVectorCalibration
+        ? (activeLocalCal?.my ?? activeFloorPlan?.calibratedMetersPerPercentY)
+        : (activeLocalCal?.my ?? activeSheet?.calibratedMetersPerPercentY),
     },
-    scaleOverrideDenom,
+    useFloorPlanVectorCalibration ? null : scaleOverrideDenom,
   );
 
   const metricsRef = useRef<StageMetrics>(currentMetrics);
@@ -3466,6 +3541,18 @@ export function ProjectDrawingsView({
           };
 
           const grouping = inferRevitSheetGrouping(pageCode, pageTitle);
+          const mergedUploadHotspots: DrawingRoomHotspot[] = (() => {
+            const byCode = new Map<string, DrawingRoomHotspot>();
+            for (const hotspot of enrichedExtractedHotspots) {
+              const codeKey = hotspot.roomCode.trim().toUpperCase();
+              if (codeKey) byCode.set(codeKey, hotspot);
+            }
+            for (const hotspot of existingMatch?.roomHotspots ?? []) {
+              const codeKey = hotspot.roomCode.trim().toUpperCase();
+              if (codeKey) byCode.set(codeKey, hotspot);
+            }
+            return Array.from(byCode.values());
+          })();
 
           uploadedSheets.push({
             id:
@@ -3474,9 +3561,15 @@ export function ProjectDrawingsView({
             code: pageCode,
             title: pageTitle,
             floor: pageFloor,
+            ...(existingMatch?.floorPlanKey
+              ? { floorPlanKey: existingMatch.floorPlanKey }
+              : {}),
             discipline: pageDiscipline,
             revision: pageRevision,
             updatedAt: nowIso,
+            ...(existingMatch?.revitUniqueId
+              ? { revitUniqueId: existingMatch.revitUniqueId }
+              : {}),
             storagePath,
             thumbStoragePath,
             ...(sharedPdfStoragePath
@@ -3499,6 +3592,15 @@ export function ProjectDrawingsView({
               : existingMatch?.scaleDenominator
                 ? { scaleDenominator: existingMatch.scaleDenominator }
                 : {}),
+            ...(existingMatch?.calibratedMetersPerPercentX &&
+            existingMatch?.calibratedMetersPerPercentY
+              ? {
+                  calibratedMetersPerPercentX:
+                    existingMatch.calibratedMetersPerPercentX,
+                  calibratedMetersPerPercentY:
+                    existingMatch.calibratedMetersPerPercentY,
+                }
+              : {}),
             width: page.width,
             height: page.height,
             fileSizeKb: page.fullSizeKb,
@@ -3507,12 +3609,15 @@ export function ProjectDrawingsView({
             driveUrl: sourceDriveUrl ?? existingMatch?.driveUrl,
             isArchived: false,
             sourceTag: REVIT_PRESS_SOURCE_TAG,
-            mainCategory: grouping.mainCategory,
-            subCategory: grouping.subCategory,
-            roomHotspots:
-              enrichedExtractedHotspots.length > 0
-                ? enrichedExtractedHotspots
-                : (existingMatch?.roomHotspots ?? []),
+            mainCategory: existingMatch?.mainCategory || grouping.mainCategory,
+            subCategory: existingMatch?.subCategory || grouping.subCategory,
+            ...(existingMatch?.vectorSvgPreview
+              ? { vectorSvgPreview: existingMatch.vectorSvgPreview }
+              : {}),
+            ...(existingMatch?.roomOverlays
+              ? { roomOverlays: existingMatch.roomOverlays }
+              : {}),
+            roomHotspots: mergedUploadHotspots,
             pins: existingMatch?.pins ?? [],
             revisions: [revisionEntry],
           });
@@ -3753,11 +3858,26 @@ export function ProjectDrawingsView({
   );
 
   const selectedHotspot: DrawingRoomHotspot | null =
-    activeSheet?.roomHotspots.find(
+    effectiveActiveHotspots.find(
       (h) =>
         h.roomCode.trim().toUpperCase() ===
         selectedHotspotCode?.trim().toUpperCase(),
-    ) ?? null;
+    ) ??
+    (() => {
+      if (!selectedHotspotCode) return null;
+      const targetKey = selectedHotspotCode.trim().toUpperCase();
+      const matchedOverlay = activeRoomOverlays.find(
+        (ov) => ov.roomCode.trim().toUpperCase() === targetKey,
+      );
+      if (!matchedOverlay) return null;
+      return {
+        roomCode: matchedOverlay.roomCode,
+        roomName: matchedOverlay.roomName,
+        xPercent: matchedOverlay.labelXPercent,
+        yPercent: matchedOverlay.labelYPercent,
+        label: matchedOverlay.roomCode,
+      };
+    })();
 
   const selectedHotspotRoom = selectedHotspot
     ? resolveHotspotRoom(selectedHotspot.roomCode)
@@ -3768,16 +3888,16 @@ export function ProjectDrawingsView({
     : null;
 
   const activeSheetMatchedRooms = useMemo(() => {
-    if (!activeSheet?.roomHotspots?.length) return [];
+    if (!effectiveActiveHotspots.length) return [];
     const seen = new Map<string, RoomHandover>();
-    for (const hotspot of activeSheet.roomHotspots) {
+    for (const hotspot of effectiveActiveHotspots) {
       const matched = resolveHotspotRoom(hotspot.roomCode);
       if (!matched) continue;
       const key = matched.code.trim().toUpperCase();
       if (!seen.has(key)) seen.set(key, matched);
     }
     return sortRoomsByFloorAndCode(Array.from(seen.values()));
-  }, [activeSheet, resolveHotspotRoom]);
+  }, [effectiveActiveHotspots, resolveHotspotRoom]);
 
   const selectedPin: DrawingFieldPin | null =
     activeSheet?.pins.find((p) => p.id === selectedPinId) ?? null;
@@ -3789,7 +3909,12 @@ export function ProjectDrawingsView({
         normalizeDrawingCode(activeSheet.code);
     const thumbUrl =
       resolveDrawingAssetUrl(sheet.thumbStoragePath, mergedUrls) || undefined;
+    const vectorThumbUrl =
+      !thumbUrl && sheet.floorPlanKey
+        ? floorPlanThumbUrlByKey[sheet.floorPlanKey]
+        : undefined;
     const openPinsCount = sheet.pins.filter((p) => !p.resolved).length;
+    const isPdfPending = !sheet.storagePath?.trim();
 
     return (
       <button
@@ -3827,6 +3952,16 @@ export function ProjectDrawingsView({
                 className="h-full w-full object-cover"
               />
             </>
+          ) : vectorThumbUrl ? (
+            <>
+              {/* oxlint-disable-next-line next/no-img-element */}
+              <img
+                src={vectorThumbUrl}
+                alt={`${sheet.code} vektör önizleme`}
+                loading="lazy"
+                className="h-full w-full bg-white object-contain"
+              />
+            </>
           ) : (
             <Compass
               className={cn('text-[#386959]', compact ? 'h-4 w-4' : 'h-5 w-5')}
@@ -3846,6 +3981,14 @@ export function ProjectDrawingsView({
                   className="h-4 border-[#e4cfab] bg-[#fff6e4] px-1 text-[8px] font-bold text-[#8a5d17]"
                 >
                   Arşiv
+                </Badge>
+              ) : null}
+              {isPdfPending ? (
+                <Badge
+                  variant="outline"
+                  className="h-4 border-[#edd29f] bg-[#fff7e4] px-1 text-[8px] font-bold text-[#8d5c16]"
+                >
+                  SVG
                 </Badge>
               ) : null}
               <Badge
@@ -3954,6 +4097,19 @@ export function ProjectDrawingsView({
               <FileText className="h-3.5 w-3.5 text-[#236b58]" />
               Paket İçe Aktar (JSON)
             </Button>
+            {!readOnly && onOpenBimImport ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onOpenBimImport}
+                title="Revit Parametrically .bim.json paketini kayıpsız içe aktar"
+                className="h-8 border-[#b9dbc9] bg-[#eef8f3] px-2.5 text-xs font-bold text-[#1f5c4a] hover:bg-[#dff1e8]"
+              >
+                <FileJson className="h-3.5 w-3.5" />
+                BIM Paketi (.bim.json)
+              </Button>
+            ) : null}
             <Button
               type="button"
               size="sm"
@@ -4578,6 +4734,14 @@ export function ProjectDrawingsView({
                           {activeSheet.sourceTag}
                         </Badge>
                       ) : null}
+                      {isUsingVectorFloorPlanPreview ? (
+                        <Badge
+                          variant="outline"
+                          className="border-[#edd29f] bg-[#fff7e4] text-[10px] font-bold text-[#8d5c16]"
+                        >
+                          Revit Vektör Önizleme — PDF yüklenince otomatik bağlanır
+                        </Badge>
+                      ) : null}
                       {isViewingOlderRevision ? (
                         <Badge
                           variant="outline"
@@ -5051,6 +5215,92 @@ export function ProjectDrawingsView({
                           className="h-full w-full bg-white object-contain select-none"
                         />
                       </>
+                    ) : isUsingVectorFloorPlanPreview ? (
+                      <>
+                        {/* oxlint-disable-next-line next/no-img-element */}
+                        <img
+                          ref={imageElRef}
+                          src={activeVectorSvgDataUrl}
+                          alt={`${activeSheet.code} Revit vektör kat planı önizlemesi`}
+                          draggable={false}
+                          className="h-full w-full bg-white object-contain select-none"
+                        />
+                        {showOverlays && activeRoomOverlays.length > 0 ? (
+                          <>
+                            <svg
+                              viewBox="0 0 100 100"
+                              preserveAspectRatio="none"
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 h-full w-full"
+                            >
+                              {activeRoomOverlays.map((ov) => {
+                                const roomKey = ov.roomCode
+                                  .trim()
+                                  .toUpperCase();
+                                const isSelected =
+                                  selectedHotspotCode?.trim().toUpperCase() ===
+                                  roomKey;
+                                const pointsAttr = ov.polygonPercent
+                                  .map(([x, y]) => `${x},${y}`)
+                                  .join(' ');
+                                return (
+                                  <polygon
+                                    key={roomKey}
+                                    points={pointsAttr}
+                                    fill={
+                                      isSelected
+                                        ? 'rgba(35, 107, 88, 0.28)'
+                                        : 'rgba(35, 107, 88, 0.04)'
+                                    }
+                                    stroke={
+                                      isSelected
+                                        ? '#174d3d'
+                                        : 'rgba(35, 107, 88, 0.35)'
+                                    }
+                                    strokeWidth={isSelected ? 0.55 : 0.25}
+                                  />
+                                );
+                              })}
+                            </svg>
+                            <div
+                              aria-label="Tıklanabilir Revit mahal poligonları"
+                              className="pointer-events-none absolute inset-0 h-full w-full"
+                            >
+                              {activeRoomOverlays.map((ov) => {
+                                const roomKey = ov.roomCode
+                                  .trim()
+                                  .toUpperCase();
+                                const clipPath = `polygon(${ov.polygonPercent
+                                  .map(([x, y]) => `${x}% ${y}%`)
+                                  .join(', ')})`;
+                                const titleText = `${ov.roomCode} · ${ov.roomName}${
+                                  ov.areaSqm > 0
+                                    ? ` (${ov.areaSqm.toLocaleString('tr-TR', { maximumFractionDigits: 2 })} m²)`
+                                    : ''
+                                }`;
+                                return (
+                                  <button
+                                    key={roomKey}
+                                    type="button"
+                                    aria-label={`Mahal poligonu: ${ov.roomCode} ${ov.roomName}`}
+                                    title={titleText}
+                                    style={{ clipPath }}
+                                    className="pointer-events-auto absolute inset-0 h-full w-full cursor-pointer border-0 bg-transparent p-0 outline-none transition-colors hover:bg-[#236b58]/15 focus-visible:bg-[#236b58]/20"
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onDoubleClick={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedHotspotCode(roomKey);
+                                      setSelectedPinId(null);
+                                      setDraftPinCoords(null);
+                                    }}
+                                  />
+                                );
+                              })}
+                            </div>
+                          </>
+                        ) : null}
+                      </>
                     ) : (
                       <ArchitecturalBlueprintFallback
                         sheet={activeSheet}
@@ -5092,7 +5342,7 @@ export function ProjectDrawingsView({
                     {/* Counter-Scaled Room Hotspots & Field Pins Overlay */}
                     {showOverlays ? (
                       <div className="absolute inset-0">
-                        {activeSheet.roomHotspots.map((hotspot) => {
+                        {effectiveActiveHotspots.map((hotspot) => {
                           const roomKey = hotspot.roomCode.trim().toUpperCase();
                           const matchedRoom = resolveHotspotRoom(
                             hotspot.roomCode,

@@ -106,14 +106,54 @@ export const REVIT_MAIN_CATEGORIES = [
   },
 ] as const;
 
+export type DrawingFloorPlanKey = Exclude<DrawingFloor, 'Kesit & Genel'>;
+
+export type DrawingRoomOverlay = {
+  roomCode: string;
+  roomName: string;
+  regime: string;
+  profile: string;
+  areaSqm: number;
+  labelXPercent: number;
+  labelYPercent: number;
+  polygonPercent: Array<[number, number]>;
+};
+
+export type DrawingFloorPlanVector = {
+  id: string;
+  floorKey: DrawingFloorPlanKey;
+  floorLabel: string;
+  levelIdStr: string;
+  levelName: string;
+  elevationMeters: number;
+  width: number;
+  height: number;
+  pixelsPerMeter: number;
+  worldWidthMeters: number;
+  worldHeightMeters: number;
+  calibratedMetersPerPercentX: number;
+  calibratedMetersPerPercentY: number;
+  svgContent: string;
+  roomHotspots: DrawingRoomHotspot[];
+  roomOverlays: DrawingRoomOverlay[];
+};
+
+export type ProjectDrawingsStatePayload = {
+  schemaVersion: 2;
+  sheets: ProjectDrawingSheet[];
+  floorPlansByKey: Record<string, DrawingFloorPlanVector>;
+};
+
 export type ProjectDrawingSheet = {
   id: string;
   code: string;
   title: string;
   floor: DrawingFloor;
+  floorPlanKey?: DrawingFloorPlanKey | '';
   discipline: DrawingDiscipline;
   revision: string;
   updatedAt: string;
+  revitUniqueId?: string;
   storagePath: string;
   thumbStoragePath?: string;
   pdfStoragePath?: string;
@@ -132,6 +172,8 @@ export type ProjectDrawingSheet = {
   sourceTag?: string;
   mainCategory?: string;
   subCategory?: string;
+  vectorSvgPreview?: string;
+  roomOverlays?: DrawingRoomOverlay[];
   roomHotspots: DrawingRoomHotspot[];
   pins: DrawingFieldPin[];
   revisions: DrawingRevisionEntry[];
@@ -532,10 +574,48 @@ function mergeSingleDrawingSheet(
   const subCategory =
     winner.subCategory?.trim() || other.subCategory?.trim() || undefined;
 
+  const winnerHasStorage = Boolean(winner.storagePath?.trim());
+  const otherHasStorage = Boolean(other.storagePath?.trim());
+  const storagePath =
+    winner.storagePath?.trim() || other.storagePath?.trim() || '';
+  const assetSource = winnerHasStorage
+    ? winner
+    : otherHasStorage
+      ? other
+      : winner;
+  const floorPlanKey =
+    winner.floorPlanKey || other.floorPlanKey || undefined;
+  const revitUniqueId =
+    winner.revitUniqueId?.trim() || other.revitUniqueId?.trim() || undefined;
+  const vectorSvgPreview =
+    winner.vectorSvgPreview?.trim() ||
+    other.vectorSvgPreview?.trim() ||
+    undefined;
+  const roomOverlays =
+    winner.roomOverlays && winner.roomOverlays.length > 0
+      ? winner.roomOverlays.map((ov) => ({
+          ...ov,
+          polygonPercent: ov.polygonPercent.map(
+            (pt) => [pt[0], pt[1]] as [number, number],
+          ),
+        }))
+      : other.roomOverlays && other.roomOverlays.length > 0
+        ? other.roomOverlays.map((ov) => ({
+            ...ov,
+            polygonPercent: ov.polygonPercent.map(
+              (pt) => [pt[0], pt[1]] as [number, number],
+            ),
+          }))
+        : undefined;
+
   const mergedSheet: ProjectDrawingSheet = {
     ...other,
     ...winner,
     code: winner.code.trim(),
+    storagePath,
+    width: assetSource.width || other.width || winner.width,
+    height: assetSource.height || other.height || winner.height,
+    fileSizeKb: assetSource.fileSizeKb ?? other.fileSizeKb ?? winner.fileSizeKb,
     thumbStoragePath: winner.thumbStoragePath || other.thumbStoragePath,
     pdfStoragePath: winner.pdfStoragePath || other.pdfStoragePath,
     pdfWidthMm: winner.pdfWidthMm ?? other.pdfWidthMm,
@@ -573,6 +653,30 @@ function mergeSingleDrawingSheet(
     mergedSheet.subCategory = subCategory;
   } else {
     delete mergedSheet.subCategory;
+  }
+
+  if (floorPlanKey) {
+    mergedSheet.floorPlanKey = floorPlanKey;
+  } else {
+    delete mergedSheet.floorPlanKey;
+  }
+
+  if (revitUniqueId) {
+    mergedSheet.revitUniqueId = revitUniqueId;
+  } else {
+    delete mergedSheet.revitUniqueId;
+  }
+
+  if (vectorSvgPreview) {
+    mergedSheet.vectorSvgPreview = vectorSvgPreview;
+  } else {
+    delete mergedSheet.vectorSvgPreview;
+  }
+
+  if (roomOverlays) {
+    mergedSheet.roomOverlays = roomOverlays;
+  } else {
+    delete mergedSheet.roomOverlays;
   }
 
   return mergedSheet;
@@ -630,6 +734,145 @@ export function mergeProjectDrawings(
   return orderedKeys
     .map((key) => byCode.get(key))
     .filter((sheet): sheet is ProjectDrawingSheet => Boolean(sheet));
+}
+
+const VALID_FLOOR_PLAN_KEYS: ReadonlySet<string> = new Set([
+  '-01 FFL',
+  '00 FFL',
+  '01 FFL',
+  '02 FFL',
+  '03 FFL',
+]);
+
+function cloneFloorPlanVector(
+  plan: DrawingFloorPlanVector,
+): DrawingFloorPlanVector {
+  return {
+    ...plan,
+    roomHotspots: (plan.roomHotspots ?? []).map(cloneHotspot),
+    roomOverlays: (plan.roomOverlays ?? []).map((ov) => ({
+      ...ov,
+      polygonPercent: ov.polygonPercent.map(
+        (pt) => [pt[0], pt[1]] as [number, number],
+      ),
+    })),
+  };
+}
+
+/**
+ * Unpacks `project_app_state['project_drawings']` supporting both the legacy
+ * plain array format (`ProjectDrawingSheet[]`) and the deduplicated v2 envelope
+ * (`{ schemaVersion: 2, sheets, floorPlansByKey }`).
+ */
+export function unpackProjectDrawingsState(raw: unknown): {
+  sheets: ProjectDrawingSheet[];
+  floorPlansByKey: Record<string, DrawingFloorPlanVector>;
+} {
+  if (Array.isArray(raw)) {
+    return {
+      sheets: raw as ProjectDrawingSheet[],
+      floorPlansByKey: {},
+    };
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    const sheets = Array.isArray(rec.sheets)
+      ? (rec.sheets as ProjectDrawingSheet[])
+      : [];
+    const floorPlansByKey: Record<string, DrawingFloorPlanVector> = {};
+    if (
+      rec.floorPlansByKey &&
+      typeof rec.floorPlansByKey === 'object' &&
+      !Array.isArray(rec.floorPlansByKey)
+    ) {
+      for (const [key, value] of Object.entries(
+        rec.floorPlansByKey as Record<string, unknown>,
+      )) {
+        if (
+          !VALID_FLOOR_PLAN_KEYS.has(key) ||
+          !value ||
+          typeof value !== 'object' ||
+          Array.isArray(value)
+        ) {
+          continue;
+        }
+        const plan = value as DrawingFloorPlanVector;
+        if (typeof plan.svgContent === 'string' && plan.svgContent.trim()) {
+          floorPlansByKey[key] = cloneFloorPlanVector({
+            ...plan,
+            floorKey: key as DrawingFloorPlanKey,
+          });
+        }
+      }
+    }
+    return { sheets, floorPlansByKey };
+  }
+  return { sheets: [], floorPlansByKey: {} };
+}
+
+/**
+ * Packs sheets and floor-plan SVGs for `project_app_state['project_drawings']`.
+ * Strips redundant per-sheet `vectorSvgPreview` and `roomOverlays` whenever the
+ * sheet's `floorPlanKey` already lives in `floorPlansByKey`, keeping payload size
+ * small even when many sheets share one floor.
+ */
+export function packProjectDrawingsState(
+  sheets: ProjectDrawingSheet[],
+  floorPlansByKey: Record<string, DrawingFloorPlanVector>,
+): ProjectDrawingSheet[] | ProjectDrawingsStatePayload {
+  const cleanFloorPlans: Record<string, DrawingFloorPlanVector> = {};
+  for (const [key, plan] of Object.entries(floorPlansByKey ?? {})) {
+    if (plan && typeof plan.svgContent === 'string' && plan.svgContent.trim()) {
+      cleanFloorPlans[key] = cloneFloorPlanVector(plan);
+    }
+  }
+  const hasFloorPlans = Object.keys(cleanFloorPlans).length > 0;
+  if (!hasFloorPlans) {
+    return sheets;
+  }
+  const dedupedSheets = sheets.map((sheet) => {
+    const key = sheet.floorPlanKey?.trim();
+    if (!key || !cleanFloorPlans[key]) {
+      return sheet;
+    }
+    if (
+      sheet.vectorSvgPreview === undefined &&
+      sheet.roomOverlays === undefined
+    ) {
+      return sheet;
+    }
+    const copy: ProjectDrawingSheet = { ...sheet };
+    delete copy.vectorSvgPreview;
+    delete copy.roomOverlays;
+    return copy;
+  });
+  return {
+    schemaVersion: 2,
+    sheets: dedupedSheets,
+    floorPlansByKey: cleanFloorPlans,
+  };
+}
+
+/**
+ * Zero-deletion union of floor-plan SVG dictionaries by floorKey.
+ * Entries in `primary` win over `secondary` for matching keys.
+ */
+export function mergeFloorPlansByKey(
+  primary: Record<string, DrawingFloorPlanVector>,
+  secondary: Record<string, DrawingFloorPlanVector>,
+): Record<string, DrawingFloorPlanVector> {
+  const merged: Record<string, DrawingFloorPlanVector> = {};
+  for (const [key, plan] of Object.entries(secondary ?? {})) {
+    if (plan && typeof plan.svgContent === 'string' && plan.svgContent.trim()) {
+      merged[key] = cloneFloorPlanVector(plan);
+    }
+  }
+  for (const [key, plan] of Object.entries(primary ?? {})) {
+    if (plan && typeof plan.svgContent === 'string' && plan.svgContent.trim()) {
+      merged[key] = cloneFloorPlanVector(plan);
+    }
+  }
+  return merged;
 }
 
 export function isLegacyDriveSeedSheet(sheet: ProjectDrawingSheet): boolean {
@@ -1780,6 +2023,23 @@ function cloneDrawingSheetForManifest(
   if (sheet.subCategory?.trim()) {
     cloned.subCategory = sheet.subCategory.trim();
   }
+  if (sheet.floorPlanKey?.trim()) {
+    cloned.floorPlanKey = sheet.floorPlanKey.trim() as DrawingFloorPlanKey;
+  }
+  if (sheet.revitUniqueId?.trim()) {
+    cloned.revitUniqueId = sheet.revitUniqueId.trim();
+  }
+  if (sheet.vectorSvgPreview?.trim()) {
+    cloned.vectorSvgPreview = sheet.vectorSvgPreview.trim();
+  }
+  if (sheet.roomOverlays && sheet.roomOverlays.length > 0) {
+    cloned.roomOverlays = sheet.roomOverlays.map((ov) => ({
+      ...ov,
+      polygonPercent: ov.polygonPercent.map(
+        (pt) => [pt[0], pt[1]] as [number, number],
+      ),
+    }));
+  }
 
   return cloned;
 }
@@ -2104,7 +2364,7 @@ function parseManifestRevisions(
     );
   }
 
-  if (byPath.size === 0) {
+  if (byPath.size === 0 && sheetContext.storagePath) {
     const baseline: DrawingRevisionEntry = {
       revision: sheetContext.revision,
       storagePath: sheetContext.storagePath,
@@ -2223,26 +2483,50 @@ export function parseDrawingCatalogManifest(
 
     const code = readNonEmptyString(item.code);
     const title = readNonEmptyString(item.title);
-    const storagePath = readNonEmptyString(item.storagePath);
+    const rawStoragePath = readNonEmptyString(item.storagePath);
+    const rawFloorPlanKeyCheck = readNonEmptyString(item.floorPlanKey);
+    const rawVectorSvgCheck = readNonEmptyString(item.vectorSvgPreview);
+    const hasVectorFallback = Boolean(
+      (rawFloorPlanKeyCheck &&
+        VALID_FLOOR_PLAN_KEYS.has(rawFloorPlanKeyCheck)) ||
+        rawVectorSvgCheck,
+    );
 
     const missingFields: string[] = [];
     if (!code) missingFields.push('code');
     if (!title) missingFields.push('title');
-    if (!storagePath) missingFields.push('storagePath');
+    if (!rawStoragePath && !hasVectorFallback) missingFields.push('storagePath');
 
-    if (missingFields.length > 0 || !code || !title || !storagePath) {
+    if (
+      missingFields.length > 0 ||
+      !code ||
+      !title ||
+      (!rawStoragePath && !hasVectorFallback)
+    ) {
       errors.push(
         `Kayıt #${idx + 1}${code ? ` (${code})` : ''}: Zorunlu alanlar eksik (${missingFields.join(', ')}).`,
       );
       continue;
     }
 
+    const storagePath = rawStoragePath ?? '';
+
     const id =
       readNonEmptyString(item.id) ?? makeDeterministicDrawingSheetId(code);
 
-    if (rejectDemoPaths && isDemoDrawingSheet({ id, storagePath })) {
+    if (
+      rejectDemoPaths &&
+      storagePath &&
+      isDemoDrawingSheet({ id, storagePath })
+    ) {
       warnings.push(
         `${code}: Demo/yerel pafta yolu (${storagePath}) canlı projede reddedildiği için atlandı.`,
+      );
+      continue;
+    }
+    if (rejectDemoPaths && !storagePath && id.startsWith('demo-sheet-')) {
+      warnings.push(
+        `${code}: Demo pafta kimliği (${id}) canlı projede reddedildiği için atlandı.`,
       );
       continue;
     }
@@ -2349,6 +2633,52 @@ export function parseDrawingCatalogManifest(
     const sourceTag = readNonEmptyString(item.sourceTag) ?? manifestSourceTag;
     const mainCategory = readNonEmptyString(item.mainCategory);
     const subCategory = readNonEmptyString(item.subCategory);
+    const floorPlanKey =
+      rawFloorPlanKeyCheck && VALID_FLOOR_PLAN_KEYS.has(rawFloorPlanKeyCheck)
+        ? (rawFloorPlanKeyCheck as DrawingFloorPlanKey)
+        : undefined;
+    const revitUniqueId = readNonEmptyString(item.revitUniqueId);
+    const vectorSvgPreview = rawVectorSvgCheck;
+    const roomOverlays = Array.isArray(item.roomOverlays)
+      ? item.roomOverlays
+          .filter((entry): entry is Record<string, unknown> => isRecord(entry))
+          .map((entry): DrawingRoomOverlay | null => {
+            const roomCode = readNonEmptyString(entry.roomCode);
+            if (!roomCode || !Array.isArray(entry.polygonPercent)) return null;
+            const polygonPercent: Array<[number, number]> = [];
+            for (const pt of entry.polygonPercent) {
+              if (
+                Array.isArray(pt) &&
+                pt.length >= 2 &&
+                typeof pt[0] === 'number' &&
+                Number.isFinite(pt[0]) &&
+                typeof pt[1] === 'number' &&
+                Number.isFinite(pt[1])
+              ) {
+                polygonPercent.push([
+                  clampHotspotPercent(pt[0]),
+                  clampHotspotPercent(pt[1]),
+                ]);
+              }
+            }
+            if (polygonPercent.length < 3) return null;
+            return {
+              roomCode: roomCode.toUpperCase(),
+              roomName: readNonEmptyString(entry.roomName) ?? roomCode,
+              regime: readNonEmptyString(entry.regime) ?? '',
+              profile: readNonEmptyString(entry.profile) ?? '',
+              areaSqm: readFiniteNumber(entry.areaSqm) ?? 0,
+              labelXPercent: clampHotspotPercent(
+                readFiniteNumber(entry.labelXPercent) ?? 50,
+              ),
+              labelYPercent: clampHotspotPercent(
+                readFiniteNumber(entry.labelYPercent) ?? 50,
+              ),
+              polygonPercent,
+            };
+          })
+          .filter((ov): ov is DrawingRoomOverlay => Boolean(ov))
+      : undefined;
     const isArchived =
       typeof item.isArchived === 'boolean' ? item.isArchived : undefined;
 
@@ -2417,6 +2747,12 @@ export function parseDrawingCatalogManifest(
     if (sourceTag) normalizedSheet.sourceTag = sourceTag;
     if (mainCategory) normalizedSheet.mainCategory = mainCategory;
     if (subCategory) normalizedSheet.subCategory = subCategory;
+    if (floorPlanKey) normalizedSheet.floorPlanKey = floorPlanKey;
+    if (revitUniqueId) normalizedSheet.revitUniqueId = revitUniqueId;
+    if (vectorSvgPreview) normalizedSheet.vectorSvgPreview = vectorSvgPreview;
+    if (roomOverlays && roomOverlays.length > 0) {
+      normalizedSheet.roomOverlays = roomOverlays;
+    }
 
     const key = normalizeDrawingCode(code);
     const existing = byCode.get(key);

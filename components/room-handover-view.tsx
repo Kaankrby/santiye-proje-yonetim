@@ -19,6 +19,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  FileJson,
   FolderOpen,
   Image as ImageIcon,
   Lock,
@@ -160,6 +161,7 @@ export function RoomHandoverView({
   onCreateRoom,
   onSeedCatalogRooms,
   onImportRoomCatalog,
+  onOpenBimImport,
   onUpdateRoom,
   onOpenKanbanIssue,
   onCreateKanbanFromPunch,
@@ -185,6 +187,7 @@ export function RoomHandoverView({
   onImportRoomCatalog?: (
     rooms: RoomHandover[],
   ) => Promise<{ created: number; updated: number }>;
+  onOpenBimImport?: () => void;
   onUpdateRoom: (room: RoomHandover) => void;
   onOpenKanbanIssue?: (code: string) => void;
   onCreateKanbanFromPunch?: (
@@ -1321,6 +1324,16 @@ export function RoomHandoverView({
           >
             <Upload className="h-4 w-4" /> Katalog JSON İçe Aktar
           </Button>
+          {canEdit && onOpenBimImport ? (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onOpenBimImport}
+              className="border-[#b9dbc9] bg-[#eef8f3] font-bold text-[#1f5c4a] hover:bg-[#dff1e8]"
+            >
+              <FileJson className="h-4 w-4" /> BIM Paketi İçe Aktar
+            </Button>
+          ) : null}
           <input
             ref={catalogFileInputRef}
             type="file"

@@ -43,6 +43,7 @@ import {
 import type { Session } from '@supabase/supabase-js';
 
 import { AuthGate, type AuthGateState } from '@/components/auth-gate';
+import { BimPackageImportWizard } from '@/components/bim-package-import-wizard';
 import { DailyAlertsPanel } from '@/components/daily-alerts-panel';
 import { EditorsDrawer } from '@/components/editors-drawer';
 import { HistoryDrawer } from '@/components/history-drawer';
@@ -160,8 +161,17 @@ import {
   type ProcurementPackage,
 } from '@/lib/procurement';
 import {
+  applyBimMergePlanWithPermissions,
+  type BimApplyReport,
+  type BimMergePlan,
+} from '@/lib/bim-package-import';
+import {
   isLocalPublicDrawingPath,
+  mergeFloorPlansByKey,
+  packProjectDrawingsState,
   stripDemoDrawingSheets,
+  unpackProjectDrawingsState,
+  type DrawingFloorPlanVector,
   type ProjectDrawingSheet,
 } from '@/lib/project-drawings';
 import {
@@ -596,6 +606,10 @@ export default function Home() {
   const [drawingSheets, setDrawingSheets] = useState<ProjectDrawingSheet[]>(
     () => (supabaseConfigured ? [] : [...DEFAULT_DRAWING_SHEETS]),
   );
+  const [drawingFloorPlansByKey, setDrawingFloorPlansByKey] = useState<
+    Record<string, DrawingFloorPlanVector>
+  >({});
+  const [bimWizardOpen, setBimWizardOpen] = useState(false);
   const [drawingSignedUrls, setDrawingSignedUrls] = useState<
     Record<string, string>
   >({});
@@ -668,6 +682,7 @@ export default function Home() {
   const procurementPackagesRef = useRef(procurementPackages);
   const docDriveLinksRef = useRef(docDriveLinks);
   const drawingSheetsRef = useRef(drawingSheets);
+  const drawingFloorPlansByKeyRef = useRef(drawingFloorPlansByKey);
   const drawingSignedUrlsRef = useRef(drawingSignedUrls);
   const attemptedDrawingPathsRef = useRef<Set<string>>(new Set());
   const liveWorkspaceRef = useRef<LiveWorkspace | null>(null);
@@ -745,6 +760,21 @@ export default function Home() {
   useEffect(() => {
     drawingSheetsRef.current = drawingSheets;
   }, [drawingSheets]);
+
+  useEffect(() => {
+    drawingFloorPlansByKeyRef.current = drawingFloorPlansByKey;
+  }, [drawingFloorPlansByKey]);
+
+  useEffect(() => {
+    if (!bimWizardOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setBimWizardOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [bimWizardOpen]);
 
   useEffect(() => {
     drawingSignedUrlsRef.current = drawingSignedUrls;
@@ -1125,6 +1155,9 @@ export default function Home() {
         : [...DEFAULT_DRAWING_SHEETS];
       drawingSheetsRef.current = emptyDrawings;
       setDrawingSheets(emptyDrawings);
+      drawingFloorPlansByKeyRef.current = {};
+      setDrawingFloorPlansByKey({});
+      setBimWizardOpen(false);
       if (supabaseConfigured) {
         manpowerEntriesRef.current = [];
         setManpowerEntries([]);
@@ -1264,10 +1297,10 @@ export default function Home() {
         }
       }
 
-      const serverDrawingsRaw = workspace.appState.project_drawings;
-      const rawServerDrawings = Array.isArray(serverDrawingsRaw)
-        ? (serverDrawingsRaw as ProjectDrawingSheet[])
-        : [];
+      const unpackedServerDrawings = unpackProjectDrawingsState(
+        workspace.appState.project_drawings,
+      );
+      const rawServerDrawings = unpackedServerDrawings.sheets;
       const serverDrawings = supabaseConfigured
         ? stripDemoDrawingSheets(rawServerDrawings)
         : rawServerDrawings;
@@ -1282,14 +1315,24 @@ export default function Home() {
         serverDrawings,
         localDrawings,
       );
+      const mergedFloorPlans = mergeFloorPlansByKey(
+        unpackedServerDrawings.floorPlansByKey,
+        canWriteDrawings ? drawingFloorPlansByKeyRef.current : {},
+      );
       drawingSheetsRef.current = mergedDrawings;
       setDrawingSheets(mergedDrawings);
+      drawingFloorPlansByKeyRef.current = mergedFloorPlans;
+      setDrawingFloorPlansByKey(mergedFloorPlans);
       const strippedDemoFromServer =
         supabaseConfigured &&
         rawServerDrawings.length !== serverDrawings.length;
+      const addedFloorPlansLocally =
+        Object.keys(mergedFloorPlans).length >
+        Object.keys(unpackedServerDrawings.floorPlansByKey).length;
       if (
         canWriteDrawings &&
         (strippedDemoFromServer ||
+          addedFloorPlansLocally ||
           (mergedDrawings.length > 0 &&
             (serverDrawings.length === 0 ||
               mergedDrawings.length > serverDrawings.length)))
@@ -1297,7 +1340,7 @@ export default function Home() {
         void upsertLiveProjectAppState(
           workspace.projectId,
           'project_drawings',
-          mergedDrawings,
+          packProjectDrawingsState(mergedDrawings, mergedFloorPlans),
           actorEmail,
         ).catch(() => undefined);
       }
@@ -2965,7 +3008,10 @@ export default function Home() {
     handleRequestDrawingSignedUrls,
   ]);
 
-  async function handleUpdateDrawingSheets(nextSheets: ProjectDrawingSheet[]) {
+  async function handleUpdateDrawingSheets(
+    nextSheets: ProjectDrawingSheet[],
+    nextFloorPlansByKey?: Record<string, DrawingFloorPlanVector>,
+  ) {
     if (isCurrentProjectLive && !canWrite('drawings')) {
       setNotice('Paftaları düzenleme yetkiniz bulunmuyor.');
       return;
@@ -2978,15 +3024,24 @@ export default function Home() {
       ? stripDemoDrawingSheets(drawingSheetsRef.current)
       : drawingSheetsRef.current;
     const merged = mergeProjectDrawings(sanitizedIncoming, sanitizedCurrent);
+    const mergedFloorPlans = nextFloorPlansByKey
+      ? mergeFloorPlansByKey(
+          nextFloorPlansByKey,
+          drawingFloorPlansByKeyRef.current,
+        )
+      : drawingFloorPlansByKeyRef.current;
+    const packedPayload = packProjectDrawingsState(merged, mergedFloorPlans);
     drawingSheetsRef.current = merged;
     setDrawingSheets(merged);
+    drawingFloorPlansByKeyRef.current = mergedFloorPlans;
+    setDrawingFloorPlansByKey(mergedFloorPlans);
     if (isCurrentProjectLive && liveWorkspace && canWrite('drawings')) {
       setLiveStatus('saving');
       try {
         await upsertLiveProjectAppState(
           liveWorkspace.projectId,
           'project_drawings',
-          merged,
+          packedPayload,
           liveSession?.user.email,
         );
         setLiveWorkspace((current) =>
@@ -2995,11 +3050,20 @@ export default function Home() {
                 ...current,
                 appState: {
                   ...current.appState,
-                  project_drawings: merged,
+                  project_drawings: packedPayload,
                 },
               }
             : current,
         );
+        if (liveWorkspaceRef.current) {
+          liveWorkspaceRef.current = {
+            ...liveWorkspaceRef.current,
+            appState: {
+              ...liveWorkspaceRef.current.appState,
+              project_drawings: packedPayload,
+            },
+          };
+        }
         setLiveStatus('connected');
         setNotice('Pafta ve saha iğnesi güncellemeleri Supabase’e kaydedildi.');
       } catch (error) {
@@ -3014,6 +3078,99 @@ export default function Home() {
     setNotice(
       'Pafta ve saha iğnesi güncellemeleri yerel önizlemeye uygulandı.',
     );
+  }
+
+  async function handleApplyBimPackagePlan(
+    plan: BimMergePlan,
+  ): Promise<BimApplyReport> {
+    const report = await applyBimMergePlanWithPermissions(
+      plan,
+      {
+        canWriteProfile: canWrite('admin'),
+        canWriteRooms: canWrite('rooms'),
+        canWriteDrawings: canWrite('drawings'),
+        canWriteDocuments: canWrite('documents'),
+      },
+      {
+        applyProfile: async (nextProfile) => {
+          await handleSaveProjectProfile(nextProfile);
+        },
+        applyRooms: async (upsertRooms) => {
+          if (isCurrentProjectLive && liveWorkspace) {
+            if (!liveCanEdit || !liveWorkspace.roomTableReady) {
+              throw new Error(
+                'Mahalleri aktarmak için düzenleyici girişi ve room_handovers tablosu gerekir.',
+              );
+            }
+            setLiveStatus('saving');
+            try {
+              const result = await bulkUpsertLiveRoomHandovers(
+                liveWorkspace.projectId,
+                upsertRooms,
+                { metadataAndSpecsOnly: true },
+              );
+              const currentRef = liveWorkspaceRef.current;
+              if (currentRef) {
+                liveWorkspaceRef.current = {
+                  ...currentRef,
+                  roomHandovers: result.rooms,
+                };
+              }
+              setLiveWorkspace((current) =>
+                current
+                  ? {
+                      ...current,
+                      roomHandovers: result.rooms,
+                    }
+                  : current,
+              );
+              setLiveStatus('connected');
+              return { created: result.created, updated: result.updated };
+            } catch (error) {
+              setLiveStatus('error');
+              throw error;
+            }
+          }
+          setDemoRoomsState(plan.rooms.nextRooms);
+          return {
+            created: plan.rooms.toInsert.length,
+            updated: plan.rooms.toUpdate.length,
+          };
+        },
+        applyDrawingsAndFloorPlans: async (nextSheets, nextFloorPlansByKey) => {
+          await handleUpdateDrawingSheets(nextSheets, nextFloorPlansByKey);
+        },
+        applyDocuments: async (toUpsert) => {
+          return await handleImportDocumentsCatalog(toUpsert, {});
+        },
+      },
+    );
+
+    const appliedParts: string[] = [];
+    if (report.profile.status === 'applied') {
+      appliedParts.push(`künye (${report.profile.updated})`);
+    }
+    if (report.rooms.status === 'applied') {
+      appliedParts.push(
+        `mahal (+${report.rooms.created}/~${report.rooms.updated})`,
+      );
+    }
+    if (report.drawings.status === 'applied') {
+      appliedParts.push(
+        `pafta (+${report.drawings.created}/~${report.drawings.updated})`,
+      );
+    }
+    if (report.documents.status === 'applied') {
+      appliedParts.push(
+        `belge (+${report.documents.created}/~${report.documents.updated})`,
+      );
+    }
+    if (appliedParts.length > 0) {
+      setNotice(
+        `BIM paketi uygulandı (${appliedParts.join(', ')}). Mevcut saha verileri korundu.`,
+      );
+    }
+    return report;
   }
 
   async function handleUploadDrawingSourcePdfToDrive(
@@ -5225,6 +5382,9 @@ export default function Home() {
     setDemoDocumentsState(demoDocuments);
     drawingSheetsRef.current = defaultDrawings;
     setDrawingSheets(defaultDrawings);
+    drawingFloorPlansByKeyRef.current = {};
+    setDrawingFloorPlansByKey({});
+    setBimWizardOpen(false);
     manpowerEntriesRef.current = defaultManpower;
     setManpowerEntries(defaultManpower);
     procurementPackagesRef.current = defaultProcurement;
@@ -6644,6 +6804,7 @@ export default function Home() {
             <ProjectDrawingsView
               sheets={drawingSheets}
               rooms={activeRooms}
+              floorPlansByKey={drawingFloorPlansByKey}
               signedUrls={drawingSignedUrls}
               loadingUrls={drawingUrlsLoading}
               actorLabel={currentActorName}
@@ -6655,6 +6816,9 @@ export default function Home() {
                   : undefined
               }
               onUpdateSheets={handleUpdateDrawingSheets}
+              onOpenBimImport={
+                canWrite('drawings') ? () => setBimWizardOpen(true) : undefined
+              }
               onUploadSheetAsset={
                 isCurrentProjectLive && canWrite('drawings')
                   ? uploadLiveDrawingAsset
@@ -6720,6 +6884,9 @@ export default function Home() {
               onCreateRoom={handleCreateRoom}
               onSeedCatalogRooms={handleSeedCatalogRooms}
               onImportRoomCatalog={handleImportRoomCatalog}
+              onOpenBimImport={
+                canWrite('rooms') ? () => setBimWizardOpen(true) : undefined
+              }
               onUpdateRoom={handleUpdateRoom}
               onOpenKanbanIssue={handleOpenKanbanIssue}
               onCreateKanbanFromPunch={handleCreateKanbanFromPunch}
@@ -7003,6 +7170,14 @@ export default function Home() {
               onToggleClientExecutiveMode={setClientExecutiveMode}
               onToggleSidebarCollapsed={setDesktopSidebarCollapsed}
               onTriggerPlanUpload={() => fileInputRef.current?.click()}
+              onOpenBimImport={
+                canWrite('admin') ||
+                canWrite('rooms') ||
+                canWrite('drawings') ||
+                canWrite('documents')
+                  ? () => setBimWizardOpen(true)
+                  : undefined
+              }
               onExportExecutiveWorkbook={handleExportExcel}
               onOpenHistory={() => void openHistory()}
               onSyncOfflineQueue={() => void flushOfflineQueue()}
@@ -7129,6 +7304,45 @@ export default function Home() {
         onRemoveEditor={handleRemoveAllowedEditor}
         onUpdateEditorRole={handleUpdateAllowedEditorRole}
       />
+
+      {bimWizardOpen ? (
+        <dialog
+          open
+          aria-modal="true"
+          aria-label="BIM Paketi İçe Aktar"
+          className="fixed inset-0 z-50 m-0 flex h-full w-full max-w-none items-center justify-center border-0 bg-transparent p-3 sm:p-6"
+        >
+          <button
+            type="button"
+            aria-label="Pencereyi kapat"
+            onClick={() => setBimWizardOpen(false)}
+            className="fixed inset-0 cursor-default bg-[#0f1c19]/55 backdrop-blur-[2px]"
+          />
+          <div className="relative z-10 w-full max-w-4xl">
+            <BimPackageImportWizard
+              activeProjectCode={activeProject.code}
+              activeProjectName={activeProject.name}
+              currentState={{
+                projectProfile,
+                rooms: activeRooms,
+                drawings: drawingSheets,
+                floorPlansByKey: drawingFloorPlansByKey,
+                documents: rawDocuments,
+              }}
+              permissions={{
+                canWriteProfile: canWrite('admin'),
+                canWriteRooms: canWrite('rooms'),
+                canWriteDrawings: canWrite('drawings'),
+                canWriteDocuments: canWrite('documents'),
+              }}
+              isLive={isCurrentProjectLive}
+              onApplyPlan={handleApplyBimPackagePlan}
+              onNavigate={(view) => navigate(view)}
+              onClose={() => setBimWizardOpen(false)}
+            />
+          </div>
+        </dialog>
+      ) : null}
     </div>
   );
 }

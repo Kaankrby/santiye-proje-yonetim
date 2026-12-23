@@ -68,8 +68,13 @@ import {
   ISSUE_DISCIPLINES,
   SAMPLE_FIELD_ISSUES_CATALOG,
   appendIssueNote,
+  buildDriveImagePreviewUrls,
+  extractDriveFileIdFromUrl,
+  extractIssueDrivePhotos,
+  getLatestIssueNoteSnippet,
   nextIssueCode,
   parseIssueMeta,
+  parseIssueNoteEntries,
   serializeIssueSource,
   transitionIssueStage,
 } from '../lib/field-issues.ts';
@@ -794,6 +799,106 @@ const notedDecision = appendIssueNote(
 assert.match(
   notedDecision,
   /\[\d{2}\.\d{2}\.\d{4} · saha-ekibi\]: Koridor açıldı/,
+);
+
+// 8b. Kanban Drive photo extraction & grouped note parsing
+assert.equal(
+  extractDriveFileIdFromUrl(
+    'https://drive.google.com/file/d/1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y/view?usp=drivesdk',
+  ),
+  '1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y',
+);
+assert.equal(
+  extractDriveFileIdFromUrl(
+    'https://drive.google.com/open?id=1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y',
+  ),
+  '1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y',
+);
+assert.equal(
+  extractDriveFileIdFromUrl(
+    'https://lh3.googleusercontent.com/d/1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y=w800',
+  ),
+  '1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y',
+);
+assert.equal(
+  extractDriveFileIdFromUrl(
+    'https://drive.google.com/file/d/1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y/view).',
+  ),
+  '1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y',
+);
+assert.equal(
+  extractDriveFileIdFromUrl(
+    'https://drive.google.com/drive/folders/1MGWbv7OvPva1m2xHcq2xMDJpCdNnSjTW',
+  ),
+  null,
+);
+assert.deepEqual(
+  buildDriveImagePreviewUrls('1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y', 480),
+  [
+    'https://lh3.googleusercontent.com/d/1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y=w480',
+    'https://drive.google.com/thumbnail?id=1Z6tjRjDBXcaJ61cItZNxnLoKD8FF3W1y&sz=w480',
+  ],
+);
+
+const paftaDecision = [
+  '[23.12.2026 · Enes]: [Pafta 101-03 · %68.4, %51.2] · Saha Notu · Mahal: TSF/335/202 · Gider kapağı eksik',
+  'Drive Fotoğraflar:',
+  '- https://drive.google.com/file/d/111111111111/view',
+  '- https://drive.google.com/file/d/222222222222/view',
+].join('\n');
+const paftaEntries = parseIssueNoteEntries(paftaDecision);
+assert.equal(paftaEntries.length, 1);
+assert.equal(
+  paftaEntries[0].displayText,
+  '[23.12.2026 · Enes]: [Pafta 101-03 · %68.4, %51.2] · Saha Notu · Mahal: TSF/335/202 · Gider kapağı eksik',
+);
+assert.equal(paftaEntries[0].photos.length, 2);
+assert.equal(paftaEntries[0].photos[0].fileId, '111111111111');
+assert.equal(paftaEntries[0].photos[1].fileId, '222222222222');
+assert.equal(
+  getLatestIssueNoteSnippet(paftaDecision),
+  '[Pafta 101-03 · %68.4, %51.2] · Saha Notu · Mahal: TSF/335/202 · Gider kapağı eksik',
+);
+
+const directUploadEntries = parseIssueNoteEntries(
+  '[23.12.2026 · Enes]: Eğim doğrulandı · Fotoğraf (Drive): https://drive.google.com/file/d/333333333333/view',
+);
+assert.equal(directUploadEntries.length, 1);
+assert.equal(
+  directUploadEntries[0].displayText,
+  '[23.12.2026 · Enes]: Eğim doğrulandı',
+);
+assert.equal(directUploadEntries[0].photos.length, 1);
+assert.equal(directUploadEntries[0].photos[0].fileId, '333333333333');
+
+const punchSyncEntries = parseIssueNoteEntries(
+  '[23.12.2026 · Enes]: TSF/335/202 mahal eksik fotoğrafı: Kapak · https://drive.google.com/file/d/444444444444/view',
+);
+assert.equal(punchSyncEntries.length, 1);
+assert.equal(
+  punchSyncEntries[0].displayText,
+  '[23.12.2026 · Enes]: TSF/335/202 mahal eksik fotoğrafı: Kapak',
+);
+assert.equal(punchSyncEntries[0].photos.length, 1);
+assert.equal(punchSyncEntries[0].photos[0].fileId, '444444444444');
+
+const folderOnlyEntries = parseIssueNoteEntries(
+  '[23.12.2026 · Enes]: Arşiv klasörü https://drive.google.com/drive/folders/1MGWbv7OvPva1m2xHcq2xMDJpCdNnSjTW',
+);
+assert.equal(folderOnlyEntries.length, 1);
+assert.equal(folderOnlyEntries[0].photos.length, 0);
+assert.deepEqual(folderOnlyEntries[0].folderLinks, [
+  'https://drive.google.com/drive/folders/1MGWbv7OvPva1m2xHcq2xMDJpCdNnSjTW',
+]);
+
+const dedupedIssuePhotos = extractIssueDrivePhotos({
+  decision: paftaDecision,
+  closingDocument:
+    'Kanıt: https://drive.google.com/file/d/222222222222/view https://drive.google.com/file/d/555555555555/view',
+});
+assert.deepEqual(
+  dedupedIssuePhotos.map((p) => p.fileId),
+  ['111111111111', '222222222222', '555555555555'],
 );
 
 // 9. Generic Schedule Delay & Dependency Cascade Forecast
@@ -4114,7 +4219,11 @@ assert.equal(mergedProfilePreferNewerLocal.clientCompany, 'Yeni Yerel A.Ş.');
 
 // Documents v2: code generation, revision bump history preservation, JSON & CSV export/import
 assert.equal(
-  nextDocumentCode([{ code: 'BLG-001' }, { code: 'BLG-004' }, { code: 'DOC-01' }]),
+  nextDocumentCode([
+    { code: 'BLG-001' },
+    { code: 'BLG-004' },
+    { code: 'DOC-01' },
+  ]),
   'BLG-005',
 );
 assert.equal(suggestNextRevision('Rev.01'), 'Rev.02');
@@ -4143,9 +4252,15 @@ const revBumpPatch = buildRevisionBumpPatch({
 assert.equal(revBumpPatch.revision, 'Rev.02');
 assert.equal(revBumpPatch.status, 'Uygulamada');
 assert.equal(revBumpPatch.fileName, 'mimari_rev02.pdf');
-assert.ok(revBumpPatch.note?.includes('Rev.01 → Rev.02: Şaft ölçüsü güncellendi'));
+assert.ok(
+  revBumpPatch.note?.includes('Rev.01 → Rev.02: Şaft ölçüsü güncellendi'),
+);
 assert.ok(revBumpPatch.note?.includes('Önceki Dosya: mimari_rev01.pdf'));
-assert.ok(revBumpPatch.note?.includes('https://drive.google.com/file/d/oldRev1FileId/view'));
+assert.ok(
+  revBumpPatch.note?.includes(
+    'https://drive.google.com/file/d/oldRev1FileId/view',
+  ),
+);
 assert.ok(revBumpPatch.note?.includes('İlk onaylı set'));
 
 const sampleDocsForExport = [
@@ -4199,7 +4314,9 @@ const customWhiteLabel = resolveWhiteLabelMetadata({
 });
 assert.equal(customWhiteLabel.appName, 'Örnek Tesis & Fabrika Portalı');
 assert.equal(customWhiteLabel.appShortName, 'Örnek Saha');
-assert.ok(customWhiteLabel.description.includes('Örnek Tesis & Fabrika Portalı'));
+assert.ok(
+  customWhiteLabel.description.includes('Örnek Tesis & Fabrika Portalı'),
+);
 
 const rawIndexHtml = await fs.readFile(
   path.resolve(import.meta.dirname, '..', 'index.html'),
@@ -4252,7 +4369,8 @@ const customHero = resolveHeroCopy(
   {
     heroEyebrow: 'SAHA YÖNETİM PORTALI',
     heroTitle: 'Yeni Üretim Kampüsü — Saha Takip Merkezi',
-    heroSubtitle: 'Canlı iş programı, mahal teslimleri ve belge revizyonları tek ekranda.',
+    heroSubtitle:
+      'Canlı iş programı, mahal teslimleri ve belge revizyonları tek ekranda.',
   },
   { projectName: 'Örnek Tesis', hasActivePackage: true },
 );
@@ -4300,7 +4418,11 @@ const builtAssignees = buildAssigneeOptions({
   ],
   roleAssignments: [
     { email: 'pm@example.com', role: 'project_manager', label: 'Ayşe Yılmaz' },
-    { email: 'elektrik@example.com', role: 'site_coordinator', label: 'Mehmet Demir' },
+    {
+      email: 'elektrik@example.com',
+      role: 'site_coordinator',
+      label: 'Mehmet Demir',
+    },
   ],
   subcontractors: [
     {
@@ -4325,9 +4447,18 @@ assert.equal(builtAssignees[2].value, 'Mehmet Demir');
 assert.equal(builtAssignees[3].group, 'subcontractor');
 assert.equal(builtAssignees[3].value, 'Ali Kaya (Örnek Mekanik Ltd.)');
 
-assert.equal(findMatchingAssigneeValue('ayşe yılmaz', builtAssignees), 'Ayşe Yılmaz');
-assert.equal(findMatchingAssigneeValue('pm@example.com', builtAssignees), 'Ayşe Yılmaz');
-assert.equal(findMatchingAssigneeValue('İnce İşler Şefi', builtAssignees), null);
+assert.equal(
+  findMatchingAssigneeValue('ayşe yılmaz', builtAssignees),
+  'Ayşe Yılmaz',
+);
+assert.equal(
+  findMatchingAssigneeValue('pm@example.com', builtAssignees),
+  'Ayşe Yılmaz',
+);
+assert.equal(
+  findMatchingAssigneeValue('İnce İşler Şefi', builtAssignees),
+  null,
+);
 
 const demoAssignees = buildAssigneeOptions({
   editors: [],
@@ -4406,9 +4537,18 @@ assert.equal(hasAnyWritePermission(tamperedViewer, false, 'viewer'), false);
 // Subcontractor default profile hides procurement, reports, admin; edits rooms & coordination
 const subDefaults = defaultModulesForAccessLevel('subcontractor');
 assert.equal(canReadModule(subDefaults, 'drawings', false), true);
-assert.equal(canWriteModule(subDefaults, 'drawings', false, 'subcontractor'), false);
-assert.equal(canWriteModule(subDefaults, 'rooms', false, 'subcontractor'), true);
-assert.equal(canWriteModule(subDefaults, 'coordination', false, 'subcontractor'), true);
+assert.equal(
+  canWriteModule(subDefaults, 'drawings', false, 'subcontractor'),
+  false,
+);
+assert.equal(
+  canWriteModule(subDefaults, 'rooms', false, 'subcontractor'),
+  true,
+);
+assert.equal(
+  canWriteModule(subDefaults, 'coordination', false, 'subcontractor'),
+  true,
+);
 assert.equal(canReadModule(subDefaults, 'procurement', false), false);
 assert.equal(canReadModule(subDefaults, 'reports', false), false);
 assert.equal(canReadModule(subDefaults, 'admin', false), false);
@@ -4445,9 +4585,15 @@ const roomsOnlyModules = normalizeModulePermissions(
 assert.equal(firstReadableView(roomsOnlyModules, false), 'rooms');
 
 // Custom profile normalization & slugify
-const customId1 = slugifyProfileId('Mekanik Taşeron', new Set(['admin', 'editor']));
+const customId1 = slugifyProfileId(
+  'Mekanik Taşeron',
+  new Set(['admin', 'editor']),
+);
 assert.equal(customId1, 'mekanik-taseron');
-const customId2 = slugifyProfileId('Mekanik Taşeron', new Set(['mekanik-taseron']));
+const customId2 = slugifyProfileId(
+  'Mekanik Taşeron',
+  new Set(['mekanik-taseron']),
+);
 assert.equal(customId2, 'mekanik-taseron-2');
 
 const normalizedProfiles = normalizePermissionProfiles([
@@ -4497,7 +4643,9 @@ const rbacMigrationSql = await fs.readFile(
 );
 for (const sqlDoc of [schemaSql, rbacMigrationSql]) {
   assert.ok(sqlDoc.includes('public.is_project_member()'));
-  assert.ok(sqlDoc.includes('public.effective_module_permission(p_module text)'));
+  assert.ok(
+    sqlDoc.includes('public.effective_module_permission(p_module text)'),
+  );
   assert.ok(sqlDoc.includes('public.can_read_module(p_module text)'));
   assert.ok(sqlDoc.includes('public.can_write_module(p_module text)'));
   assert.ok(sqlDoc.includes("'permission_profiles'"));
@@ -4599,8 +4747,12 @@ const extractedRefs = extractChatEntityRefs(
   },
 );
 assert.equal(extractedRefs.length, 2);
-assert.ok(extractedRefs.some((r) => r.type === 'kanban' && r.code === 'ACL-001'));
-assert.ok(extractedRefs.some((r) => r.type === 'room' && r.code === 'PRJ/101/001'));
+assert.ok(
+  extractedRefs.some((r) => r.type === 'kanban' && r.code === 'ACL-001'),
+);
+assert.ok(
+  extractedRefs.some((r) => r.type === 'room' && r.code === 'PRJ/101/001'),
+);
 
 // Broadcast mirror marks aiStatus='ignored' so AI never double-counts announcements
 const demoChat = createDemoChatState('PROJE-001');
@@ -4610,7 +4762,10 @@ const broadcastMirrors = demoChat.messages.filter(
 );
 assert.equal(broadcastMirrors.length, 5);
 assert.ok(broadcastMirrors.every((m) => m.aiStatus === 'ignored'));
-const manualMirror = buildBroadcastMirrorMessage(demoChat.messages[0], chKoord.id);
+const manualMirror = buildBroadcastMirrorMessage(
+  demoChat.messages[0],
+  chKoord.id,
+);
 assert.equal(manualMirror.messageType, 'broadcast');
 assert.equal(manualMirror.aiStatus, 'ignored');
 assert.equal(manualMirror.broadcastFromMessageId, demoChat.messages[0].id);
@@ -4704,13 +4859,17 @@ assert.equal(isLiveAiConfigured(byokCfg, 'AIza-demo-key'), true);
 // v1.7.0 · Frontier AI provider catalog: 10 vendors + 2 gateways, auth schemes & wire formats
 assert.equal(AI_PROVIDER_ORDER.length, 12);
 assert.equal(
-  AI_PROVIDER_ORDER.filter((id) => AI_PROVIDER_CATALOG[id].group === 'frontier').length,
+  AI_PROVIDER_ORDER.filter((id) => AI_PROVIDER_CATALOG[id].group === 'frontier')
+    .length,
   10,
 );
 for (const id of AI_PROVIDER_ORDER) {
   const m = AI_PROVIDER_CATALOG[id];
   assert.ok(m.models.length > 0, `${id} has models`);
-  assert.ok(m.modelSuggestions.includes(m.defaultModel), `${id} default model listed`);
+  assert.ok(
+    m.modelSuggestions.includes(m.defaultModel),
+    `${id} default model listed`,
+  );
   assert.ok(m.authLabel.length > 0);
 }
 const anthropicReq = buildAiProviderRequest({
@@ -4754,7 +4913,8 @@ const qwenReq = buildAiProviderRequest({
   provider: 'qwen',
   model: '',
   apiKey: 'sk-q',
-  baseUrlOverride: 'https://ws-demo.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/',
+  baseUrlOverride:
+    'https://ws-demo.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/',
   systemPrompt: 's',
   userPrompt: 'u',
 });
@@ -4772,7 +4932,10 @@ const azureReq = buildAiProviderRequest({
   userPrompt: 'u',
 });
 assert.equal(azureReq.headers['api-key'], 'azkey');
-assert.equal(azureReq.url, 'https://demo.openai.azure.com/openai/v1/chat/completions');
+assert.equal(
+  azureReq.url,
+  'https://demo.openai.azure.com/openai/v1/chat/completions',
+);
 assert.throws(() =>
   buildAiProviderRequest({
     provider: 'azure_openai',
@@ -4801,19 +4964,30 @@ assert.equal(
   'Merhaba',
 );
 assert.equal(
-  extractAiProviderText('zai', { choices: [{ message: { content: ' Tamam ' } }] }),
+  extractAiProviderText('zai', {
+    choices: [{ message: { content: ' Tamam ' } }],
+  }),
   'Tamam',
 );
-const legacyProviderCfg = normalizeAiChatConfig({ provider: 'moonshot', mode: 'direct_byok' });
+const legacyProviderCfg = normalizeAiChatConfig({
+  provider: 'moonshot',
+  mode: 'direct_byok',
+});
 assert.equal(legacyProviderCfg.provider, 'moonshot');
 assert.equal(legacyProviderCfg.model, 'kimi-k3.1-pro');
-assert.equal(normalizeAiChatConfig({ provider: 'unknown-vendor' }).provider, 'gemini');
+assert.equal(
+  normalizeAiChatConfig({ provider: 'unknown-vendor' }).provider,
+  'gemini',
+);
 const aiTriageFnSource = await fs.readFile(
   path.join(root, 'supabase/functions/ai-chat-triage/index.ts'),
   'utf8',
 );
 for (const id of AI_PROVIDER_ORDER) {
-  assert.ok(aiTriageFnSource.includes(`${id}: {`), `edge function supports ${id}`);
+  assert.ok(
+    aiTriageFnSource.includes(`${id}: {`),
+    `edge function supports ${id}`,
+  );
 }
 
 // SQL Schema & v1.5.0 Chat/AI migration integrity
@@ -4839,10 +5013,7 @@ assert.equal(DEFAULT_CHAT_NOTIFICATION_PREFS.webPushActive, false);
 
 // Standard RFC 4648 base64url decode without padding (with '-' and '_')
 const sampleVapidBytes = urlBase64ToUint8Array('SGVsbG8td29ybGRfMTIz');
-assert.equal(
-  Buffer.from(sampleVapidBytes).toString('utf8'),
-  'Hello-world_123',
-);
+assert.equal(Buffer.from(sampleVapidBytes).toString('utf8'), 'Hello-world_123');
 
 const pushCfg = normalizeAiChatConfig({
   webPushEnabled: true,
@@ -4863,13 +5034,19 @@ const pushMigrationSql = await fs.readFile(
 for (const sqlDoc of [schemaSql, pushMigrationSql]) {
   assert.ok(sqlDoc.includes('public.push_subscriptions'));
   assert.ok(
-    sqlDoc.toLowerCase().includes('alter table public.chat_messages replica identity full'),
+    sqlDoc
+      .toLowerCase()
+      .includes('alter table public.chat_messages replica identity full'),
   );
   assert.ok(
-    sqlDoc.toLowerCase().includes('alter table public.chat_channels replica identity full'),
+    sqlDoc
+      .toLowerCase()
+      .includes('alter table public.chat_channels replica identity full'),
   );
   assert.ok(
-    sqlDoc.includes("lower(user_email) = lower(coalesce(auth.jwt()->>'email', ''))"),
+    sqlDoc.includes(
+      "lower(user_email) = lower(coalesce(auth.jwt()->>'email', ''))",
+    ),
   );
   assert.ok(
     sqlDoc.includes(
@@ -4895,7 +5072,6 @@ assert.ok(pushFnSource.includes('broadcast_from_message_id'));
 assert.ok(pushFnSource.includes('testOnly'));
 assert.ok(pushFnSource.includes('status === 404 || status === 410'));
 
-
 // ---------------------------------------------------------------------
 // v1.8.0 · Message edit / delete windows (author: delete 15 s, edit 60 s; PM/admin unlimited)
 // ---------------------------------------------------------------------
@@ -4904,15 +5080,39 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   assert.equal(CHAT_EDIT_WINDOW_MS, 60000);
   const t0 = Date.parse('2026-12-17T10:00:00.000Z');
   const baseMsg = {
-    id: 'm-1', channelId: 'ch-1', parentMessageId: null, broadcastFromMessageId: null,
-    authorEmail: 'Saha@Ornek.test', authorName: 'Saha', authorRole: '', authorCompany: '',
-    body: 'ilk metin', messageType: 'text', attachments: [], entityRefs: [], parsedManpower: null,
-    aiStatus: 'unprocessed', aiRunId: null, aiAppliedRefs: [], createdAt: new Date(t0).toISOString(),
+    id: 'm-1',
+    channelId: 'ch-1',
+    parentMessageId: null,
+    broadcastFromMessageId: null,
+    authorEmail: 'Saha@Ornek.test',
+    authorName: 'Saha',
+    authorRole: '',
+    authorCompany: '',
+    body: 'ilk metin',
+    messageType: 'text',
+    attachments: [],
+    entityRefs: [],
+    parsedManpower: null,
+    aiStatus: 'unprocessed',
+    aiRunId: null,
+    aiAppliedRefs: [],
+    createdAt: new Date(t0).toISOString(),
   };
-  const author = { email: 'saha@ornek.test', isAdmin: false, accessLevel: 'editor', permissionProfileId: 'editor', chatModuleLevel: 'edit' };
+  const author = {
+    email: 'saha@ornek.test',
+    isAdmin: false,
+    accessLevel: 'editor',
+    permissionProfileId: 'editor',
+    chatModuleLevel: 'edit',
+  };
   const other = { ...author, email: 'diger@ornek.test' };
   const pm = { ...other, email: 'pm@ornek.test', isModerator: true };
-  const admin = { ...other, email: 'admin@ornek.test', isAdmin: true, accessLevel: 'admin' };
+  const admin = {
+    ...other,
+    email: 'admin@ornek.test',
+    isAdmin: true,
+    accessLevel: 'admin',
+  };
 
   let p = getChatMessageActionPolicy(baseMsg, author, t0 + 5000);
   assert.ok(p.canEdit && p.canDelete);
@@ -4922,34 +5122,86 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   assert.ok(p.canEdit && !p.canDelete, '20 s: edit only');
   p = getChatMessageActionPolicy(baseMsg, author, t0 + 61000);
   assert.ok(!p.canEdit && !p.canDelete, '61 s: nothing');
-  assert.ok(!getChatMessageActionPolicy(baseMsg, other, t0 + 1000).canEdit, 'non-author blocked');
-  assert.ok(!getChatMessageActionPolicy(baseMsg, { ...author, chatModuleLevel: 'view' }, t0).canEdit);
+  assert.ok(
+    !getChatMessageActionPolicy(baseMsg, other, t0 + 1000).canEdit,
+    'non-author blocked',
+  );
+  assert.ok(
+    !getChatMessageActionPolicy(
+      baseMsg,
+      { ...author, chatModuleLevel: 'view' },
+      t0,
+    ).canEdit,
+  );
   for (const mod of [pm, admin]) {
     const mp = getChatMessageActionPolicy(baseMsg, mod, t0 + 86400000);
-    assert.ok(mp.canEdit && mp.canDelete && mp.editRemainingMs === null && mp.isModeratorAction);
+    assert.ok(
+      mp.canEdit &&
+        mp.canDelete &&
+        mp.editRemainingMs === null &&
+        mp.isModeratorAction,
+    );
   }
-  assert.ok(!getChatMessageActionPolicy({ ...baseMsg, deletedAt: 'x' }, admin, t0).canEdit);
-  assert.ok(!getChatMessageActionPolicy({ ...baseMsg, messageType: 'broadcast', broadcastFromMessageId: 'm-0' }, author, t0).canDelete);
+  assert.ok(
+    !getChatMessageActionPolicy({ ...baseMsg, deletedAt: 'x' }, admin, t0)
+      .canEdit,
+  );
+  assert.ok(
+    !getChatMessageActionPolicy(
+      { ...baseMsg, messageType: 'broadcast', broadcastFromMessageId: 'm-0' },
+      author,
+      t0,
+    ).canDelete,
+  );
 
   const mirror = buildBroadcastMirrorMessage(baseMsg, 'ch-2');
-  const edited = applyChatMessageEdit([baseMsg, mirror], 'm-1', '  yeni metin ', 'PM@ornek.test', '2026-12-17T10:00:30.000Z');
+  const edited = applyChatMessageEdit(
+    [baseMsg, mirror],
+    'm-1',
+    '  yeni metin ',
+    'PM@ornek.test',
+    '2026-12-17T10:00:30.000Z',
+  );
   assert.equal(edited[0].body, 'yeni metin');
   assert.equal(edited[0].editHistory.length, 1);
   assert.equal(edited[0].editHistory[0].body, 'ilk metin');
   assert.equal(edited[0].editHistory[0].editedBy, 'pm@ornek.test');
   assert.equal(edited[1].body, 'yeni metin', 'broadcast mirror follows edit');
-  assert.equal(applyChatMessageEdit(edited, 'm-1', '   ', 'x', 'y'), edited, 'empty edit ignored');
-  const deleted = applyChatMessageSoftDelete(edited, 'm-1', 'saha@ornek.test', '2026-12-17T10:00:40.000Z');
+  assert.equal(
+    applyChatMessageEdit(edited, 'm-1', '   ', 'x', 'y'),
+    edited,
+    'empty edit ignored',
+  );
+  const deleted = applyChatMessageSoftDelete(
+    edited,
+    'm-1',
+    'saha@ornek.test',
+    '2026-12-17T10:00:40.000Z',
+  );
   assert.equal(deleted.length, 2, 'soft delete keeps rows');
-  assert.ok(deleted.every((m) => m.deletedAt && m.deletedByEmail === 'saha@ornek.test'));
+  assert.ok(
+    deleted.every((m) => m.deletedAt && m.deletedByEmail === 'saha@ornek.test'),
+  );
   assert.equal(formatChatCountdown(9100), '10 sn');
   assert.equal(formatChatCountdown(60000), '1 dk');
 
-  const editSql = await fs.readFile(new URL('../supabase/migrations/20261217c_chat_message_edit_delete_windows.sql', import.meta.url), 'utf8');
-  const schemaSql = await fs.readFile(new URL('../supabase/schema.sql', import.meta.url), 'utf8');
+  const editSql = await fs.readFile(
+    new URL(
+      '../supabase/migrations/20261217c_chat_message_edit_delete_windows.sql',
+      import.meta.url,
+    ),
+    'utf8',
+  );
+  const schemaSql = await fs.readFile(
+    new URL('../supabase/schema.sql', import.meta.url),
+    'utf8',
+  );
   for (const src of [editSql, schemaSql]) {
     assert.ok(src.includes('guard_chat_message_edit_delete'));
-    assert.ok(src.includes("interval '18 seconds'") && src.includes("interval '63 seconds'"));
+    assert.ok(
+      src.includes("interval '18 seconds'") &&
+        src.includes("interval '63 seconds'"),
+    );
     assert.ok(src.includes("discipline_role = 'project_manager'"));
     assert.ok(src.includes('propagate_broadcast_chat_message_change'));
   }
@@ -4967,7 +5219,9 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
     dueDate: null,
     status: 'Açık',
     closingNote: '',
-    notes: ['[21.12.2026 · Enes Kaan Karabay]: Duvar sağa kaydırılacak, 2m derinlik bırakılacak'],
+    notes: [
+      '[21.12.2026 · Enes Kaan Karabay]: Duvar sağa kaydırılacak, 2m derinlik bırakılacak',
+    ],
     createdAt: '2026-12-21',
     linkedKanbanCode: 'SH-077',
   };
@@ -4979,7 +5233,8 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
     dueDate: null,
     status: 'Açık',
     source: '1. Kat | Normal | todo | Mahal Punch [101-05#punch-101-05-1]',
-    decision: '[21.12.2026 · Enes Kaan Karabay]: Mahal Faz 3 eksik kaydından açıldı.',
+    decision:
+      '[21.12.2026 · Enes Kaan Karabay]: Mahal Faz 3 eksik kaydından açıldı.',
     closingDocument: '',
   };
 
@@ -4992,9 +5247,14 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
     actorName: 'Enes Kaan Karabay',
     dateStr: '21.12.2026',
   });
-  assert.ok(kanbanPatch && kanbanPatch.decision, 'Punch follow-up note should patch Kanban decision');
   assert.ok(
-    kanbanPatch.decision.includes('101-05 mahal notu: Duvar sağa kaydırılacak, 2m derinlik bırakılacak'),
+    kanbanPatch && kanbanPatch.decision,
+    'Punch follow-up note should patch Kanban decision',
+  );
+  assert.ok(
+    kanbanPatch.decision.includes(
+      '101-05 mahal notu: Duvar sağa kaydırılacak, 2m derinlik bırakılacak',
+    ),
   );
 
   // 2) Deduplication: re-syncing same note produces null
@@ -5006,7 +5266,11 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
     actorName: 'Enes Kaan Karabay',
     dateStr: '21.12.2026',
   });
-  assert.equal(dupKanbanPatch, null, 'Duplicate punch note should not re-append to Kanban');
+  assert.equal(
+    dupKanbanPatch,
+    null,
+    'Duplicate punch note should not re-append to Kanban',
+  );
 
   // 3) Kanban -> Punch note sync (even when closingNote is already non-empty)
   const punchWithClosing = { ...samplePunch, closingNote: 'İlk kapanış notu' };
@@ -5016,16 +5280,26 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
     patch: { decision: updatedDecision },
     punch: punchWithClosing,
   });
-  assert.ok(punchPatch && Array.isArray(punchPatch.notes), 'Kanban note should sync back to punch.notes');
+  assert.ok(
+    punchPatch && Array.isArray(punchPatch.notes),
+    'Kanban note should sync back to punch.notes',
+  );
   assert.equal(punchPatch.notes.length, 2);
-  assert.ok(punchPatch.notes[1].includes('İmalat tamamlandı, elektrik tavası kurtarıldı'));
+  assert.ok(
+    punchPatch.notes[1].includes(
+      'İmalat tamamlandı, elektrik tavası kurtarıldı',
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------
 // v1.9.0 · Non-Google Email OTP helpers
 // ---------------------------------------------------------------------
 {
-  assert.equal(normalizeAuthEmail('  Ali.Veli@Firma.COM '), 'ali.veli@firma.com');
+  assert.equal(
+    normalizeAuthEmail('  Ali.Veli@Firma.COM '),
+    'ali.veli@firma.com',
+  );
   assert.ok(isValidAuthEmail('ali@firma.com'));
   assert.ok(isValidAuthEmail('ekip@outlook.com'));
   assert.ok(!isValidAuthEmail('gecersiz'));
@@ -5144,8 +5418,16 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
         if (matrix[a][b]) trVer |= 1 << i;
         if (matrix[b][a]) blVer |= 1 << i;
       }
-      assert.equal(trVer, expectedVer, `Top-right version info bad for V${spec.v}`);
-      assert.equal(blVer, expectedVer, `Bottom-left version info bad for V${spec.v}`);
+      assert.equal(
+        trVer,
+        expectedVer,
+        `Top-right version info bad for V${spec.v}`,
+      );
+      assert.equal(
+        blVer,
+        expectedVer,
+        `Bottom-left version info bad for V${spec.v}`,
+      );
     }
 
     // Build reserved map
@@ -5463,7 +5745,10 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
 // ---------------------------------------------------------------------
 {
   // 1. Scale denominator extraction
-  assert.equal(extractScaleDenominatorFromText('Scale: 1 : 100  Status: S-04'), 100);
+  assert.equal(
+    extractScaleDenominatorFromText('Scale: 1 : 100  Status: S-04'),
+    100,
+  );
   assert.equal(extractScaleDenominatorFromText('ÖLÇEK 1/50 · Rev 02'), 50);
   assert.equal(extractScaleDenominatorFromText('Plan 1:200 · 16.12.2026'), 200);
   assert.equal(
@@ -5583,21 +5868,32 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
 
   const ortho45 = applyOrthoSnap(
     { xPercent: 20, yPercent: 20 },
-    { xPercent: 20 + 5 / a1Scale.metersPerPercentX, yPercent: 20 + 4.8 / a1Scale.metersPerPercentY },
+    {
+      xPercent: 20 + 5 / a1Scale.metersPerPercentX,
+      yPercent: 20 + 4.8 / a1Scale.metersPerPercentY,
+    },
     a1Scale.metersPerPercentX,
     a1Scale.metersPerPercentY,
     45,
   );
   const dxM45 = (ortho45.xPercent - 20) * a1Scale.metersPerPercentX;
   const dyM45 = (ortho45.yPercent - 20) * a1Scale.metersPerPercentY;
-  assert.ok(Math.abs(dxM45 - dyM45) < 1e-6, '45° ortho snap must be physically isotropic');
+  assert.ok(
+    Math.abs(dxM45 - dyM45) < 1e-6,
+    '45° ortho snap must be physically isotropic',
+  );
 
   // 6. Vector vertex snap
   const vertices = [
     { xPercent: 25.12, yPercent: 30.45 },
     { xPercent: 60.0, yPercent: 70.0 },
   ];
-  const hit = findNearestVectorVertex({ xPercent: 25.3, yPercent: 30.5 }, vertices, 0.5, 0.5);
+  const hit = findNearestVectorVertex(
+    { xPercent: 25.3, yPercent: 30.5 },
+    vertices,
+    0.5,
+    0.5,
+  );
   assert.deepEqual(hit, { xPercent: 25.12, yPercent: 30.45 });
   assert.equal(
     findNearestVectorVertex({ xPercent: 40, yPercent: 40 }, vertices, 0.5, 0.5),
@@ -5666,7 +5962,10 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   assert.equal(parsed.sheets[0]?.pdfHeightMm, 594);
   assert.equal(parsed.sheets[0]?.scaleDenominator, 100);
   assert.equal(parsed.sheets[0]?.calibratedMetersPerPercentX, 0.841);
-  assert.equal(parsed.sheets[0]?.revisions[0]?.pdfStoragePath, 'uploads/MIM-101-01/C01.pdf');
+  assert.equal(
+    parsed.sheets[0]?.revisions[0]?.pdfStoragePath,
+    'uploads/MIM-101-01/C01.pdf',
+  );
 
   // Scale detection via PDF text extractor
   const extractedWithScale = extractMetadataAndHotspotsFromPdfTextItems(

@@ -227,10 +227,7 @@ import {
   mergeProjectDrawings,
   mergeRoomHandoverConflict,
 } from '@/lib/state-merge';
-import {
-  mergeDocumentLists,
-  type DocumentPatch,
-} from '@/lib/documents-ops';
+import { mergeDocumentLists, type DocumentPatch } from '@/lib/documents-ops';
 import {
   loadLocalAiChatConfig,
   normalizeAiChatConfig,
@@ -1769,7 +1766,10 @@ export default function Home() {
           channelId: latest.channelId,
           onFallbackClick: () => {
             if (chSlug) setDeepLinkChatChannelSlug(chSlug);
-            if (typeof window !== 'undefined' && activeViewRef.current !== 'chat') {
+            if (
+              typeof window !== 'undefined' &&
+              activeViewRef.current !== 'chat'
+            ) {
               window.history.pushState(
                 { santiyeEntry: true, santiyeView: 'chat' },
                 '',
@@ -1946,7 +1946,9 @@ export default function Home() {
         const updated = {
           ...prev,
           webPushActive: nextPushActive,
-          browserAlertsEnabled: nextPushActive ? true : prev.browserAlertsEnabled,
+          browserAlertsEnabled: nextPushActive
+            ? true
+            : prev.browserAlertsEnabled,
         };
         saveChatNotificationPrefs(updated);
         return updated;
@@ -2321,7 +2323,9 @@ export default function Home() {
 
   async function handleSaveProjectProfile(next: ProjectProfile) {
     if (isCurrentProjectLive && !canWrite('admin')) {
-      throw new Error('Proje künyesini güncellemek için Künye düzenleme yetkisi gerekir.');
+      throw new Error(
+        'Proje künyesini güncellemek için Künye düzenleme yetkisi gerekir.',
+      );
     }
     const stamped: ProjectProfile = {
       ...next,
@@ -2330,7 +2334,12 @@ export default function Home() {
     projectProfileRef.current = stamped;
     setProjectProfile(stamped);
     saveLocalProjectProfile(stamped, activeProject.code);
-    if (isCurrentProjectLive && liveWorkspace && canWrite('admin') && isOnline) {
+    if (
+      isCurrentProjectLive &&
+      liveWorkspace &&
+      canWrite('admin') &&
+      isOnline
+    ) {
       setLiveStatus('saving');
       try {
         await upsertLiveProjectAppState(
@@ -2360,7 +2369,9 @@ export default function Home() {
           };
         }
         setLiveStatus('connected');
-        setNotice('Proje künyesi ve alt yüklenici bilgileri Supabase’e kaydedildi.');
+        setNotice(
+          'Proje künyesi ve alt yüklenici bilgileri Supabase’e kaydedildi.',
+        );
       } catch (error) {
         setLiveStatus('error');
         const msg =
@@ -2377,7 +2388,9 @@ export default function Home() {
 
   async function handleSaveRoleLockConfig(next: RoleLockConfig) {
     if (isCurrentProjectLive && !liveIsAdmin) {
-      throw new Error('4-Disiplin onay kilidini değiştirmek için yönetici yetkisi gerekir.');
+      throw new Error(
+        '4-Disiplin onay kilidini değiştirmek için yönetici yetkisi gerekir.',
+      );
     }
     setRoleLockConfig(next);
     saveRoleLockConfig(next);
@@ -2515,10 +2528,7 @@ export default function Home() {
     }
   }
 
-  async function handleCreateDocument(
-    doc: DocumentImport,
-    driveUrl?: string,
-  ) {
+  async function handleCreateDocument(doc: DocumentImport, driveUrl?: string) {
     const cleanDoc: DocumentImport = {
       ...doc,
       code: doc.code.trim().toUpperCase(),
@@ -2621,7 +2631,9 @@ export default function Home() {
       try {
         await updateLiveDocument(liveWorkspace.projectId, code, patch);
         setActivePackage((current) =>
-          current ? { ...current, documents: applyPatch(current.documents) } : current,
+          current
+            ? { ...current, documents: applyPatch(current.documents) }
+            : current,
         );
         if (driveUrl?.trim()) {
           await handleSaveDocDriveLinks({
@@ -2640,7 +2652,9 @@ export default function Home() {
 
     if (activePackage) {
       setActivePackage((current) =>
-        current ? { ...current, documents: applyPatch(current.documents) } : current,
+        current
+          ? { ...current, documents: applyPatch(current.documents) }
+          : current,
       );
     } else {
       setDemoDocumentsState(applyPatch);
@@ -4272,15 +4286,18 @@ export default function Home() {
 
   const chatActorAccess: ChatActorAccess = useMemo(
     () => ({
-      email: (liveSession?.user.email ?? 'yonetici@ornekproje.local').toLowerCase(),
+      email: (
+        liveSession?.user.email ?? 'yonetici@ornekproje.local'
+      ).toLowerCase(),
       isAdmin: !isCurrentProjectLive || liveIsAdmin,
       accessLevel: isCurrentProjectLive ? myAccessLevel : 'admin',
       permissionProfileId: isCurrentProjectLive
-        ? myEditorProfile?.permissionProfileId ?? myAccessLevel
+        ? (myEditorProfile?.permissionProfileId ?? myAccessLevel)
         : 'admin',
       chatModuleLevel: !isCurrentProjectLive
         ? 'edit'
-        : chatActorModules.chat ?? (myAccessLevel === 'viewer' ? 'view' : 'edit'),
+        : (chatActorModules.chat ??
+          (myAccessLevel === 'viewer' ? 'view' : 'edit')),
       isModerator:
         !isCurrentProjectLive ||
         liveIsAdmin ||
@@ -4354,11 +4371,11 @@ export default function Home() {
     if (pushBusy) return;
     const webPushReady = Boolean(
       isCurrentProjectLive &&
-        liveWorkspace &&
-        liveSession?.user.email &&
-        aiChatConfig.webPushEnabled &&
-        aiChatConfig.webPushVapidPublicKey.trim() &&
-        isWebPushSupported(),
+      liveWorkspace &&
+      liveSession?.user.email &&
+      aiChatConfig.webPushEnabled &&
+      aiChatConfig.webPushVapidPublicKey.trim() &&
+      isWebPushSupported(),
     );
 
     // If alerts are already on (and either push is already active or push is not configured), turn off cleanly
@@ -4546,9 +4563,14 @@ export default function Home() {
     channel: Omit<ChatChannel, 'id'> & { id?: string },
   ) {
     if (isCurrentProjectLive && liveWorkspace && chatTableReady && isOnline) {
-      const saved = await upsertLiveChatChannel(liveWorkspace.projectId, channel);
+      const saved = await upsertLiveChatChannel(
+        liveWorkspace.projectId,
+        channel,
+      );
       setChatChannels((prev) => {
-        const exists = prev.some((c) => c.id === saved.id || c.slug === saved.slug);
+        const exists = prev.some(
+          (c) => c.id === saved.id || c.slug === saved.slug,
+        );
         return exists
           ? prev.map((c) =>
               c.id === saved.id || c.slug === saved.slug ? saved : c,
@@ -4558,7 +4580,8 @@ export default function Home() {
       setNotice(`"#${saved.slug}" kanalı Supabase bulutuna kaydedildi.`);
       return;
     }
-    const localId = channel.id || createLocalChatId(`local-channel-${channel.slug}`);
+    const localId =
+      channel.id || createLocalChatId(`local-channel-${channel.slug}`);
     const nextChannel: ChatChannel = { ...channel, id: localId };
     setChatChannels((prev) => {
       const exists = prev.some(
@@ -4601,7 +4624,13 @@ export default function Home() {
         ).catch(() => undefined);
       }
     },
-    [isCurrentProjectLive, liveWorkspace, chatTableReady, liveSession, isOnline],
+    [
+      isCurrentProjectLive,
+      liveWorkspace,
+      chatTableReady,
+      liveSession,
+      isOnline,
+    ],
   );
 
   async function handleSendChatMessage(input: {
@@ -4830,7 +4859,9 @@ export default function Home() {
       status: 'Açık',
       decision: appendIssueNote(
         '',
-        drivePhotoLinks ? `${input.note}\nFotoğraf: ${drivePhotoLinks}` : input.note,
+        drivePhotoLinks
+          ? `${input.note}\nFotoğraf: ${drivePhotoLinks}`
+          : input.note,
         currentActorName,
       ),
       closingDocument: drivePhotoLinks,
@@ -4870,7 +4901,8 @@ export default function Home() {
     sourceMessageId: string;
   }) {
     const targetRoom = activeRooms.find(
-      (r) => r.code.trim().toUpperCase() === input.roomCode.trim().toUpperCase(),
+      (r) =>
+        r.code.trim().toUpperCase() === input.roomCode.trim().toUpperCase(),
     );
     if (!targetRoom) {
       throw new Error(`Mahal bulunamadı: ${input.roomCode}`);
@@ -7043,6 +7075,7 @@ export default function Home() {
                   : initialDemoConfirmations
               }
               rooms={activeRooms}
+              drawingSheets={drawingSheets}
               assigneeOptions={assigneeOptions}
               projectName={activeProject.name}
               projectCode={activeProject.code}
@@ -7084,7 +7117,7 @@ export default function Home() {
               notificationPermission={notifPermission}
               webPushConfigured={Boolean(
                 aiChatConfig.webPushEnabled &&
-                  aiChatConfig.webPushVapidPublicKey.trim(),
+                aiChatConfig.webPushVapidPublicKey.trim(),
               )}
               pushBusy={pushBusy}
               onToggleNotifications={handleToggleChatNotifications}
@@ -7158,7 +7191,9 @@ export default function Home() {
               archiveBusy={archiveBusy}
               onSaveProfile={handleSaveProjectProfile}
               onSavePermissionProfiles={handleSavePermissionProfiles}
-              onSyncPermissionProfileMembers={handleSyncPermissionProfileMembers}
+              onSyncPermissionProfileMembers={
+                handleSyncPermissionProfileMembers
+              }
               onRefreshEditors={refreshAllowedEditorsList}
               onAddEditor={handleAddAllowedEditor}
               onUpdateEditorRole={handleUpdateAllowedEditorRole}
@@ -7193,7 +7228,9 @@ export default function Home() {
               aiTriageRuns={aiTriageRuns}
               chatTableReady={chatTableReady}
               supabaseAccessToken={liveSession?.access_token ?? null}
-              defaultPushFunctionUrl={defaultSupabaseFunctionUrl('send-chat-push')}
+              defaultPushFunctionUrl={defaultSupabaseFunctionUrl(
+                'send-chat-push',
+              )}
               onSaveAiChatConfig={handleSaveAiChatConfig}
               onSaveChatChannel={handleSaveChatChannel}
               onOpenChat={() => navigate('chat')}

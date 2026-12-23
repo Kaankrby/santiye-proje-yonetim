@@ -4,6 +4,7 @@ import {
   useEffect,
   useState,
   type ChangeEvent,
+  type ReactNode,
   type SyntheticEvent,
 } from 'react';
 import {
@@ -58,25 +59,40 @@ import {
   ISSUE_PRIORITIES,
   KANBAN_STAGES,
   appendIssueNote,
+  buildDriveImagePreviewUrls,
   enrichIssue,
+  extractDriveFileIdFromUrl,
+  extractIssueDrivePhotos,
+  getLatestIssueNoteSnippet,
   kanbanStageLabel,
+  parseIssueNoteEntries,
   serializeIssueSource,
   transitionIssueStage,
   type EnrichedIssue,
   type IssueDiscipline,
+  type IssueDrivePhotoRef,
   type IssueFloor,
   type IssuePriority,
   type KanbanStageId,
 } from '@/lib/field-issues';
 import type { ConfirmationImport } from '@/lib/plan-import';
+import type { ProjectDrawingSheet } from '@/lib/project-drawings';
 import {
   findLinkedPunchForConfirmation,
   findUnsyncedOpenRoomPunches,
   parsePunchLinkFromConfirmation,
 } from '@/lib/punch-kanban-sync';
-import type { RoomHandover } from '@/lib/room-handover';
+import type { FieldPhotoAttachment, RoomHandover } from '@/lib/room-handover';
 import type { LiveConfirmationPatch } from '@/lib/supabase-live';
 import { cn } from '@/lib/utils';
+
+type KanbanPhotoItem = {
+  key: string;
+  fileId: string | null;
+  driveUrl: string | null;
+  localDataUrl?: string;
+  caption?: string;
+};
 
 type BoardViewMode = 'columns' | 'swimlanes' | 'list';
 type QuickStatusFilter = 'all' | 'open' | 'critical' | 'done';
@@ -159,10 +175,429 @@ function priorityPillClass(priority: IssuePriority): string {
   return 'border-[#d6e0dd] bg-[#f3f6f5] text-[#4e635d]';
 }
 
+function registerAttachmentByFileId(
+  map: Map<string, FieldPhotoAttachment>,
+  photo: FieldPhotoAttachment | undefined,
+): void {
+  if (!photo) return;
+  const key =
+    photo.driveFileId?.trim() ||
+    extractDriveFileIdFromUrl(photo.driveUrl ?? '') ||
+    '';
+  if (!key) return;
+  const existing = map.get(key);
+  if (!existing || (!existing.dataUrl && photo.dataUrl)) {
+    map.set(key, photo);
+  }
+}
+
+function buildKanbanPhotoIndexes(
+  rooms: readonly RoomHandover[],
+  drawingSheets: readonly ProjectDrawingSheet[],
+): {
+  photoByFileId: Map<string, FieldPhotoAttachment>;
+  linkedPinPhotosByCode: Map<string, FieldPhotoAttachment[]>;
+} {
+  const photoByFileId = new Map<string, FieldPhotoAttachment>();
+  const linkedPinPhotosByCode = new Map<string, FieldPhotoAttachment[]>();
+
+  for (const room of rooms) {
+    for (const punch of room.punchList) {
+      for (const photo of punch.photos ?? []) {
+        registerAttachmentByFileId(photoByFileId, photo);
+      }
+    }
+    for (const check of room.checklist) {
+      for (const photo of check.photos ?? []) {
+        registerAttachmentByFileId(photoByFileId, photo);
+      }
+    }
+    for (const handover of room.handovers) {
+      for (const entry of handover.disciplineApprovals ?? []) {
+        for (const photo of entry.photos ?? []) {
+          registerAttachmentByFileId(photoByFileId, photo);
+        }
+      }
+      for (const note of handover.approvalNotes ?? []) {
+        for (const photo of note.photos ?? []) {
+          registerAttachmentByFileId(photoByFileId, photo);
+        }
+      }
+    }
+  }
+
+  for (const sheet of drawingSheets) {
+    for (const pin of sheet.pins ?? []) {
+      const photos = pin.photos ?? [];
+      if (!photos.length) continue;
+      for (const photo of photos) {
+        registerAttachmentByFileId(photoByFileId, photo);
+      }
+      const linkedCode = pin.linkedKanbanCode?.trim().toUpperCase();
+      if (linkedCode) {
+        const list = linkedPinPhotosByCode.get(linkedCode);
+        if (list) {
+          list.push(...photos);
+        } else {
+          linkedPinPhotosByCode.set(linkedCode, [...photos]);
+        }
+      }
+    }
+  }
+
+  return { photoByFileId, linkedPinPhotosByCode };
+}
+
+function enrichDrivePhotoRef(
+  ref: IssueDrivePhotoRef,
+  photoByFileId: Map<string, FieldPhotoAttachment>,
+  uploadedPhotoThumbs: Record<string, string>,
+): KanbanPhotoItem {
+  const matched = photoByFileId.get(ref.fileId);
+  return {
+    key: ref.fileId,
+    fileId: ref.fileId,
+    driveUrl: ref.driveUrl,
+    localDataUrl:
+      uploadedPhotoThumbs[ref.fileId] ||
+      ref.localDataUrl ||
+      matched?.dataUrl ||
+      undefined,
+    caption: ref.caption || matched?.caption || undefined,
+  };
+}
+
+function resolveAllIssuePhotos(
+  entry: EnrichedIssue,
+  rooms: readonly RoomHandover[],
+  photoByFileId: Map<string, FieldPhotoAttachment>,
+  linkedPinPhotosByCode: Map<string, FieldPhotoAttachment[]>,
+  uploadedPhotoThumbs: Record<string, string>,
+): {
+  notePhotos: KanbanPhotoItem[];
+  extraLinkedPhotos: KanbanPhotoItem[];
+  allPhotos: KanbanPhotoItem[];
+} {
+  const notePhotos = extractIssueDrivePhotos(entry.item).map((ref) =>
+    enrichDrivePhotoRef(ref, photoByFileId, uploadedPhotoThumbs),
+  );
+  const seenFileIds = new Set<string>(
+    notePhotos.map((p) => p.fileId).filter((id): id is string => Boolean(id)),
+  );
+  const seenAttachmentIds = new Set<string>();
+
+  const linkedAttachments: FieldPhotoAttachment[] = [
+    ...(linkedPinPhotosByCode.get(entry.item.code.trim().toUpperCase()) ?? []),
+    ...(findLinkedPunchForConfirmation(entry.item, rooms)?.punch.photos ?? []),
+  ];
+
+  const extraLinkedPhotos: KanbanPhotoItem[] = [];
+  for (const photo of linkedAttachments) {
+    const fileId =
+      photo.driveFileId?.trim() ||
+      extractDriveFileIdFromUrl(photo.driveUrl ?? '') ||
+      null;
+    if (fileId && seenFileIds.has(fileId)) continue;
+    if (photo.id && seenAttachmentIds.has(photo.id)) continue;
+    if (fileId) seenFileIds.add(fileId);
+    if (photo.id) seenAttachmentIds.add(photo.id);
+    extraLinkedPhotos.push({
+      key: fileId || photo.id,
+      fileId,
+      driveUrl: photo.driveUrl?.trim() || null,
+      localDataUrl:
+        (fileId ? uploadedPhotoThumbs[fileId] : '') ||
+        photo.dataUrl ||
+        undefined,
+      caption: photo.caption || undefined,
+    });
+  }
+
+  return {
+    notePhotos,
+    extraLinkedPhotos,
+    allPhotos: [...notePhotos, ...extraLinkedPhotos],
+  };
+}
+
+function DrivePhotoImg({
+  candidates,
+  alt,
+  className,
+  fallback,
+}: {
+  candidates: readonly string[];
+  alt: string;
+  className: string;
+  fallback: ReactNode;
+}) {
+  const [candidateIdx, setCandidateIdx] = useState(0);
+  const currentSrc = candidates[candidateIdx];
+  if (!currentSrc) {
+    return <>{fallback}</>;
+  }
+  return (
+    /* oxlint-disable-next-line next/no-img-element */
+    <img
+      src={currentSrc}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      referrerPolicy="no-referrer"
+      onError={() => setCandidateIdx((prev) => prev + 1)}
+      className={className}
+    />
+  );
+}
+
+type DrivePhotoTileVariant =
+  | 'card-single'
+  | 'card-grid'
+  | 'list-thumb'
+  | 'drawer-single'
+  | 'drawer-grid';
+
+function DrivePhotoTile({
+  photo,
+  variant,
+  thumbWidth,
+  extraCount = 0,
+}: {
+  photo: KanbanPhotoItem;
+  variant: DrivePhotoTileVariant;
+  thumbWidth: number;
+  extraCount?: number;
+}) {
+  const candidates: string[] = [];
+  if (photo.localDataUrl) candidates.push(photo.localDataUrl);
+  if (photo.fileId) {
+    candidates.push(...buildDriveImagePreviewUrls(photo.fileId, thumbWidth));
+  }
+  const candidatesKey = candidates.join('|');
+  const label = photo.caption?.trim() || 'Saha fotoğrafı';
+  const ariaLabel = photo.driveUrl
+    ? `${label} — Google Drive’da aç`
+    : `${label} (yerel kopya)`;
+
+  const isCompactFallback = variant === 'list-thumb' || variant === 'card-grid';
+  const fallbackNode = (
+    <div className="flex h-full w-full flex-col items-center justify-center gap-1 bg-[#edf5f1] px-2 text-center text-[#1f5c4a]">
+      <Camera className={isCompactFallback ? 'h-4 w-4' : 'h-5 w-5'} />
+      {!isCompactFallback ? (
+        <span className="text-[10px] font-bold">
+          {photo.driveUrl ? 'Drive’da Aç' : 'Fotoğraf'}
+        </span>
+      ) : null}
+    </div>
+  );
+
+  if (variant === 'drawer-single') {
+    const inner = (
+      <>
+        <div className="relative h-52 w-full overflow-hidden bg-[#e9f2ed]">
+          <DrivePhotoImg
+            key={candidatesKey}
+            candidates={candidates}
+            alt={label}
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+            fallback={fallbackNode}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-2 border-t border-[#d9e8e0] bg-white px-2.5 py-1.5 text-[11px] font-bold text-[#1f5c4a]">
+          <span className="truncate">{photo.caption || 'Saha Fotoğrafı'}</span>
+          {photo.driveUrl ? (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              <ExternalLink className="h-3 w-3 shrink-0" />
+              Drive’da Aç
+            </span>
+          ) : (
+            <span className="shrink-0 text-[10px] font-semibold text-[#5c726b]">
+              Yerel
+            </span>
+          )}
+        </div>
+      </>
+    );
+    const tileClass =
+      'group relative block overflow-hidden rounded-xl border border-[#cde0d6] bg-[#f2f7f4] transition hover:border-[#236b58]';
+    return photo.driveUrl ? (
+      <a
+        href={photo.driveUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        className={tileClass}
+      >
+        {inner}
+      </a>
+    ) : (
+      <div className={tileClass}>{inner}</div>
+    );
+  }
+
+  if (variant === 'drawer-grid') {
+    const inner = (
+      <>
+        <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#e9f2ed]">
+          <DrivePhotoImg
+            key={candidatesKey}
+            candidates={candidates}
+            alt={label}
+            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+            fallback={fallbackNode}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-1.5 border-t border-[#d9e8e0] bg-white px-2 py-1 text-[10px] font-bold text-[#1f5c4a]">
+          <span className="truncate">
+            {photo.driveUrl ? 'Drive’da Aç' : 'Yerel Kopya'}
+          </span>
+          {photo.driveUrl ? (
+            <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+          ) : null}
+        </div>
+      </>
+    );
+    const tileClass =
+      'group relative block overflow-hidden rounded-xl border border-[#cde0d6] bg-[#f2f7f4] transition hover:border-[#236b58]';
+    return photo.driveUrl ? (
+      <a
+        href={photo.driveUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        className={tileClass}
+      >
+        {inner}
+      </a>
+    ) : (
+      <div className={tileClass}>{inner}</div>
+    );
+  }
+
+  if (variant === 'list-thumb') {
+    const inner = (
+      <>
+        <DrivePhotoImg
+          key={candidatesKey}
+          candidates={candidates}
+          alt={label}
+          className="h-full w-full object-cover"
+          fallback={fallbackNode}
+        />
+        {extraCount > 0 ? (
+          <span className="absolute inset-0 flex items-center justify-center bg-[#10231e]/60 text-[10px] font-extrabold text-white">
+            +{extraCount}
+          </span>
+        ) : null}
+      </>
+    );
+    const tileClass =
+      'relative block h-11 w-11 shrink-0 overflow-hidden rounded-lg border border-[#d6e4dd] bg-[#f2f7f4] transition hover:border-[#236b58]';
+    return photo.driveUrl ? (
+      <a
+        href={photo.driveUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        className={tileClass}
+      >
+        {inner}
+      </a>
+    ) : (
+      <div className={tileClass}>{inner}</div>
+    );
+  }
+
+  if (variant === 'card-grid') {
+    const inner = (
+      <>
+        <DrivePhotoImg
+          key={candidatesKey}
+          candidates={candidates}
+          alt={label}
+          className="h-full w-full object-cover transition-transform duration-200 hover:scale-[1.03]"
+          fallback={fallbackNode}
+        />
+        {extraCount > 0 ? (
+          <span className="absolute inset-0 flex items-center justify-center bg-[#10231e]/60 text-xs font-extrabold text-white">
+            +{extraCount}
+          </span>
+        ) : photo.driveUrl ? (
+          <span className="absolute bottom-1 right-1 inline-flex h-4 w-4 items-center justify-center rounded bg-[#10231e]/75 text-white">
+            <ExternalLink className="h-2.5 w-2.5" />
+          </span>
+        ) : (
+          <span className="absolute bottom-1 right-1 rounded bg-[#10231e]/70 px-1 py-0.5 text-[8px] font-bold text-white">
+            Yerel
+          </span>
+        )}
+      </>
+    );
+    const tileClass =
+      'relative block h-20 w-full overflow-hidden rounded-lg border border-[#d6e4dd] bg-[#f2f7f4] transition hover:border-[#236b58]';
+    return photo.driveUrl ? (
+      <a
+        href={photo.driveUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        className={tileClass}
+      >
+        {inner}
+      </a>
+    ) : (
+      <div className={tileClass}>{inner}</div>
+    );
+  }
+
+  // card-single
+  const inner = (
+    <>
+      <DrivePhotoImg
+        key={candidatesKey}
+        candidates={candidates}
+        alt={label}
+        className="h-full w-full object-cover transition-transform duration-200 hover:scale-[1.02]"
+        fallback={fallbackNode}
+      />
+      <span className="absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-md bg-[#10231e]/75 px-1.5 py-0.5 text-[9px] font-bold text-white backdrop-blur-[1px]">
+        {photo.driveUrl ? (
+          <>
+            <ExternalLink className="h-2.5 w-2.5" /> Drive
+          </>
+        ) : (
+          'Yerel'
+        )}
+      </span>
+    </>
+  );
+  const tileClass =
+    'relative block h-28 w-full overflow-hidden rounded-lg border border-[#d6e4dd] bg-[#f2f7f4] transition hover:border-[#236b58]';
+  return photo.driveUrl ? (
+    <a
+      href={photo.driveUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label={ariaLabel}
+      title={ariaLabel}
+      className={tileClass}
+    >
+      {inner}
+    </a>
+  ) : (
+    <div className={tileClass}>{inner}</div>
+  );
+}
+
 export function CoordinationBoard({
   confirmations,
   catalogIssues = [],
   rooms = [],
+  drawingSheets = [],
   assigneeOptions = [],
   projectName,
   projectCode,
@@ -181,6 +616,7 @@ export function CoordinationBoard({
   confirmations: ConfirmationImport[];
   catalogIssues?: readonly ConfirmationImport[];
   rooms?: RoomHandover[];
+  drawingSheets?: ProjectDrawingSheet[];
   assigneeOptions?: readonly AssigneeOption[];
   projectName: string;
   projectCode: string;
@@ -239,6 +675,19 @@ export function CoordinationBoard({
   const [archiveError, setArchiveError] = useState('');
   const [listLimit, setListLimit] = useState(40);
   const [columnLimits, setColumnLimits] = useState<Record<string, number>>({});
+  const [uploadedPhotoThumbs, setUploadedPhotoThumbs] = useState<
+    Record<string, string>
+  >({});
+
+  function handleCachePhotoThumb(fileId: string, thumbDataUrl: string) {
+    if (!fileId || !thumbDataUrl) return;
+    setUploadedPhotoThumbs((prev) => ({ ...prev, [fileId]: thumbDataUrl }));
+  }
+
+  const { photoByFileId, linkedPinPhotosByCode } = buildKanbanPhotoIndexes(
+    rooms,
+    drawingSheets,
+  );
 
   const readOnly = isLive && !canSave;
   const driveReady = isDriveBridgeConfigured();
@@ -629,8 +1078,8 @@ export function CoordinationBoard({
               {missingCatalogItems.length} yeni konu)
             </p>
             <p className="mt-0.5 text-[11px] text-[#456a5e]">
-              Standart örnek saha ve koordinasyon maddeleri (
-              <code>ACL/SH</code>) mevcut kayıtları koruyarak eklenir.
+              Standart örnek saha ve koordinasyon maddeleri (<code>ACL/SH</code>
+              ) mevcut kayıtları koruyarak eklenir.
             </p>
             {seedError ? (
               <p
@@ -1159,6 +1608,15 @@ export function CoordinationBoard({
                       >
                         <KanbanIssueCard
                           entry={entry}
+                          photos={
+                            resolveAllIssuePhotos(
+                              entry,
+                              rooms,
+                              photoByFileId,
+                              linkedPinPhotosByCode,
+                              uploadedPhotoThumbs,
+                            ).allPhotos
+                          }
                           selected={selectedCode === entry.item.code}
                           readOnly={readOnly}
                           compact
@@ -1266,6 +1724,15 @@ export function CoordinationBoard({
                     <KanbanIssueCard
                       key={entry.item.code}
                       entry={entry}
+                      photos={
+                        resolveAllIssuePhotos(
+                          entry,
+                          rooms,
+                          photoByFileId,
+                          linkedPinPhotosByCode,
+                          uploadedPhotoThumbs,
+                        ).allPhotos
+                      }
                       selected={selectedCode === entry.item.code}
                       readOnly={readOnly}
                       showStagePill
@@ -1291,85 +1758,120 @@ export function CoordinationBoard({
             {filtered.slice(0, listLimit).map((entry) => {
               const meta = ISSUE_DISCIPLINE_META[entry.disciplineKey];
               const isSelected = selectedCode === entry.item.code;
+              const noteEntries = parseIssueNoteEntries(entry.item.decision);
+              const issuePhotos = resolveAllIssuePhotos(
+                entry,
+                rooms,
+                photoByFileId,
+                linkedPinPhotosByCode,
+                uploadedPhotoThumbs,
+              ).allPhotos;
               return (
-                <button
+                <div
                   key={entry.item.code}
-                  type="button"
-                  onClick={() => setSelectedCode(entry.item.code)}
-                  aria-label={`${entry.item.code} ${entry.item.subject} detayını aç`}
                   className={cn(
-                    'flex w-full items-start gap-3 px-4 py-3.5 text-left transition hover:bg-[#f6fbf8]',
+                    'flex w-full items-center gap-3 px-4 py-3 transition hover:bg-[#f6fbf8]',
                     isSelected && 'bg-[#eef7f2]',
                   )}
                 >
-                  <span
-                    aria-hidden="true"
-                    className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full"
-                    style={{
-                      backgroundColor: priorityAccentColor(entry.priority),
-                    }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-mono text-[11px] font-extrabold text-[#8e5d18]">
-                        {entry.item.code}
-                      </span>
-                      <span
-                        className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
-                        style={{
-                          backgroundColor: meta.bg,
-                          borderColor: meta.border,
-                          color: meta.color,
-                        }}
-                      >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCode(entry.item.code)}
+                    aria-label={`${entry.item.code} ${entry.item.subject} detayını aç`}
+                    className="flex min-w-0 flex-1 items-start gap-3 text-left"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: priorityAccentColor(entry.priority),
+                      }}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono text-[11px] font-extrabold text-[#8e5d18]">
+                          {entry.item.code}
+                        </span>
                         <span
-                          aria-hidden="true"
-                          className="h-1.5 w-1.5 rounded-full"
-                          style={{ backgroundColor: meta.dot }}
-                        />
-                        {meta.shortLabel}
-                      </span>
-                      <span className="text-[10px] font-medium text-[#556d65]">
-                        {entry.floor}
-                      </span>
-                      {entry.priority === 'Kritik' ||
-                      entry.priority === 'Yüksek' ? (
-                        <span
-                          className={cn(
-                            'rounded-full border px-1.5 py-0.5 text-[9px] font-bold',
-                            priorityPillClass(entry.priority),
-                          )}
+                          className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+                          style={{
+                            backgroundColor: meta.bg,
+                            borderColor: meta.border,
+                            color: meta.color,
+                          }}
                         >
-                          {entry.priority}
+                          <span
+                            aria-hidden="true"
+                            className="h-1.5 w-1.5 rounded-full"
+                            style={{ backgroundColor: meta.dot }}
+                          />
+                          {meta.shortLabel}
                         </span>
-                      ) : null}
-                    </div>
-                    <p
-                      className={cn(
-                        'mt-1 text-xs font-bold leading-5 text-[#203230] sm:text-[13px]',
-                        entry.stage === 'done' && 'line-through opacity-65',
-                      )}
-                    >
-                      {entry.item.subject}
-                    </p>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-[#556d65]">
-                      <span>{entry.item.owner || 'Atanacak'}</span>
-                      {entry.item.dueDate ? (
-                        <span>Termin: {formatDate(entry.item.dueDate)}</span>
-                      ) : null}
-                      {entry.notes.length > 0 ? (
-                        <span className="inline-flex items-center gap-0.5 font-semibold text-[#2b6351]">
-                          <MessageSquare className="h-2.5 w-2.5" />
-                          {entry.notes.length} not
+                        <span className="text-[10px] font-medium text-[#556d65]">
+                          {entry.floor}
                         </span>
-                      ) : null}
+                        {entry.priority === 'Kritik' ||
+                        entry.priority === 'Yüksek' ? (
+                          <span
+                            className={cn(
+                              'rounded-full border px-1.5 py-0.5 text-[9px] font-bold',
+                              priorityPillClass(entry.priority),
+                            )}
+                          >
+                            {entry.priority}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p
+                        className={cn(
+                          'mt-1 text-xs font-bold leading-5 text-[#203230] sm:text-[13px]',
+                          entry.stage === 'done' && 'line-through opacity-65',
+                        )}
+                      >
+                        {entry.item.subject}
+                      </p>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-[#556d65]">
+                        <span>{entry.item.owner || 'Atanacak'}</span>
+                        {entry.item.dueDate ? (
+                          <span>Termin: {formatDate(entry.item.dueDate)}</span>
+                        ) : null}
+                        {noteEntries.length > 0 ? (
+                          <span className="inline-flex items-center gap-0.5 font-semibold text-[#2b6351]">
+                            <MessageSquare className="h-2.5 w-2.5" />
+                            {noteEntries.length} not
+                          </span>
+                        ) : null}
+                        {issuePhotos.length > 0 ? (
+                          <span className="inline-flex items-center gap-0.5 font-semibold text-[#1f5c4a]">
+                            <Camera className="h-2.5 w-2.5" />
+                            {issuePhotos.length} foto
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
+                  </button>
                   <div className="flex shrink-0 items-center gap-2">
-                    <StatusPill label={kanbanStageLabel(entry.stage)} />
-                    <ChevronRight className="h-4 w-4 text-[#7c9089]" />
+                    {issuePhotos.length > 0 ? (
+                      <DrivePhotoTile
+                        photo={issuePhotos[0]}
+                        variant="list-thumb"
+                        thumbWidth={160}
+                        extraCount={
+                          issuePhotos.length > 1 ? issuePhotos.length - 1 : 0
+                        }
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCode(entry.item.code)}
+                      aria-label={`${entry.item.code} detayını aç`}
+                      className="flex shrink-0 items-center gap-2 rounded-lg py-1 pl-1"
+                    >
+                      <StatusPill label={kanbanStageLabel(entry.stage)} />
+                      <ChevronRight className="h-4 w-4 text-[#7c9089]" />
+                    </button>
                   </div>
-                </button>
+                </div>
               );
             })}
           </div>
@@ -1393,6 +1895,20 @@ export function CoordinationBoard({
         key={selectedEntry?.item.code ?? 'closed'}
         entry={selectedEntry}
         rooms={rooms}
+        photoByFileId={photoByFileId}
+        uploadedPhotoThumbs={uploadedPhotoThumbs}
+        extraLinkedPhotos={
+          selectedEntry
+            ? resolveAllIssuePhotos(
+                selectedEntry,
+                rooms,
+                photoByFileId,
+                linkedPinPhotosByCode,
+                uploadedPhotoThumbs,
+              ).extraLinkedPhotos
+            : []
+        }
+        onCachePhotoThumb={handleCachePhotoThumb}
         assigneeOptions={assigneeOptions}
         readOnly={readOnly}
         actorLabel={actorLabel}
@@ -1431,6 +1947,7 @@ export function CoordinationBoard({
 
 function KanbanIssueCard({
   entry,
+  photos = [],
   selected,
   readOnly,
   compact = false,
@@ -1440,6 +1957,7 @@ function KanbanIssueCard({
   onStepStage,
 }: {
   entry: EnrichedIssue;
+  photos?: KanbanPhotoItem[];
   selected: boolean;
   readOnly: boolean;
   compact?: boolean;
@@ -1448,10 +1966,12 @@ function KanbanIssueCard({
   onOpen: () => void;
   onStepStage: (direction: -1 | 1) => void;
 }) {
-  const { item, disciplineKey, floor, priority, stage, notes } = entry;
+  const { item, disciplineKey, floor, priority, stage } = entry;
   const meta = ISSUE_DISCIPLINE_META[disciplineKey];
   const stageIdx = STAGE_ORDER.indexOf(stage === 'excluded' ? 'todo' : stage);
   const accentColor = priorityAccentColor(priority);
+  const noteEntries = parseIssueNoteEntries(item.decision);
+  const latestSnippet = getLatestIssueNoteSnippet(item.decision);
 
   return (
     <article
@@ -1476,7 +1996,10 @@ function KanbanIssueCard({
         type="button"
         onClick={onOpen}
         aria-label={`${item.code} ${item.subject} kartını aç`}
-        className="block w-full py-3 pl-3.5 pr-3 text-left"
+        className={cn(
+          'block w-full pl-3.5 pr-3 text-left',
+          photos.length > 0 ? 'pb-2 pt-3' : 'py-3',
+        )}
       >
         {/* Top Row: Single-Line Code + Priority/Stage Pill */}
         <div className="flex items-center justify-between gap-2">
@@ -1531,10 +2054,10 @@ function KanbanIssueCard({
           {item.subject}
         </h4>
 
-        {/* Subtle Single-Line Note Snippet (strips leading timestamp for scan clarity) */}
-        {notes.length > 0 ? (
+        {/* Subtle Single-Line Note Snippet (strips leading timestamp and Drive URLs) */}
+        {latestSnippet ? (
           <p className="mt-2 line-clamp-1 border-l-2 border-[#d4e4dc] pl-2 text-[11px] text-[#4c655d]">
-            {notes[notes.length - 1].replace(/^\[[^\]]+\]:\s*/, '')}
+            {latestSnippet}
           </p>
         ) : null}
 
@@ -1562,10 +2085,16 @@ function KanbanIssueCard({
               {formatDate(item.dueDate)}
             </span>
           ) : null}
-          {notes.length > 0 ? (
+          {noteEntries.length > 0 ? (
             <span className="inline-flex items-center gap-0.5 font-semibold text-[#266350]">
               <MessageSquare className="h-2.5 w-2.5 shrink-0" />
-              {notes.length}
+              {noteEntries.length}
+            </span>
+          ) : null}
+          {photos.length > 0 ? (
+            <span className="inline-flex items-center gap-0.5 font-semibold text-[#1f5c4a]">
+              <Camera className="h-2.5 w-2.5 shrink-0" />
+              {photos.length}
             </span>
           ) : null}
           {item.closingDocument ? (
@@ -1576,6 +2105,31 @@ function KanbanIssueCard({
           ) : null}
         </div>
       </button>
+
+      {/* Clickable Drive Photo Preview Strip (sibling of card <button> for valid HTML/a11y) */}
+      {photos.length === 1 ? (
+        <div className="pb-2.5 pl-3.5 pr-3">
+          <DrivePhotoTile
+            photo={photos[0]}
+            variant="card-single"
+            thumbWidth={480}
+          />
+        </div>
+      ) : photos.length > 1 ? (
+        <div className="grid grid-cols-2 gap-1.5 pb-2.5 pl-3.5 pr-3">
+          {photos.slice(0, 2).map((photo, idx) => (
+            <DrivePhotoTile
+              key={photo.key}
+              photo={photo}
+              variant="card-grid"
+              thumbWidth={360}
+              extraCount={
+                idx === 1 && photos.length > 2 ? photos.length - 2 : 0
+              }
+            />
+          ))}
+        </div>
+      ) : null}
 
       {/* Slim Footer: Owner + Instant 1-Tap Stage Step */}
       <div className="flex items-center justify-between gap-2 border-t border-[#f0f4f2] bg-[#fafcfb] py-1.5 pl-3.5 pr-2.5">
@@ -1622,6 +2176,10 @@ function KanbanIssueCard({
 function IssueDetailDrawer({
   entry,
   rooms = [],
+  photoByFileId,
+  uploadedPhotoThumbs,
+  extraLinkedPhotos = [],
+  onCachePhotoThumb,
   assigneeOptions = [],
   readOnly,
   actorLabel,
@@ -1635,6 +2193,10 @@ function IssueDetailDrawer({
 }: {
   entry: EnrichedIssue | null;
   rooms?: RoomHandover[];
+  photoByFileId: Map<string, FieldPhotoAttachment>;
+  uploadedPhotoThumbs: Record<string, string>;
+  extraLinkedPhotos?: KanbanPhotoItem[];
+  onCachePhotoThumb: (fileId: string, thumbDataUrl: string) => void;
   assigneeOptions?: readonly AssigneeOption[];
   readOnly: boolean;
   actorLabel: string;
@@ -1709,17 +2271,24 @@ function IssueDetailDrawer({
     setPhotoBusy(true);
     setPhotoError('');
     try {
-      const dataUrl = await compressImageFileToDataUrl(file, {
-        maxDimension: 1600,
-        quality: 0.84,
-      });
-      const uploaded = await uploadDataUrlToDrive(dataUrl, {
+      const [thumbDataUrl, archiveDataUrl] = await Promise.all([
+        compressImageFileToDataUrl(file, {
+          maxDimension: 480,
+          quality: 0.7,
+        }),
+        compressImageFileToDataUrl(file, {
+          maxDimension: 1600,
+          quality: 0.84,
+        }),
+      ]);
+      const uploaded = await uploadDataUrlToDrive(archiveDataUrl, {
         category: 'kanban',
         entityCode: entry.item.code,
         discipline: entry.disciplineKey,
         actor: actorLabel || 'Saha Ekibi',
         caption: `${entry.item.code} · ${noteInput.trim() || file.name}`,
       });
+      onCachePhotoThumb(uploaded.fileId, thumbDataUrl);
       const noteText = noteInput.trim()
         ? `${noteInput.trim()} · Fotoğraf (Drive): ${uploaded.webViewLink}`
         : `Saha fotoğrafı eklendi (${uploaded.fileName || file.name}) · ${uploaded.webViewLink}`;
@@ -2089,118 +2658,180 @@ function IssueDetailDrawer({
                 </div>
               </div>
 
-              {/* Saha Not Geçmişi */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#556d65]">
-                    Saha Not Geçmişi ({entry.notes.length})
-                  </p>
-                  <Sparkles className="h-3.5 w-3.5 text-[#6c8f82]" />
-                </div>
-                {entry.notes.length > 0 ? (
-                  <ol className="space-y-2 border-l-2 border-[#d4e4dc] pl-3">
-                    {entry.notes.map((line, idx) => {
-                      const driveLinkMatch =
-                        /https:\/\/drive\.google\.com\/\S+/.exec(line);
-                      const driveHref = driveLinkMatch?.[0] ?? null;
-                      const displayLine = driveHref
-                        ? line
-                            .replace(driveHref, '')
-                            .replace(/·\s*$/, '')
-                            .trim()
-                        : line;
-                      return (
-                        <li
-                          key={`${entry.item.code}-note-${idx}`}
-                          className="space-y-1.5 rounded-xl border border-[#e5ede9] bg-[#fbfdfb] px-3 py-2 text-xs leading-5 text-[#263d38]"
-                        >
-                          <p className="break-words">{displayLine}</p>
-                          {driveHref ? (
-                            <a
-                              href={driveHref}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 rounded-md border border-[#c8dfd3] bg-[#eef8f3] px-2 py-0.5 text-[11px] font-bold text-[#1f5c4a] hover:bg-[#dff1e8]"
-                            >
-                              <ExternalLink className="h-3 w-3" /> Drive
-                              Fotoğrafını Aç
-                            </a>
-                          ) : null}
-                        </li>
-                      );
-                    })}
-                  </ol>
-                ) : (
-                  <p className="rounded-xl border border-dashed border-[#d8e4de] bg-[#fbfdfb] px-3.5 py-3 text-xs text-[#5d736c]">
-                    Henüz saha notu eklenmemiş.
-                  </p>
-                )}
-
-                {!readOnly ? (
-                  <form
-                    onSubmit={(event) => void saveQuickNote(event)}
-                    className="space-y-2 pt-1"
-                  >
-                    <label className="block text-[11px] font-bold text-[#355048]">
-                      Hızlı saha notu ekle
-                      <textarea
-                        rows={3}
-                        disabled={busy || photoBusy}
-                        value={noteInput}
-                        onChange={(event) => setNoteInput(event.target.value)}
-                        placeholder="Örn. Ekip sahaya girdi, gider eğimi lazerle doğrulandı…"
-                        className="mt-1 w-full rounded-xl border border-[#d6e1dc] bg-white p-2.5 text-xs text-[#243a36] outline-none focus:border-[#4b8571]"
-                      />
-                    </label>
-                    {photoError ? (
-                      <p
-                        role="alert"
-                        className="text-[11px] font-semibold text-red-700"
-                      >
-                        {photoError}
-                      </p>
-                    ) : null}
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="submit"
-                        size="sm"
-                        disabled={busy || photoBusy || !noteInput.trim()}
-                        className="h-9 bg-[#236b58] text-white hover:bg-[#1d594a]"
-                      >
-                        <Send className="h-3.5 w-3.5" /> Notu Kaydet
-                      </Button>
-                      <label
-                        htmlFor={`kanban-photo-${entry.item.code}`}
-                        className={cn(
-                          'inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#c9ddd3] bg-[#f4faf6] px-3 text-xs font-semibold text-[#236b58] transition hover:bg-[#e7f3ec]',
-                          (busy || photoBusy) &&
-                            'pointer-events-none opacity-60',
-                        )}
-                      >
-                        <Camera className="h-3.5 w-3.5" />
-                        {photoBusy
-                          ? 'Drive’a Yükleniyor…'
-                          : 'Fotoğraf Ekle (Drive)'}
-                        <input
-                          id={`kanban-photo-${entry.item.code}`}
-                          type="file"
-                          accept="image/*"
-                          capture="environment"
-                          className="sr-only"
-                          onChange={(event) =>
-                            void handleKanbanPhotoUpload(event)
-                          }
+              {/* Bağlı Saha Fotoğrafları (Pafta İğnesi / Mahal Punch) */}
+              {extraLinkedPhotos.length > 0 ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <p className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.08em] text-[#1f5c4a]">
+                      <Camera className="h-3.5 w-3.5" />
+                      Bağlı Saha Fotoğrafları ({extraLinkedPhotos.length})
+                    </p>
+                  </div>
+                  {extraLinkedPhotos.length === 1 ? (
+                    <DrivePhotoTile
+                      photo={extraLinkedPhotos[0]}
+                      variant="drawer-single"
+                      thumbWidth={800}
+                    />
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      {extraLinkedPhotos.map((photo) => (
+                        <DrivePhotoTile
+                          key={photo.key}
+                          photo={photo}
+                          variant="drawer-grid"
+                          thumbWidth={480}
                         />
-                      </label>
+                      ))}
                     </div>
-                  </form>
-                ) : (
-                  <p className="rounded-xl border border-[#efd19d] bg-[#fff8e8] px-3 py-2 text-[11px] font-medium text-[#875814]">
-                    Not eklemek, aşama değiştirmek veya konuyu kapatmak için
-                    Google düzenleyici girişi gerekir.
-                  </p>
-                )}
-              </div>
+                  )}
+                </div>
+              ) : null}
+
+              {/* Saha Not Geçmişi */}
+              {(() => {
+                const noteEntries = parseIssueNoteEntries(entry.item.decision);
+                return (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#556d65]">
+                        Saha Not Geçmişi ({noteEntries.length})
+                      </p>
+                      <Sparkles className="h-3.5 w-3.5 text-[#6c8f82]" />
+                    </div>
+                    {noteEntries.length > 0 ? (
+                      <ol className="space-y-2 border-l-2 border-[#d4e4dc] pl-3">
+                        {noteEntries.map((noteEntry, idx) => {
+                          const enrichedPhotos = noteEntry.photos.map((ref) =>
+                            enrichDrivePhotoRef(
+                              ref,
+                              photoByFileId,
+                              uploadedPhotoThumbs,
+                            ),
+                          );
+                          return (
+                            <li
+                              key={`${entry.item.code}-note-${idx}`}
+                              className="space-y-2 rounded-xl border border-[#e5ede9] bg-[#fbfdfb] px-3 py-2.5 text-xs leading-5 text-[#263d38]"
+                            >
+                              {noteEntry.displayText ? (
+                                <p className="break-words">
+                                  {noteEntry.displayText}
+                                </p>
+                              ) : null}
+                              {enrichedPhotos.length === 1 ? (
+                                <DrivePhotoTile
+                                  photo={enrichedPhotos[0]}
+                                  variant="drawer-single"
+                                  thumbWidth={800}
+                                />
+                              ) : enrichedPhotos.length > 1 ? (
+                                <div className="grid grid-cols-2 gap-2">
+                                  {enrichedPhotos.map((photo) => (
+                                    <DrivePhotoTile
+                                      key={photo.key}
+                                      photo={photo}
+                                      variant="drawer-grid"
+                                      thumbWidth={480}
+                                    />
+                                  ))}
+                                </div>
+                              ) : null}
+                              {noteEntry.folderLinks.length > 0 ? (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {noteEntry.folderLinks.map((folderUrl) => (
+                                    <a
+                                      key={folderUrl}
+                                      href={folderUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 rounded-md border border-[#c8dfd3] bg-[#eef8f3] px-2 py-0.5 text-[11px] font-bold text-[#1f5c4a] hover:bg-[#dff1e8]"
+                                    >
+                                      <FolderOpen className="h-3 w-3" /> Drive
+                                      Klasörünü Aç
+                                    </a>
+                                  ))}
+                                </div>
+                              ) : null}
+                            </li>
+                          );
+                        })}
+                      </ol>
+                    ) : (
+                      <p className="rounded-xl border border-dashed border-[#d8e4de] bg-[#fbfdfb] px-3.5 py-3 text-xs text-[#5d736c]">
+                        Henüz saha notu eklenmemiş.
+                      </p>
+                    )}
+
+                    {!readOnly ? (
+                      <form
+                        onSubmit={(event) => void saveQuickNote(event)}
+                        className="space-y-2 pt-1"
+                      >
+                        <label className="block text-[11px] font-bold text-[#355048]">
+                          Hızlı saha notu ekle
+                          <textarea
+                            rows={3}
+                            disabled={busy || photoBusy}
+                            value={noteInput}
+                            onChange={(event) =>
+                              setNoteInput(event.target.value)
+                            }
+                            placeholder="Örn. Ekip sahaya girdi, gider eğimi lazerle doğrulandı…"
+                            className="mt-1 w-full rounded-xl border border-[#d6e1dc] bg-white p-2.5 text-xs text-[#243a36] outline-none focus:border-[#4b8571]"
+                          />
+                        </label>
+                        {photoError ? (
+                          <p
+                            role="alert"
+                            className="text-[11px] font-semibold text-red-700"
+                          >
+                            {photoError}
+                          </p>
+                        ) : null}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            type="submit"
+                            size="sm"
+                            disabled={busy || photoBusy || !noteInput.trim()}
+                            className="h-9 bg-[#236b58] text-white hover:bg-[#1d594a]"
+                          >
+                            <Send className="h-3.5 w-3.5" /> Notu Kaydet
+                          </Button>
+                          <label
+                            htmlFor={`kanban-photo-${entry.item.code}`}
+                            className={cn(
+                              'inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-[#c9ddd3] bg-[#f4faf6] px-3 text-xs font-semibold text-[#236b58] transition hover:bg-[#e7f3ec]',
+                              (busy || photoBusy) &&
+                                'pointer-events-none opacity-60',
+                            )}
+                          >
+                            <Camera className="h-3.5 w-3.5" />
+                            {photoBusy
+                              ? 'Drive’a Yükleniyor…'
+                              : 'Fotoğraf Ekle (Drive)'}
+                            <input
+                              id={`kanban-photo-${entry.item.code}`}
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              className="sr-only"
+                              onChange={(event) =>
+                                void handleKanbanPhotoUpload(event)
+                              }
+                            />
+                          </label>
+                        </div>
+                      </form>
+                    ) : (
+                      <p className="rounded-xl border border-[#efd19d] bg-[#fff8e8] px-3 py-2 text-[11px] font-medium text-[#875814]">
+                        Not eklemek, aşama değiştirmek veya konuyu kapatmak için
+                        Google düzenleyici girişi gerekir.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Meta Quick Edit & Close/Reopen (Editors only) */}
               {!readOnly ? (

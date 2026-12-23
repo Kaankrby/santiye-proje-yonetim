@@ -98,6 +98,7 @@ import type {
   TaskImport,
 } from '@/lib/plan-import';
 import type { AssigneeOption } from '@/lib/assignees';
+import type { ProjectDrawingSheet } from '@/lib/project-drawings';
 import type { RoomHandover } from '@/lib/room-handover';
 import type { ScheduleResult } from '@/lib/schedule';
 import type { LiveConfirmationPatch } from '@/lib/supabase-live';
@@ -449,7 +450,8 @@ export function Overview({
               onClick={() => onNavigate('rooms')}
               className="h-9 border-[#cfe0d7] bg-white text-xs font-bold text-[#255d4c]"
             >
-              Mahal QA/QC ({roomsCount}) <ArrowUpRight className="h-3.5 w-3.5" />
+              Mahal QA/QC ({roomsCount}){' '}
+              <ArrowUpRight className="h-3.5 w-3.5" />
             </Button>
           </div>
         </CardHeader>
@@ -1548,9 +1550,7 @@ export function DocumentsView({
       return;
     }
     if (
-      sourceDocs.some(
-        (item) => item.code.trim().toUpperCase() === cleanCode,
-      )
+      sourceDocs.some((item) => item.code.trim().toUpperCase() === cleanCode)
     ) {
       setDriveDocError(
         `${cleanCode} belge kodu zaten kayıtlı. Mevcut belgeyi güncellemek için listeden seçip Düzenle veya Yeni Revizyon kullanın.`,
@@ -2535,7 +2535,9 @@ export function DocumentsView({
                         className="gap-1.5 bg-[#236b58] text-white"
                       >
                         <Save className="h-3.5 w-3.5" />
-                        {docActionBusy ? 'Kaydediliyor…' : 'Değişiklikleri Kaydet'}
+                        {docActionBusy
+                          ? 'Kaydediliyor…'
+                          : 'Değişiklikleri Kaydet'}
                       </Button>
                     </div>
                   </form>
@@ -2932,6 +2934,7 @@ export function CoordinationView({
   confirmations,
   catalogIssues,
   rooms,
+  drawingSheets,
   assigneeOptions,
   projectName,
   projectCode,
@@ -2950,6 +2953,7 @@ export function CoordinationView({
   confirmations: ConfirmationImport[];
   catalogIssues?: readonly ConfirmationImport[];
   rooms?: RoomHandover[];
+  drawingSheets?: ProjectDrawingSheet[];
   assigneeOptions?: readonly AssigneeOption[];
   projectName: string;
   projectCode: string;
@@ -2985,6 +2989,7 @@ export function CoordinationView({
       confirmations={confirmations}
       catalogIssues={catalogIssues}
       rooms={rooms}
+      drawingSheets={drawingSheets}
       assigneeOptions={assigneeOptions}
       projectName={projectName}
       projectCode={projectCode}

@@ -311,6 +311,202 @@ export function appendIssueNote(
   return [...lines, entry].join('\n');
 }
 
+export type IssueDrivePhotoRef = {
+  fileId: string;
+  driveUrl: string;
+  caption?: string;
+  localDataUrl?: string;
+};
+
+export type ParsedIssueNoteEntry = {
+  rawLines: string[];
+  displayText: string;
+  photos: IssueDrivePhotoRef[];
+  folderLinks: string[];
+};
+
+const DRIVE_URL_GLOBAL_REGEX =
+  /https:\/\/(?:drive\.google\.com|lh3\.googleusercontent\.com)\/[^\s<>()[\]"']+/gi;
+const DRIVE_FOLDER_URL_REGEX = /\/(?:drive\/(?:u\/\d+\/)?)?folders\//i;
+const DRIVE_PHOTO_HEADER_REGEX = /^Drive\s+Fotoğraflar?ı?\s*:?$/i;
+
+function stripTrailingUrlPunctuation(rawUrl: string): string {
+  return rawUrl.trim().replace(/[),.;:\]}>]+$/, '');
+}
+
+export function extractDriveFileIdFromUrl(rawUrl: string): string | null {
+  const cleaned = stripTrailingUrlPunctuation(rawUrl);
+  if (!cleaned) return null;
+  if (DRIVE_FOLDER_URL_REGEX.test(cleaned)) return null;
+
+  const driveFilePathMatch =
+    /drive\.google\.com\/(?:file\/)?d\/([a-zA-Z0-9_-]{10,})/i.exec(cleaned);
+  if (driveFilePathMatch?.[1]) return driveFilePathMatch[1];
+
+  const driveQueryMatch =
+    /drive\.google\.com\/[^?\s]*[?&]id=([a-zA-Z0-9_-]{10,})/i.exec(cleaned);
+  if (driveQueryMatch?.[1]) return driveQueryMatch[1];
+
+  const lh3Match = /lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]{10,})/i.exec(
+    cleaned,
+  );
+  if (lh3Match?.[1]) return lh3Match[1];
+
+  return null;
+}
+
+export function buildDriveImagePreviewUrls(
+  fileId: string,
+  width = 800,
+): string[] {
+  const cleanId = fileId.trim();
+  if (!cleanId) return [];
+  const safeWidth = Math.max(
+    120,
+    Math.round(Number.isFinite(width) ? width : 800),
+  );
+  const encodedId = encodeURIComponent(cleanId);
+  return [
+    `https://lh3.googleusercontent.com/d/${encodedId}=w${safeWidth}`,
+    `https://drive.google.com/thumbnail?id=${encodedId}&sz=w${safeWidth}`,
+  ];
+}
+
+export function parseIssueNoteEntries(
+  decision: string | null | undefined,
+): ParsedIssueNoteEntry[] {
+  const lines = parseIssueNotes(decision);
+  const entries: ParsedIssueNoteEntry[] = [];
+
+  for (const line of lines) {
+    const matches = [...line.matchAll(DRIVE_URL_GLOBAL_REGEX)];
+    const linePhotos: IssueDrivePhotoRef[] = [];
+    const seenLineFileIds = new Set<string>();
+    const lineFolders: string[] = [];
+    const seenLineFolders = new Set<string>();
+
+    for (const match of matches) {
+      const cleanedUrl = stripTrailingUrlPunctuation(match[0]);
+      if (!cleanedUrl) continue;
+      const fileId = extractDriveFileIdFromUrl(cleanedUrl);
+      if (fileId) {
+        if (!seenLineFileIds.has(fileId)) {
+          seenLineFileIds.add(fileId);
+          linePhotos.push({ fileId, driveUrl: cleanedUrl });
+        }
+      } else if (/^https:\/\/drive\.google\.com\//i.test(cleanedUrl)) {
+        if (!seenLineFolders.has(cleanedUrl)) {
+          seenLineFolders.add(cleanedUrl);
+          lineFolders.push(cleanedUrl);
+        }
+      }
+    }
+
+    let cleanedText = line;
+    if (matches.length > 0) {
+      cleanedText = line.replace(DRIVE_URL_GLOBAL_REGEX, '');
+    }
+    cleanedText = cleanedText.replace(/\s{2,}/g, ' ').trim();
+
+    if (linePhotos.length > 0 || lineFolders.length > 0) {
+      cleanedText = cleanedText
+        .replace(/^[-•*]\s*/, '')
+        .replace(/(?:\s*[·•-]\s*)?Fotoğraf\s*\(Drive\)\s*:?\s*$/i, '')
+        .replace(/\s*[·•]\s*$/, '')
+        .trim();
+      if (/^[-•*:]$/.test(cleanedText)) {
+        cleanedText = '';
+      }
+    }
+
+    if (
+      linePhotos.length === 0 &&
+      lineFolders.length === 0 &&
+      DRIVE_PHOTO_HEADER_REGEX.test(cleanedText)
+    ) {
+      if (entries.length > 0) {
+        entries[entries.length - 1].rawLines.push(line);
+      }
+      continue;
+    }
+
+    if (
+      cleanedText === '' &&
+      (linePhotos.length > 0 || lineFolders.length > 0)
+    ) {
+      if (entries.length > 0) {
+        const prev = entries[entries.length - 1];
+        prev.rawLines.push(line);
+        const existingPhotoIds = new Set(prev.photos.map((p) => p.fileId));
+        for (const photo of linePhotos) {
+          if (!existingPhotoIds.has(photo.fileId)) {
+            existingPhotoIds.add(photo.fileId);
+            prev.photos.push(photo);
+          }
+        }
+        const existingFolders = new Set(prev.folderLinks);
+        for (const folderUrl of lineFolders) {
+          if (!existingFolders.has(folderUrl)) {
+            existingFolders.add(folderUrl);
+            prev.folderLinks.push(folderUrl);
+          }
+        }
+        continue;
+      }
+    }
+
+    entries.push({
+      rawLines: [line],
+      displayText: cleanedText,
+      photos: linePhotos,
+      folderLinks: lineFolders,
+    });
+  }
+
+  return entries;
+}
+
+export function extractIssueDrivePhotos(
+  item: Pick<ConfirmationImport, 'decision' | 'closingDocument'>,
+): IssueDrivePhotoRef[] {
+  const result: IssueDrivePhotoRef[] = [];
+  const seenFileIds = new Set<string>();
+
+  for (const entry of parseIssueNoteEntries(item.decision)) {
+    for (const photo of entry.photos) {
+      if (!seenFileIds.has(photo.fileId)) {
+        seenFileIds.add(photo.fileId);
+        result.push(photo);
+      }
+    }
+  }
+
+  const closingDoc = item.closingDocument ?? '';
+  for (const match of closingDoc.matchAll(DRIVE_URL_GLOBAL_REGEX)) {
+    const cleanedUrl = stripTrailingUrlPunctuation(match[0]);
+    const fileId = extractDriveFileIdFromUrl(cleanedUrl);
+    if (fileId && !seenFileIds.has(fileId)) {
+      seenFileIds.add(fileId);
+      result.push({ fileId, driveUrl: cleanedUrl });
+    }
+  }
+
+  return result;
+}
+
+export function getLatestIssueNoteSnippet(
+  decision: string | null | undefined,
+): string {
+  const entries = parseIssueNoteEntries(decision);
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const displayText = entries[i].displayText;
+    if (displayText) {
+      return displayText.replace(/^\[[^\]]+\]:\s*/, '').trim();
+    }
+  }
+  return '';
+}
+
 export function parseIssueMeta(item: ConfirmationImport): IssueMeta {
   const segments = (item.source ?? '')
     .split('|')
@@ -516,8 +712,7 @@ export const SAMPLE_FIELD_ISSUES_CATALOG: readonly ConfirmationImport[] = [
   },
   {
     code: 'SH-003',
-    subject:
-      '2. Kat personel soyunma & WC bölümü vitrifiye ve çekvalf montajı',
+    subject: '2. Kat personel soyunma & WC bölümü vitrifiye ve çekvalf montajı',
     discipline: 'Kaba İnşaat',
     owner: 'İnce & Tesisat Ekibi',
     dueDate: '2026-09-18',

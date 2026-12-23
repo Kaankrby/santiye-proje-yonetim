@@ -93,6 +93,7 @@ import { prepareFieldPhotoAttachment } from '@/lib/drive-upload';
 import { formatAuditDate } from '@/lib/format';
 import {
   computeVisibleSheetBounds,
+  isVisibleBoundsCoveredByTile,
   loadPdfVectorHandle,
   renderPdfViewportTile,
   type NormalizedTileBounds,
@@ -820,9 +821,14 @@ export function ProjectDrawingsView({
   const [vectorErrorUrl, setVectorErrorUrl] = useState<string | null>(null);
   const [vectorTileState, setVectorTileState] = useState<{
     pdfUrl: string;
+    pageNumber: number;
     bounds: NormalizedTileBounds;
+    scale: number;
+    rotation: 0 | 90 | 180 | 270;
     ready: boolean;
   } | null>(null);
+  const vectorTileStateRef = useRef(vectorTileState);
+  const [isStageInteracting, setIsStageInteracting] = useState(false);
   const imageElRef = useRef<HTMLImageElement | null>(null);
   const vectorCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const vectorRenderCancelRef = useRef<(() => void) | null>(null);
@@ -950,11 +956,12 @@ export function ProjectDrawingsView({
   }, [rooms]);
 
   const resolveHotspotRoom = useMemo(
-    () => (rawCode: string): RoomHandover | null => {
-      const clean = rawCode.trim().toUpperCase();
-      if (!clean) return null;
-      return roomByCode.get(clean) ?? resolveRoomByCode(rooms, rawCode);
-    },
+    () =>
+      (rawCode: string): RoomHandover | null => {
+        const clean = rawCode.trim().toUpperCase();
+        if (!clean) return null;
+        return roomByCode.get(clean) ?? resolveRoomByCode(rooms, rawCode);
+      },
     [roomByCode, rooms],
   );
 
@@ -1402,15 +1409,13 @@ export function ProjectDrawingsView({
   const shouldUseVectorHd =
     Boolean(activePdfUrl) &&
     vectorHdMode !== 'off' &&
-    (vectorHdMode === 'on' ||
-      effectiveScale >= 0.7 ||
-      measureMode !== 'off');
+    (vectorHdMode === 'on' || effectiveScale >= 0.7 || measureMode !== 'off');
 
   const isVectorLoading = Boolean(
     shouldUseVectorHd &&
-      activePdfUrl &&
-      !activeVectorHandle &&
-      vectorErrorUrl !== activePdfUrl,
+    activePdfUrl &&
+    !activeVectorHandle &&
+    vectorErrorUrl !== activePdfUrl,
   );
 
   const activeVectorTile =
@@ -1418,6 +1423,7 @@ export function ProjectDrawingsView({
     activeVectorHandle &&
     vectorTileState &&
     vectorTileState.pdfUrl === activePdfUrl &&
+    vectorTileState.pageNumber === displayPdfPageNumber &&
     vectorTileState.ready
       ? vectorTileState.bounds
       : null;
@@ -1432,8 +1438,8 @@ export function ProjectDrawingsView({
     isUsingVectorFloorPlanPreview &&
     Boolean(
       activeFloorPlan &&
-        activeFloorPlan.calibratedMetersPerPercentX > 0 &&
-        activeFloorPlan.calibratedMetersPerPercentY > 0,
+      activeFloorPlan.calibratedMetersPerPercentX > 0 &&
+      activeFloorPlan.calibratedMetersPerPercentY > 0,
     );
   const resolvedScale = resolveDrawingScale(
     {
@@ -1497,9 +1503,46 @@ export function ProjectDrawingsView({
 
   // Debounced crisp viewport-tile render from vector PDF at live device pixel density
   useEffect(() => {
-    if (!shouldUseVectorHd || !activeVectorHandle || !activePdfUrl) return;
+    if (
+      !shouldUseVectorHd ||
+      !activeVectorHandle ||
+      !activePdfUrl ||
+      isStageInteracting
+    ) {
+      return;
+    }
     const canvas = vectorCanvasRef.current;
     if (!canvas) return;
+
+    const tightVisible = computeVisibleSheetBounds({
+      stageWidth: stageSize.width,
+      stageHeight: stageSize.height,
+      rawWidth,
+      rawHeight,
+      scale: effectiveScale,
+      panX: viewport.panX,
+      panY: viewport.panY,
+      rotation: viewport.rotation,
+      padRatio: 0,
+    });
+    const currentTile = vectorTileStateRef.current;
+    if (
+      currentTile &&
+      currentTile.ready &&
+      currentTile.pdfUrl === activePdfUrl &&
+      currentTile.pageNumber === displayPdfPageNumber &&
+      isVisibleBoundsCoveredByTile({
+        visible: tightVisible,
+        tile: currentTile.bounds,
+        currentScale: effectiveScale,
+        tileScale: currentTile.scale,
+        currentRotation: viewport.rotation,
+        tileRotation: currentTile.rotation,
+        scaleTolerance: 0.08,
+      })
+    ) {
+      return;
+    }
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
@@ -1513,7 +1556,7 @@ export function ProjectDrawingsView({
         panX: viewport.panX,
         panY: viewport.panY,
         rotation: viewport.rotation,
-        padRatio: 0.14,
+        padRatio: 0.24,
       });
 
       vectorRenderCancelRef.current?.();
@@ -1524,24 +1567,33 @@ export function ProjectDrawingsView({
         rawWidth,
         rawHeight,
         effectiveScale,
-        dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
-        maxCanvasDim: 2048,
+        dpr:
+          typeof window !== 'undefined'
+            ? Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+            : 1,
+        maxCanvasDim: stageSize.width < 640 ? 1600 : 2048,
+        applyStyleBounds: true,
       });
       vectorRenderCancelRef.current = task.cancel;
 
       void task.promise
         .then(() => {
           if (cancelled) return;
-          setVectorTileState({
+          const nextState = {
             pdfUrl: activePdfUrl,
+            pageNumber: displayPdfPageNumber,
             bounds,
+            scale: effectiveScale,
+            rotation: viewport.rotation,
             ready: true,
-          });
+          };
+          vectorTileStateRef.current = nextState;
+          setVectorTileState(nextState);
         })
         .catch(() => {
           // Ignore RenderCancelledException when user pans/zooms again
         });
-    }, 130);
+    }, 110);
 
     return () => {
       cancelled = true;
@@ -1553,6 +1605,8 @@ export function ProjectDrawingsView({
     shouldUseVectorHd,
     activeVectorHandle,
     activePdfUrl,
+    displayPdfPageNumber,
+    isStageInteracting,
     stageSize.width,
     stageSize.height,
     rawWidth,
@@ -1636,14 +1690,14 @@ export function ProjectDrawingsView({
 
   const hasDrawingOverlay = Boolean(
     previewPhoto ||
-      qrModalRooms.length > 0 ||
-      uploadModalOpen ||
-      draftPinCoords ||
-      selectedPinId ||
-      selectedHotspotCode ||
-      measureMode !== 'off' ||
-      pinMode ||
-      isFullscreen,
+    qrModalRooms.length > 0 ||
+    uploadModalOpen ||
+    draftPinCoords ||
+    selectedPinId ||
+    selectedHotspotCode ||
+    measureMode !== 'off' ||
+    pinMode ||
+    isFullscreen,
   );
 
   const drawingOverlayStateRef = useRef({
@@ -1954,6 +2008,11 @@ export function ProjectDrawingsView({
     setHoverSnap(null);
     setLoupeState(null);
     setScaleOverrideDenom(null);
+    pointersRef.current.clear();
+    singleDragRef.current = null;
+    pinchRef.current = null;
+    wasPinchRef.current = false;
+    setIsStageInteracting(false);
     setViewport({ scale: null, panX: 0, panY: 0, rotation: 0 });
     setCollapsedGroups((prev) => ({
       ...prev,
@@ -2271,7 +2330,9 @@ export function ProjectDrawingsView({
       resolvedScale.widthMm,
     );
     if (!cal) {
-      setStatusMessage('İki nokta birbirine çok yakın; daha uzak iki nokta seçin.');
+      setStatusMessage(
+        'İki nokta birbirine çok yakın; daha uzak iki nokta seçin.',
+      );
       return;
     }
     const key = normalizeDrawingCode(activeSheet.code);
@@ -2436,7 +2497,10 @@ export function ProjectDrawingsView({
   }
 
   function clearTouchAimTimer() {
-    if (touchAimRef.current?.timerId !== null && touchAimRef.current?.timerId !== undefined) {
+    if (
+      touchAimRef.current?.timerId !== null &&
+      touchAimRef.current?.timerId !== undefined
+    ) {
       window.clearTimeout(touchAimRef.current.timerId);
     }
     touchAimRef.current = null;
@@ -2508,6 +2572,7 @@ export function ProjectDrawingsView({
       setLoupeState(null);
       wasPinchRef.current = true;
       singleDragRef.current = null;
+      setIsStageInteracting(true);
       const pts = Array.from(pointersRef.current.values());
       const p1 = pts[0];
       const p2 = pts[1];
@@ -2612,7 +2677,10 @@ export function ProjectDrawingsView({
       const dx = event.clientX - singleDragRef.current.startX;
       const dy = event.clientY - singleDragRef.current.startY;
       if (Math.hypot(dx, dy) > 5) {
-        singleDragRef.current.moved = true;
+        if (!singleDragRef.current.moved) {
+          singleDragRef.current.moved = true;
+          setIsStageInteracting(true);
+        }
         if (touchAimRef.current && !touchAimRef.current.active) {
           clearTouchAimTimer();
         }
@@ -2678,7 +2746,11 @@ export function ProjectDrawingsView({
       draggingVertexRef.current.pointerId === event.pointerId
     ) {
       draggingVertexRef.current = null;
+      pointersRef.current.delete(event.pointerId);
       setLoupeState(null);
+      if (pointersRef.current.size === 0) {
+        setIsStageInteracting(false);
+      }
       return;
     }
 
@@ -2692,6 +2764,9 @@ export function ProjectDrawingsView({
     if (wasTouchAiming) {
       singleDragRef.current = null;
       setLoupeState(null);
+      if (pointersRef.current.size === 0) {
+        setIsStageInteracting(false);
+      }
       if (event.type === 'pointerup' && activeSheet && measureMode !== 'off') {
         const exact = mapStageClientPointExact(event.clientX, event.clientY);
         if (exact?.inside) {
@@ -2723,6 +2798,7 @@ export function ProjectDrawingsView({
     }
 
     if (pointersRef.current.size === 0) {
+      setIsStageInteracting(false);
       const drag = singleDragRef.current;
       const wasPinch = wasPinchRef.current;
       singleDragRef.current = null;
@@ -2778,6 +2854,32 @@ export function ProjectDrawingsView({
           setSelectedPinId(null);
         }
       }
+    }
+  }
+
+  function handleStageLostPointerCapture(
+    event: ReactPointerEvent<HTMLDivElement>,
+  ) {
+    pointersRef.current.delete(event.pointerId);
+    if (
+      draggingVertexRef.current &&
+      draggingVertexRef.current.pointerId === event.pointerId
+    ) {
+      draggingVertexRef.current = null;
+      setLoupeState(null);
+    }
+    if (
+      touchAimRef.current &&
+      touchAimRef.current.pointerId === event.pointerId
+    ) {
+      clearTouchAimTimer();
+      setLoupeState(null);
+    }
+    if (pointersRef.current.size === 0) {
+      singleDragRef.current = null;
+      pinchRef.current = null;
+      wasPinchRef.current = false;
+      setIsStageInteracting(false);
     }
   }
 
@@ -3367,7 +3469,11 @@ export function ProjectDrawingsView({
           file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
         let sharedPdfStoragePath: string | undefined;
         if (isOriginalPdf && file.size > 0 && file.size <= 48 * 1024 * 1024) {
-          const pdfSeg = sanitizeDriveSegment(backupCode || file.name, 'PAFTA', 42);
+          const pdfSeg = sanitizeDriveSegment(
+            backupCode || file.name,
+            'PAFTA',
+            42,
+          );
           const revSeg = sanitizeDriveSegment(cleanRevision, 'REV01', 20);
           const candidatePdfPath = `uploads/${pdfSeg}/${revSeg}_${stamp}_${fIdx}.pdf`;
           try {
@@ -4739,7 +4845,8 @@ export function ProjectDrawingsView({
                           variant="outline"
                           className="border-[#edd29f] bg-[#fff7e4] text-[10px] font-bold text-[#8d5c16]"
                         >
-                          Revit Vektör Önizleme — PDF yüklenince otomatik bağlanır
+                          Revit Vektör Önizleme — PDF yüklenince otomatik
+                          bağlanır
                         </Badge>
                       ) : null}
                       {isViewingOlderRevision ? (
@@ -4992,13 +5099,15 @@ export function ProjectDrawingsView({
                     <Button
                       type="button"
                       size="xs"
-                      variant={
-                        vectorHdMode === 'off' ? 'outline' : 'secondary'
-                      }
+                      variant={vectorHdMode === 'off' ? 'outline' : 'secondary'}
                       onClick={() => {
                         setVectorErrorUrl(null);
                         setVectorHdMode((prev) =>
-                          prev === 'off' ? 'on' : prev === 'auto' ? 'on' : 'off',
+                          prev === 'off'
+                            ? 'on'
+                            : prev === 'auto'
+                              ? 'on'
+                              : 'off',
                         );
                       }}
                       title={
@@ -5118,8 +5227,8 @@ export function ProjectDrawingsView({
                     onClearCalibration={handleClearSheetCalibration}
                     hasSavedCalibration={Boolean(
                       activeLocalCal ||
-                        (activeSheet.calibratedMetersPerPercentX &&
-                          activeSheet.calibratedMetersPerPercentY),
+                      (activeSheet.calibratedMetersPerPercentX &&
+                        activeSheet.calibratedMetersPerPercentY),
                     )}
                     onUndoPoint={() => {
                       if (measureMode === 'calibrate') {
@@ -5139,7 +5248,9 @@ export function ProjectDrawingsView({
                     onCopySummary={() => void handleCopyLatestMeasurement()}
                     copiedSummary={copiedMeasureSummary}
                     onCreatePinFromMeasurement={
-                      !readOnly ? handleCreatePinFromLatestMeasurement : undefined
+                      !readOnly
+                        ? handleCreatePinFromLatestMeasurement
+                        : undefined
                     }
                   />
                 ) : null}
@@ -5165,6 +5276,7 @@ export function ProjectDrawingsView({
                   onPointerMove={handleStagePointerMove}
                   onPointerUp={handleStagePointerEnd}
                   onPointerCancel={handleStagePointerEnd}
+                  onLostPointerCapture={handleStageLostPointerCapture}
                   onDoubleClick={handleStageDoubleClick}
                   className={cn(
                     'absolute inset-0 select-none touch-none',
@@ -5313,13 +5425,15 @@ export function ProjectDrawingsView({
                     )}
 
                     {/* Crisp Vector PDF Viewport Tile Overlay */}
-                    {shouldUseVectorHd ? (
+                    {activePdfUrl ? (
                       <canvas
                         ref={vectorCanvasRef}
                         aria-hidden="true"
                         className={cn(
                           'pointer-events-none absolute transition-opacity duration-100',
-                          activeVectorTile ? 'opacity-100' : 'opacity-0',
+                          activeVectorTile
+                            ? 'visible opacity-100'
+                            : 'invisible opacity-0',
                         )}
                         style={
                           activeVectorTile

@@ -98,7 +98,13 @@ export function computeVisibleSheetBounds(params: {
     panY,
     rotation,
   } = params;
-  if (stageWidth <= 0 || stageHeight <= 0 || rawWidth <= 0 || rawHeight <= 0 || scale <= 0) {
+  if (
+    stageWidth <= 0 ||
+    stageHeight <= 0 ||
+    rawWidth <= 0 ||
+    rawHeight <= 0 ||
+    scale <= 0
+  ) {
     return { u0: 0, v0: 0, u1: 1, v1: 1 };
   }
 
@@ -189,7 +195,8 @@ async function extractPdfVectorVertices(
     const OP_CURVETO2 = opsMap?.curveTo2 ?? DEFAULT_OPS.curveTo2;
     const OP_CURVETO3 = opsMap?.curveTo3 ?? DEFAULT_OPS.curveTo3;
     const OP_RECTANGLE = opsMap?.rectangle ?? DEFAULT_OPS.rectangle;
-    const OP_CONSTRUCT_PATH = opsMap?.constructPath ?? DEFAULT_OPS.constructPath;
+    const OP_CONSTRUCT_PATH =
+      opsMap?.constructPath ?? DEFAULT_OPS.constructPath;
 
     let ctm: Matrix2D = [1, 0, 0, 1, 0, 0];
     const stack: Matrix2D[] = [];
@@ -221,7 +228,11 @@ async function extractPdfVectorVertices(
     };
 
     const { fnArray, argsArray } = opList;
-    for (let i = 0; i < fnArray.length && vertices.length < maxVertices; i += 1) {
+    for (
+      let i = 0;
+      i < fnArray.length && vertices.length < maxVertices;
+      i += 1
+    ) {
       const fn = fnArray[i];
       const args = argsArray[i];
 
@@ -281,7 +292,11 @@ async function extractPdfVectorVertices(
             : (coords as ArrayLike<number>);
 
         let ci = 0;
-        for (let oi = 0; oi < subOps.length && vertices.length < maxVertices; oi += 1) {
+        for (
+          let oi = 0;
+          oi < subOps.length && vertices.length < maxVertices;
+          oi += 1
+        ) {
           const sub = Number(subOps[oi]);
           if (sub === OP_MOVETO || sub === OP_LINETO) {
             if (ci + 1 < flat.length) {
@@ -390,18 +405,14 @@ export async function loadPdfVectorHandle(
   const pdfjs = await loadSelfHostedPdfJs();
   const page = await entry.doc.getPage(safePageNum);
   const baseVp = page.getViewport({ scale: 1 });
-  const pdfWidthMm =
-    Math.round(((baseVp.width * 25.4) / 72) * 100) / 100;
-  const pdfHeightMm =
-    Math.round(((baseVp.height * 25.4) / 72) * 100) / 100;
+  const pdfWidthMm = Math.round(((baseVp.width * 25.4) / 72) * 100) / 100;
+  const pdfHeightMm = Math.round(((baseVp.height * 25.4) / 72) * 100) / 100;
 
   let detectedScaleDenominator: number | undefined;
   if (typeof page.getTextContent === 'function') {
     try {
       const tc = await page.getTextContent();
-      const text = (tc?.items ?? [])
-        .map((item) => item?.str ?? '')
-        .join(' ');
+      const text = (tc?.items ?? []).map((item) => item?.str ?? '').join(' ');
       detectedScaleDenominator = extractScaleDenominatorFromText(text);
     } catch {
       // Non-fatal
@@ -423,9 +434,43 @@ export async function loadPdfVectorHandle(
   return handle;
 }
 
+const pageActiveCancel = new WeakMap<PdfJsPage, () => void>();
+const pageRenderTail = new WeakMap<PdfJsPage, Promise<void>>();
+
+/**
+ * Checks whether the currently visible sheet rectangle is already covered
+ * by an existing rendered vector tile at matching rotation and close zoom scale.
+ */
+export function isVisibleBoundsCoveredByTile(params: {
+  visible: NormalizedTileBounds;
+  tile: NormalizedTileBounds;
+  currentScale: number;
+  tileScale: number;
+  currentRotation: 0 | 90 | 180 | 270;
+  tileRotation: 0 | 90 | 180 | 270;
+  scaleTolerance?: number;
+}): boolean {
+  if (params.currentRotation !== params.tileRotation) return false;
+  const tol = params.scaleTolerance ?? 0.08;
+  const scaleDelta =
+    Math.abs(params.currentScale - params.tileScale) /
+    Math.max(0.01, params.tileScale);
+  if (scaleDelta > tol) return false;
+  const eps = 1e-4;
+  return (
+    params.visible.u0 >= params.tile.u0 - eps &&
+    params.visible.v0 >= params.tile.v0 - eps &&
+    params.visible.u1 <= params.tile.u1 + eps &&
+    params.visible.v1 <= params.tile.v1 + eps
+  );
+}
+
 /**
  * Renders only the normalized sub-rectangle `[u0..u1, v0..v1]` of a vector PDF page
- * onto `canvas` at sharp device pixel density, safely capped for mobile GPU memory.
+ * onto a detached offscreen scratch canvas at sharp device pixel density, then
+ * atomically blits the completed bitmap (and optionally style bounds) onto `canvas`.
+ * Serializes renders per PDF.js page so rapid pan/cancel gestures never leave a
+ * white rectangle over the base drawing or race PDF.js internal task tracking.
  */
 export function renderPdfViewportTile(params: {
   page: PdfJsPage;
@@ -436,6 +481,7 @@ export function renderPdfViewportTile(params: {
   effectiveScale: number;
   dpr?: number;
   maxCanvasDim?: number;
+  applyStyleBounds?: boolean;
 }): {
   promise: Promise<{ width: number; height: number }>;
   cancel: () => void;
@@ -444,60 +490,129 @@ export function renderPdfViewportTile(params: {
   const dpr = Math.min(2, Math.max(1, params.dpr ?? 1));
   const maxDim = params.maxCanvasDim ?? 2048;
 
-  const baseVp = page.getViewport({ scale: 1 });
-  const spanU = Math.max(0.01, bounds.u1 - bounds.u0);
-  const spanV = Math.max(0.01, bounds.v1 - bounds.v0);
+  let cancelled = false;
+  let activeTaskCancel: (() => void) | null = null;
 
-  // Target canvas size matching actual on-screen device pixels for the visible crop
-  const targetPxPerSheetPx = effectiveScale * dpr;
-  let tileW = Math.max(64, Math.round(spanU * rawWidth * targetPxPerSheetPx));
-  let tileH = Math.max(64, Math.round(spanV * rawHeight * targetPxPerSheetPx));
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    activeTaskCancel?.();
+  };
 
-  const maxSide = Math.max(tileW, tileH);
-  if (maxSide > maxDim) {
-    const shrink = maxDim / maxSide;
-    tileW = Math.max(64, Math.round(tileW * shrink));
-    tileH = Math.max(64, Math.round(tileH * shrink));
-  }
+  // Cancel any prior in-flight render on the same page before queueing behind its tail
+  pageActiveCancel.get(page)?.();
+  pageActiveCancel.set(page, cancel);
 
-  const renderScaleX = tileW / (spanU * Math.max(1, baseVp.width));
-  const renderScaleY = tileH / (spanV * Math.max(1, baseVp.height));
-  const renderScale = Math.min(renderScaleX, renderScaleY);
-  const fullVp = page.getViewport({ scale: renderScale });
+  const prevTail = pageRenderTail.get(page) ?? Promise.resolve();
 
-  const finalW = Math.max(32, Math.round(spanU * fullVp.width));
-  const finalH = Math.max(32, Math.round(spanV * fullVp.height));
-  const offsetX = bounds.u0 * fullVp.width;
-  const offsetY = bounds.v0 * fullVp.height;
+  const promise = (async () => {
+    await prevTail.catch(() => undefined);
+    if (cancelled) {
+      throw new Error('RenderCancelled');
+    }
 
-  canvas.width = finalW;
-  canvas.height = finalH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    return {
-      promise: Promise.reject(new Error('Vektör canvas bağlamı açılamadı.')),
-      cancel: () => undefined,
-    };
-  }
+    const baseVp = page.getViewport({ scale: 1 });
+    const spanU = Math.max(0.01, bounds.u1 - bounds.u0);
+    const spanV = Math.max(0.01, bounds.v1 - bounds.v0);
 
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, finalW, finalH);
+    // Target canvas size matching actual on-screen device pixels for the visible crop
+    const targetPxPerSheetPx = effectiveScale * dpr;
+    let tileW = Math.max(64, Math.round(spanU * rawWidth * targetPxPerSheetPx));
+    let tileH = Math.max(
+      64,
+      Math.round(spanV * rawHeight * targetPxPerSheetPx),
+    );
 
-  const renderTask = page.render({
-    canvasContext: ctx,
-    viewport: fullVp,
-    transform: [1, 0, 0, 1, -offsetX, -offsetY],
-    background: 'rgb(255, 255, 255)',
+    const maxSide = Math.max(tileW, tileH);
+    if (maxSide > maxDim) {
+      const shrink = maxDim / maxSide;
+      tileW = Math.max(64, Math.round(tileW * shrink));
+      tileH = Math.max(64, Math.round(tileH * shrink));
+    }
+
+    const renderScaleX = tileW / (spanU * Math.max(1, baseVp.width));
+    const renderScaleY = tileH / (spanV * Math.max(1, baseVp.height));
+    const renderScale = Math.min(renderScaleX, renderScaleY);
+    const fullVp = page.getViewport({ scale: renderScale });
+
+    const finalW = Math.max(32, Math.round(spanU * fullVp.width));
+    const finalH = Math.max(32, Math.round(spanV * fullVp.height));
+    const offsetX = bounds.u0 * fullVp.width;
+    const offsetY = bounds.v0 * fullVp.height;
+
+    const ownerDoc =
+      canvas.ownerDocument ??
+      (typeof document !== 'undefined' ? document : null);
+    const scratch = ownerDoc?.createElement('canvas') ?? null;
+    if (!scratch) {
+      throw new Error('Offscreen vektör canvas oluşturulamadı.');
+    }
+
+    scratch.width = finalW;
+    scratch.height = finalH;
+    const scratchCtx = scratch.getContext('2d');
+    if (!scratchCtx) {
+      scratch.width = 0;
+      scratch.height = 0;
+      throw new Error('Vektör canvas bağlamı açılamadı.');
+    }
+
+    try {
+      scratchCtx.fillStyle = '#ffffff';
+      scratchCtx.fillRect(0, 0, finalW, finalH);
+
+      const renderTask = page.render({
+        canvasContext: scratchCtx,
+        viewport: fullVp,
+        transform: [1, 0, 0, 1, -offsetX, -offsetY],
+        background: 'rgb(255, 255, 255)',
+      });
+      activeTaskCancel = () => {
+        try {
+          renderTask.cancel?.();
+        } catch {
+          // Ignore cancellation errors
+        }
+      };
+
+      await renderTask.promise;
+      if (cancelled) {
+        throw new Error('RenderCancelled');
+      }
+
+      // Atomic swap onto the visible canvas only after the offscreen tile succeeds
+      canvas.width = finalW;
+      canvas.height = finalH;
+      const targetCtx = canvas.getContext('2d');
+      if (!targetCtx) {
+        throw new Error('Hedef vektör canvas bağlamı açılamadı.');
+      }
+      targetCtx.clearRect(0, 0, finalW, finalH);
+      targetCtx.drawImage(scratch, 0, 0);
+      if (params.applyStyleBounds !== false && canvas.style) {
+        canvas.style.left = `${bounds.u0 * 100}%`;
+        canvas.style.top = `${bounds.v0 * 100}%`;
+        canvas.style.width = `${(bounds.u1 - bounds.u0) * 100}%`;
+        canvas.style.height = `${(bounds.v1 - bounds.v0) * 100}%`;
+      }
+
+      return { width: finalW, height: finalH };
+    } finally {
+      activeTaskCancel = null;
+      scratch.width = 0;
+      scratch.height = 0;
+    }
+  })().finally(() => {
+    if (pageActiveCancel.get(page) === cancel) {
+      pageActiveCancel.delete(page);
+    }
   });
 
-  return {
-    promise: renderTask.promise.then(() => ({ width: finalW, height: finalH })),
-    cancel: () => {
-      try {
-        renderTask.cancel?.();
-      } catch {
-        // Ignore cancellation errors
-      }
-    },
-  };
+  const nextTail = promise.then(
+    () => undefined,
+    () => undefined,
+  );
+  pageRenderTail.set(page, nextTail);
+
+  return { promise, cancel };
 }

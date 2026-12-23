@@ -153,7 +153,11 @@ import {
   formatMeasureLength,
   resolveDrawingScale,
 } from '../lib/drawing-measure.ts';
-import { computeVisibleSheetBounds } from '../lib/pdf-vector-renderer.ts';
+import {
+  computeVisibleSheetBounds,
+  isVisibleBoundsCoveredByTile,
+  renderPdfViewportTile,
+} from '../lib/pdf-vector-renderer.ts';
 import {
   DRAWING_CATALOG_SCHEMA_VERSION,
   DRAWING_FLOORS,
@@ -5934,6 +5938,194 @@ assert.ok(pushFnSource.includes('status === 404 || status === 410'));
   // At 2x scale, 800px stage spans 400 sheet px centered around 1600 -> [1400..1800]/3200 = [0.4375..0.5625]
   assert.ok(Math.abs(zoomedBounds.u0 - 0.4375) < 1e-6);
   assert.ok(Math.abs(zoomedBounds.u1 - 0.5625) < 1e-6);
+
+  // 8b. Coverage check avoids redundant tile re-renders inside buffered bounds
+  const bufferedTile = { u0: 0.35, v0: 0.3, u1: 0.65, v1: 0.7 };
+  assert.equal(
+    isVisibleBoundsCoveredByTile({
+      visible: { u0: 0.4, v0: 0.35, u1: 0.6, v1: 0.65 },
+      tile: bufferedTile,
+      currentScale: 1.04,
+      tileScale: 1.0,
+      currentRotation: 0,
+      tileRotation: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    isVisibleBoundsCoveredByTile({
+      visible: { u0: 0.4, v0: 0.35, u1: 0.68, v1: 0.65 },
+      tile: bufferedTile,
+      currentScale: 1.0,
+      tileScale: 1.0,
+      currentRotation: 0,
+      tileRotation: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    isVisibleBoundsCoveredByTile({
+      visible: { u0: 0.4, v0: 0.35, u1: 0.6, v1: 0.65 },
+      tile: bufferedTile,
+      currentScale: 1.2,
+      tileScale: 1.0,
+      currentRotation: 0,
+      tileRotation: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    isVisibleBoundsCoveredByTile({
+      visible: { u0: 0.4, v0: 0.35, u1: 0.6, v1: 0.65 },
+      tile: bufferedTile,
+      currentScale: 1.0,
+      tileScale: 1.0,
+      currentRotation: 90,
+      tileRotation: 0,
+    }),
+    false,
+  );
+
+  // 8c. Double-buffered renderPdfViewportTile: cancel safety & per-page serialization
+  const createdScratches = [];
+  let targetDrawCount = 0;
+  let targetClearCount = 0;
+  const targetCtx = {
+    clearRect: () => {
+      targetClearCount += 1;
+    },
+    drawImage: () => {
+      targetDrawCount += 1;
+    },
+  };
+  const targetCanvas = {
+    width: 0,
+    height: 0,
+    style: { left: '', top: '', width: '', height: '' },
+    getContext: () => targetCtx,
+    ownerDocument: {
+      createElement: () => {
+        const scratch = {
+          width: 0,
+          height: 0,
+          getContext: () => ({
+            fillStyle: '',
+            fillRect: () => undefined,
+          }),
+        };
+        createdScratches.push(scratch);
+        return scratch;
+      },
+    },
+  };
+
+  let activeRenders = 0;
+  let maxConcurrentRenders = 0;
+  const renderDeferreds = [];
+  const mockPage = {
+    getViewport: ({ scale }) => ({ width: 841 * scale, height: 594 * scale }),
+    render: () => {
+      activeRenders += 1;
+      maxConcurrentRenders = Math.max(maxConcurrentRenders, activeRenders);
+      let resolveFn;
+      let rejectFn;
+      const promise = new Promise((res, rej) => {
+        resolveFn = res;
+        rejectFn = rej;
+      }).finally(() => {
+        activeRenders -= 1;
+      });
+      renderDeferreds.push({ resolveFn, rejectFn });
+      return {
+        promise,
+        cancel: () => {
+          rejectFn(new Error('RenderingCancelledException'));
+        },
+      };
+    },
+  };
+
+  const firstTileBounds = { u0: 0.2, v0: 0.1, u1: 0.8, v1: 0.9 };
+  const firstTask = renderPdfViewportTile({
+    page: mockPage,
+    canvas: targetCanvas,
+    bounds: firstTileBounds,
+    rawWidth: 3200,
+    rawHeight: 2261,
+    effectiveScale: 1,
+    dpr: 1,
+    maxCanvasDim: 1024,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(renderDeferreds.length, 1);
+  renderDeferreds[0].resolveFn();
+  const firstResult = await firstTask.promise;
+  assert.ok(firstResult.width > 0 && firstResult.height > 0);
+  assert.equal(targetDrawCount, 1);
+  assert.equal(targetClearCount, 1);
+  assert.equal(targetCanvas.width, firstResult.width);
+  assert.equal(targetCanvas.height, firstResult.height);
+  assert.equal(targetCanvas.style.left, '20%');
+  assert.equal(createdScratches[0].width, 0);
+  assert.equal(createdScratches[0].height, 0);
+
+  // Start render #2, cancel it mid-flight, and start render #3 right away
+  const secondTask = renderPdfViewportTile({
+    page: mockPage,
+    canvas: targetCanvas,
+    bounds: { u0: 0.5, v0: 0.5, u1: 0.9, v1: 0.9 },
+    rawWidth: 3200,
+    rawHeight: 2261,
+    effectiveScale: 1.5,
+    dpr: 1,
+    maxCanvasDim: 1024,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(renderDeferreds.length, 2);
+  secondTask.cancel();
+  await assert.rejects(() => secondTask.promise);
+
+  // Cancelled render must NOT touch target canvas bitmap or style bounds
+  assert.equal(targetDrawCount, 1);
+  assert.equal(targetClearCount, 1);
+  assert.equal(targetCanvas.width, firstResult.width);
+  assert.equal(targetCanvas.height, firstResult.height);
+  assert.equal(targetCanvas.style.left, '20%');
+  assert.equal(createdScratches[1].width, 0);
+  assert.equal(createdScratches[1].height, 0);
+
+  // Start render #3 and immediately supersede it with render #4 before #3 resolves
+  const thirdTask = renderPdfViewportTile({
+    page: mockPage,
+    canvas: targetCanvas,
+    bounds: { u0: 0.1, v0: 0.1, u1: 0.5, v1: 0.5 },
+    rawWidth: 3200,
+    rawHeight: 2261,
+    effectiveScale: 1,
+    dpr: 1,
+    maxCanvasDim: 1024,
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const fourthTask = renderPdfViewportTile({
+    page: mockPage,
+    canvas: targetCanvas,
+    bounds: { u0: 0.0, v0: 0.2, u1: 0.6, v1: 0.8 },
+    rawWidth: 3200,
+    rawHeight: 2261,
+    effectiveScale: 1,
+    dpr: 1,
+    maxCanvasDim: 1024,
+  });
+  await assert.rejects(() => thirdTask.promise);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(renderDeferreds.length, 4);
+  renderDeferreds[3].resolveFn();
+  await fourthTask.promise;
+  assert.equal(maxConcurrentRenders, 1);
+  assert.equal(targetDrawCount, 2);
+  assert.equal(targetCanvas.style.left, '0%');
+  assert.equal(createdScratches[3].width, 0);
+  assert.equal(createdScratches[3].height, 0);
 
   // 9. PDF metadata & calibration round-trip through merge & catalog manifest
   const vectorSheet = {
